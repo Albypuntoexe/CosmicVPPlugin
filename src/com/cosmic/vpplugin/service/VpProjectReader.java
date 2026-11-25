@@ -82,7 +82,9 @@ final class VpProjectReader {
         ContainerSnap areaContainer() {
             if (ancestors.isEmpty()) return null;
             ContainerSnap c = ancestors.get(0);
-            return (ContainerSnap.SYSTEM.equals(c.kind) || ContainerSnap.PACKAGE.equals(c.kind)) && !c.name.isEmpty() ? c : null;
+            // v6.1 - anche un contenitore di altro tipo ma con nome (es. un IModel come "Analytics") e' un'area: prima lo use
+            // case disegnato li' finiva in "General (no functional area)".
+            return !c.name.isEmpty() ? c : null;
         }
 
         /** Il package dell'area: il package omonimo sopra l'ISystem (struttura generata dal plugin) oppure il genitore stesso se e' un package. */
@@ -167,7 +169,9 @@ final class VpProjectReader {
         }
         for (Object o : elementsOfType(project, IModelElementFactory.MODEL_TYPE_EXTEND)) {
             LinkSnap l = link(o);
-            if (l != null) snap.extendsLinks.add(l);
+            // v6.1 - su VP "from" e' lo use case ESTESO (base) e "to" l'ESTENSIONE; nello snapshot extendsLinks si tiene
+            // l'orientamento del modello COSMIC (da = estensione, a = base).
+            if (l != null) snap.extendsLinks.add(new LinkSnap(l.toVpId, l.fromVpId));
         }
         for (Object o : elementsOfType(project, IModelElementFactory.MODEL_TYPE_ASSOCIATION)) {
             Object from = endOf(o, "getFrom");

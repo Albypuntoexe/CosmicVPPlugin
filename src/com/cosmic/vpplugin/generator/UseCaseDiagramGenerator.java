@@ -976,7 +976,19 @@ public final class UseCaseDiagramGenerator {
             if (!drawnRelations.add(key)) {
                 continue;                                         // gia' nel model: mai un secondo IInclude/IExtend
             }
-            if (index().hasRelation(rel.include, fromModel, toModel)) {
+            // v6.1 - include: from = base, to = incluso. Extend: from = BASE (esteso), to = ESTENSIONE (il PendingRelation ha
+            // fromUcId = estensione, toUcId = base: si inverte qui, in un solo punto).
+            boolean present = rel.include ? index().hasRelation(true, fromModel, toModel)
+                                          : index().hasRelation(false, toModel, fromModel);
+            if (!present && !rel.include && index().hasRelation(false, fromModel, toModel)) {
+                // Su VP c'e' gia' un extend fra i due use case ma nell'orientamento opposto: tipico dei progetti generati da
+                // v5.x/v6.0 (freccia invertita). Non si tocca (potrebbe essere una relazione disegnata a mano) e non si duplica.
+                reusedRelations++;
+                logSink.accept("<<extend>> " + rel.fromUcId + " -> " + rel.toUcId + ": su VP esiste gia' con la direzione opposta "
+                        + "(tipico di v5.x/v6.0). Non lo modifico: per correggerlo elimina l'extend dal modello VP e rilancia l'analisi.");
+                continue;
+            }
+            if (present) {
                 reusedRelations++;                                // v6.0: gia' su VP da una generazione precedente
                 continue;
             }
@@ -1043,17 +1055,19 @@ public final class UseCaseDiagramGenerator {
         if (extensionView == null || baseView == null) {
             return;
         }
-        // La freccia <<extend>> parte dallo use case "estensione" verso lo use case "base".
+        // v6.1 - DIREZIONE VERIFICATA SU VP REALE: in IExtend "from" e' lo use case ESTESO (base) e "to" l'ESTENSIONE. La punta
+        // della freccia e il compartimento "extension points" cadono su "from": con setFrom(estensione) (v5.x/v6.0) la punta
+        // finiva sull'estensione. Qui "from" e' quindi il base, come quando si disegna a mano: primo clic sul base.
         IExtend extendModel = IModelElementFactory.instance().createExtend();
-        extendModel.setFrom(extensionModel);
-        extendModel.setTo(baseModel);
+        extendModel.setFrom(baseModel);
+        extendModel.setTo(extensionModel);
         if (rel.extensionPoint != null && !rel.extensionPoint.isEmpty()) {
             IExtensionPoint extensionPoint = IModelElementFactory.instance().createExtensionPoint();
             extensionPoint.setName(rel.extensionPoint);
             extendModel.setExtensionPoint(extensionPoint);
         }
         Object connector = diagramManager.createConnector(
-                st.diagram, extendModel, (IDiagramElement) extensionView, (IDiagramElement) baseView, null);
+                st.diagram, extendModel, (IDiagramElement) baseView, (IDiagramElement) extensionView, null);
         if (connector instanceof IDiagramElement) {
             IDiagramElement connEl = (IDiagramElement) connector;
             st.relationConnectors.add(connEl);

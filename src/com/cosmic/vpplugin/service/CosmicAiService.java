@@ -735,10 +735,23 @@ public final class CosmicAiService {
         return s.substring(a, b);
     }
 
-    /** Pulisce l'output dello Split (fence markdown, eventuale "Split:" iniziale); se vuoto restituisce {@code original} (stesso riferimento). */
+    /** Riga fatta solo di un titolo markdown: tutta in grassetto (con ':' opzionale) oppure che comincia con '#'. */
+    private static final java.util.regex.Pattern HEADER_ONLY_LINE = java.util.regex.Pattern.compile(
+            "^\\s*(?:\\*\\*[^*\\r\\n]{1,80}\\*\\*\\s*:?|#{1,6}\\s+\\S.*)\\s*$");
+
+    /** Pulisce l'output dello Split (fence markdown, "Split:" iniziale, intestazioni markdown); se vuoto restituisce {@code original} (stesso riferimento). */
     private static String cleanSplitOutput(String raw, String original) {
         String t = stripMarkdownFences(raw).trim();
-        t = t.replaceFirst("(?i)^split\\s*:\\s*", "").trim();
+        t = t.replaceFirst("(?i)^(?:\\*\\*)?\\s*split\\s*:\\s*(?:\\*\\*)?", "").trim();
+        // v6.1 - righe che sono solo un'intestazione ("**MAIN SCENARIO**", "**ALTERNATIVE FLOWS / EXCEPTIONS**", "## Steps"):
+        // non sono frasi del processo e sporcavano Triggering Event e conteggio frasi.
+        StringBuilder kept = new StringBuilder();
+        for (String line : t.split("\\r?\\n", -1)) {
+            if (HEADER_ONLY_LINE.matcher(line).matches()) continue;
+            if (kept.length() > 0) kept.append('\n');
+            kept.append(line);
+        }
+        t = kept.toString().trim();
         return t.isEmpty() ? original : t;
     }
 
@@ -1396,9 +1409,9 @@ public final class CosmicAiService {
     private void handleExtendChanged(IExtend extend, boolean added) {
         if (suppressSync.get() > 0 || currentModel == null) return;
         SwingUtilities.invokeLater(() -> {
-            // la freccia <<extend>> va dallo use case "estensione" (from) allo use case "base" (to)
-            UseCase extension = findUseCaseByVpObject(endOf(extend, "getFrom"));
-            UseCase base = findUseCaseByVpObject(endOf(extend, "getTo"));
+            // v6.1 - su VP (verificato) from = use case ESTESO (base), to = ESTENSIONE
+            UseCase base = findUseCaseByVpObject(endOf(extend, "getFrom"));
+            UseCase extension = findUseCaseByVpObject(endOf(extend, "getTo"));
             if (extension == null || base == null) return;
             boolean exists = false;
             for (CosmicJsonModel.ExtendRelation e : extension.extendsList) if (base.id.equals(e.targetId)) exists = true;
@@ -1428,7 +1441,7 @@ public final class CosmicAiService {
             activeId = active == null ? null : active.getId();
         } catch (Exception ignored) { }
         dto.diagramId = activeId;
-        areaForNewUseCase(currentModel, VpProjectReader.snapOf(vpUseCase), activeId).addUseCase(dto);
+        addNewUseCase(areaForNewUseCase(currentModel, VpProjectReader.snapOf(vpUseCase), activeId), dto);
         return dto;
     }
 
@@ -1458,6 +1471,14 @@ public final class CosmicAiService {
         }
         a = model.findAreaByDiagramId(activeDiagramId);
         return a != null ? a : model.defaultArea();
+    }
+
+    /** v6.1 - Aggiunge lo use case all'area e gli fa ereditare il sottosistema dell'area se non ne ha uno (colonna Subsystem vuota). */
+    private static void addNewUseCase(FunctionalArea area, UseCase uc) {
+        area.addUseCase(uc);
+        if ((uc.subsystem == null || uc.subsystem.trim().isEmpty()) && area.subsystem != null && !area.subsystem.trim().isEmpty()) {
+            uc.subsystem = area.subsystem;
+        }
     }
 
     private boolean removeUseCaseIfPresent(IUseCase vpUseCase) {
@@ -1893,7 +1914,7 @@ public final class CosmicAiService {
                 uc.id = nextManualUseCaseId(model);
                 uc.vpElementId = u.vpId;
                 uc.name = u.name.isEmpty() ? uc.id : u.name;
-                areaForNewUseCase(model, u, null).addUseCase(uc);
+                addNewUseCase(areaForNewUseCase(model, u, null), uc);
                 byVp.put(u.vpId, uc);
                 added++;
                 changed = true;
@@ -2190,7 +2211,7 @@ public final class CosmicAiService {
                     failures++;
                     consecutiveFailures++;
                     failedIds.add(it.ucId);
-                    postLog(ui, "ERRORE su [" + it.ucId + "] " + it.name + ": " + measured.error + " (misura precedente conservata).");
+                    postLog(ui, "ERRORE su [" + it.ucId + "] " + it.name + ": " + measured.error + " (nessuna modifica al modello per questo use case).");
                 }
                 final int doneAfter = ++done;
                 onEdtAndWait(() -> commitRemeasured(it, measured, doneAfter, total, ui));
@@ -2253,7 +2274,7 @@ public final class CosmicAiService {
                     activeId = active == null ? null : active.getId();
                 } catch (Exception ignored) { }
                 uc.diagramId = activeId;
-                areaForNewUseCase(model, u, activeId).addUseCase(uc);
+                addNewUseCase(areaForNewUseCase(model, u, activeId), uc);
                 byVp.put(u.vpId, uc);
             } else if (!u.name.isEmpty() && !u.name.equals(uc.name)) {
                 applyRename(uc, u.name);
@@ -2364,7 +2385,7 @@ public final class CosmicAiService {
             }
             StringBuilder sum = new StringBuilder();
             sum.append(aborted ? "Rimisura INTERROTTA (" + abortReason + "): " : "Rimisura completata: ")
-               .append(done).append("/").append(total).append(" use case misurati");
+               .append(Math.max(0, done - failures)).append("/").append(total).append(" use case misurati");   // v6.1: solo quelli riusciti
             if (lastReport != null) sum.append(", ").append(lastReport.totalCfp).append(" CFP totali");
             sum.append(", ").append(failures).append(" non riusciti, in ").append(formatDuration(System.currentTimeMillis() - t0)).append(".");
             ui.onLog(sum.toString());
@@ -2583,7 +2604,16 @@ public final class CosmicAiService {
         text = stripReasoningArtifacts(text);
         if (text.trim().isEmpty()) {
             Object finish = (first instanceof Map) ? ((Map<String, Object>) first).get("finish_reason") : null;
-            throw new IOException("risposta vuota dall'LLM (finish_reason=" + finish + "): il ragionamento del modello potrebbe aver esaurito il contesto");
+            // v6.1 - diagnostica: il server ha lavorato ma 'content' e' vuoto (tipico dei modelli che ragionano: tutto l'output
+            // e' finito in reasoning_content). Si riportano i token generati e quanto ragionamento c'e', senza usarlo come risposta.
+            Object reasoning = (message instanceof Map) ? ((Map<String, Object>) message).get("reasoning_content") : null;
+            Object usage = root.get("usage");
+            Object completion = (usage instanceof Map) ? ((Map<String, Object>) usage).get("completion_tokens") : null;
+            StringBuilder diag = new StringBuilder();
+            if (completion != null) diag.append(", token generati=").append(completion);
+            if (reasoning != null) diag.append(", ragionamento=").append(String.valueOf(reasoning).length()).append(" caratteri");
+            throw new IOException("risposta vuota dall'LLM (finish_reason=" + finish + diag + "): il ragionamento del modello potrebbe aver esaurito il contesto "
+                    + "(aumenta Context Length in LM Studio o riduci il ragionamento del modello)");
         }
         return text;
     }
