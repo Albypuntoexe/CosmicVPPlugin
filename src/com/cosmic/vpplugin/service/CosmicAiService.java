@@ -38,6 +38,9 @@ import javax.swing.Timer;
 import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
+import java.net.ConnectException;
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -52,6 +55,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -92,6 +96,17 @@ import java.util.function.Consumer;
  */
 public final class CosmicAiService {
 
+    static {
+        // v6.0 - LM Studio (Node/Express) chiude i socket inattivi dopo ~5s, mentre il client HTTP del JDK li tiene in pool
+        // per 30s: la richiesta successiva riusava una connessione gia' morta, falliva e il vecchio retry attendeva 5s
+        // (GPU ferma 3-7s tra una frase e la successiva). Con un keep-alive piu' corto del server il pool scarta il
+        // socket prima. Va impostato PRIMA che il JDK inizializzi il pool (lo legge una volta sola): e' un ripiego
+        // "best effort", il caso residuo e' coperto dal retry immediato in callLlmWithRetry.
+        if (System.getProperty("jdk.httpclient.keepalive.timeout") == null) {
+            System.setProperty("jdk.httpclient.keepalive.timeout", "3");
+        }
+    }
+
     private static final CosmicAiService INSTANCE = new CosmicAiService();
     public static CosmicAiService getInstance() { return INSTANCE; }
 
@@ -106,6 +121,9 @@ public final class CosmicAiService {
     private static final int PROJECT_WATCHER_INTERVAL_MS = 1500;
     private static final int DIAGRAM_SCOPE_WATCHER_INTERVAL_MS = 800;
     private static final int CHAT_HISTORY_MESSAGES = 16;
+    /** Limiti (caratteri) del contesto modello inviato alla chat: sezione aree e totale con l'elenco degli use case. */
+    private static final int AREA_CONTEXT_MAX_CHARS = 3500;
+    private static final int CONTEXT_MAX_CHARS = 9000;
     /** Dopo l'ultima modifica al modello si aspetta questo tempo prima di scriverlo nel progetto (accorpa i salvataggi). */
     private static final int PERSIST_DEBOUNCE_MS = 1500;
 
@@ -128,15 +146,25 @@ public final class CosmicAiService {
     // ---- v4.0: persistenza nel .vpp ----
     /** Il progetto VP a cui appartiene {@link #currentModel}: il modello non viene mai scritto in un altro progetto. */
     private IProject modelProject;
+    /** v6.0 - Identita' LOGICA del progetto a cui appartiene {@link #currentModel} (VP puo' riusare la stessa istanza di IProject). */
+    private ProjectIdentity modelIdentity;
     private Timer persistTimer;
     private boolean persistDirty;
     private String lastPersistError;
 
     private IProject watchedProject;
+    /** v6.0 - Identita' logica del progetto osservato dal watcher (il confronto fra riferimenti Java non basta). */
+    private ProjectIdentity watchedIdentity;
     private final CosmicModelChangeListener modelChangeListener = new CosmicModelChangeListener();
     private Timer projectWatcherTimer;
     private Timer diagramScopeWatcherTimer;
     private String lastActiveDiagramId;
+    /** v6.0 - Contatore di revisione del modello (+1 a ogni modifica/ricarica): evita di ricalcolare lo scope se nulla e' cambiato. */
+    private int modelRevision;
+    private int publishedRevision = -1;
+    private String publishedDiagramName;
+    private CosmicReport publishedReport;
+    private CosmicAnalysisListener publishedUi;
 
     // ---- stato dell'analisi corrente (scritto/letto SOLO sull'EDT, tranne i riferimenti volatile) ----
     private volatile CosmicJsonModel currentModel;
@@ -158,6 +186,7 @@ public final class CosmicAiService {
         modelChangeListener.setOnElementPropertyChanged(this::handleElementPropertyChanged);
         modelChangeListener.setOnIncludeChanged(this::handleIncludeChanged);
         modelChangeListener.setOnExtendChanged(this::handleExtendChanged);
+        modelChangeListener.setOnProjectNewed(this::handleProjectNewed);
         modelChangeListener.setOnProjectAfterOpened(this::handleProjectAfterOpened);
         modelChangeListener.setOnProjectPreSave(this::handleProjectPreSave);
         modelChangeListener.setOnProjectSaved(this::handleProjectSaved);
@@ -228,18 +257,62 @@ public final class CosmicAiService {
     // ======================================================================
 
     private void startProjectWatcher() {
-        projectWatcherTimer = new Timer(PROJECT_WATCHER_INTERVAL_MS, e -> {
-            IProject currentProject = ApplicationManager.instance().getProjectManager().getProject();
-            if (currentProject != watchedProject) {
-                detachModelChangeListener();
-                if (currentProject != null) {
-                    attachModelChangeListener(currentProject);
-                    loadPersistedModel(currentProject);        // v4.0: ripopola l'albero dal .vpp
-                }
-            }
-        });
+        projectWatcherTimer = new Timer(PROJECT_WATCHER_INTERVAL_MS, e -> checkProjectChange());
         projectWatcherTimer.setRepeats(true);
         projectWatcherTimer.start();
+    }
+
+    /**
+     * v6.0 - Un giro del watcher (EDT). Il progetto si riconosce dall'identita' LOGICA ({@link ProjectIdentity}), non
+     * dal riferimento Java: VP riusa spesso la stessa istanza di {@code IProject} ricaricandone il contenuto. Cosi':
+     * <ul>
+     *   <li>progetto chiuso ({@code getProject() == null}) -> lo stato in memoria si azzera e la UI viene svuotata;</li>
+     *   <li>progetto diverso (o stessa istanza con contenuto diverso) -> listener riagganciati, vecchio stato azzerato e
+     *       modello del nuovo progetto ripristinato dal suo sidecar;</li>
+     *   <li>mentre un'analisi e' in corso il cambio di progetto la annulla (apparteneva al progetto precedente) e il
+     *       cambio viene gestito al giro successivo, a run finita.</li>
+     * </ul>
+     */
+    void checkProjectChange() {
+        IProject currentProject = ApplicationManager.instance().getProjectManager().getProject();
+        if (currentProject == null) {
+            if (watchedProject != null || watchedIdentity != null) {
+                detachModelChangeListener();
+            }
+            if (currentModel != null || modelIdentity != null) {
+                if (analysisRunning.get()) {            // l'analisi apparteneva al progetto che e' stato chiuso
+                    cancelAnalysis();
+                    return;
+                }
+                log("Progetto chiuso: azzero il modello COSMIC in memoria.");
+                clearModelState();
+            }
+            return;
+        }
+        ProjectIdentity identity = ProjectIdentity.of(currentProject);
+        boolean sameLogical = ProjectIdentity.same(watchedIdentity, identity);
+        if (sameLogical && currentProject == watchedProject) {
+            watchedIdentity = identity;                  // adotta un eventuale nuovo percorso (primo salvataggio / Salva con nome)
+            return;
+        }
+        if (analysisRunning.get()) {
+            if (!sameLogical) cancelAnalysis();          // altro progetto: la run non ha piu' senso
+            return;
+        }
+        if (!sameLogical && watchedIdentity != null) {
+            log("Cambio progetto rilevato: " + watchedIdentity + " -> " + identity);
+        }
+        bindProject(currentProject);
+        loadPersistedModel(currentProject, false);       // v4.0: ripopola l'albero dal .vpp (azzerando il vecchio stato se serve)
+    }
+
+    /** Aggancia listener di progetto e di elemento al progetto indicato (staccando prima quelli del precedente). */
+    private void bindProject(IProject project) {
+        if (watchedProject != project || watchedIdentity == null) {
+            detachModelChangeListener();
+            attachModelChangeListener(project);
+        }
+        watchedIdentity = ProjectIdentity.of(project);
     }
 
     private void startDiagramScopeWatcher() {
@@ -257,12 +330,18 @@ public final class CosmicAiService {
             project.addProjectDiagramListener(modelChangeListener);
             project.addProjectModelListener(modelChangeListener);
             watchedProject = project;
+            watchedIdentity = ProjectIdentity.of(project);
+            // v6.0 - alla riapertura di un .vpp salvato modelAdded non scatta per gli elementi gia' presenti: i rename sul
+            // canvas si intercettano solo agganciando il PropertyChangeListener a tutti gli IUseCase/IActor esistenti.
+            modelChangeListener.attachToExistingElements(project);
         } catch (Exception ex) {
             System.out.println("[COSMIC AI] Listener err: " + ex);
         }
     }
 
     private void detachModelChangeListener() {
+        modelChangeListener.detachAllPropertyListeners();
+        watchedIdentity = null;
         if (watchedProject == null) return;
         try {
             watchedProject.removeProjectListener(modelChangeListener);
@@ -270,6 +349,11 @@ public final class CosmicAiService {
             watchedProject.removeProjectModelListener(modelChangeListener);
         } catch (Exception ignored) { }
         watchedProject = null;
+    }
+
+    private void log(String message) {
+        CosmicAnalysisListener ui = uiListener();
+        if (ui != null) ui.onLog(message); else System.out.println("[COSMIC AI] " + message);
     }
 
     // ======================================================================
@@ -333,7 +417,20 @@ public final class CosmicAiService {
             } else {
                 listener.onAnalysisFailed(ex);
             }
+            restoreModelOnUi(listener);
         });
+    }
+
+    /**
+     * v6.0 - All'avvio di una nuova analisi la UI azzera l'albero; se la run termina senza aver toccato il modello
+     * (LLM irraggiungibile, annullamento...) si ripubblica quello che c'era prima, cosi' la finestra non resta vuota
+     * mentre il modello e il .cosmic.json sono intatti. Solo EDT.
+     */
+    private void restoreModelOnUi(CosmicAnalysisListener ui) {
+        CosmicJsonModel model = currentModel;
+        CosmicReport report = lastReport;
+        if (ui != null && model != null && report != null) ui.onAnalysisCompleted(model, report);
+        publishCurrentScope(true);
     }
 
     /** Eccezione interna di annullamento (non e' un errore da mostrare). */
@@ -350,6 +447,19 @@ public final class CosmicAiService {
     // Il loop principale (thread di lavoro)
     // ----------------------------------------------------------------------
 
+    /** Uno use case misurato ma non ancora scritto nel modello/su VP (la sessione parte solo al primo use case misurato davvero). */
+    private static final class DeferredCommit {
+        final int index;
+        final UseCaseChunk chunk;
+        final Measured measured;
+
+        DeferredCommit(int index, UseCaseChunk chunk, Measured measured) {
+            this.index = index;
+            this.chunk = chunk;
+            this.measured = measured;
+        }
+    }
+
     private void runPipeline(String text, String projectName, CosmicAnalysisListener ui) throws Exception {
         final long t0 = System.currentTimeMillis();
 
@@ -360,18 +470,25 @@ public final class CosmicAiService {
 
         final int total = chunks.size();
         postLog(ui, "Individuati " + total + " use case (strategia: " + chunking.strategy + ").");
+        int declaredExtensions = 0;
+        for (UseCaseChunk c : chunks) declaredExtensions += c.extendsRefs.size();
+        if (declaredExtensions > 0) postLog(ui, "Extension points del documento: " + declaredExtensions + " relazioni <<extend>> individuate.");
         for (String w : chunking.warnings) postLog(ui, "ATTENZIONE: " + w);
 
-        // --- Sessione: modello vuoto + diagrammi (EDT) ---
-        onEdtAndWait(() -> beginSession(projectName, chunks, ui));
+        // --- v6.0: se l'LLM locale e' spento NON si inizia nulla (ne' sessione, ne' diagrammi, ne' .cosmic.json) ---
+        String unreachable = preflightLlm();
+        if (unreachable != null) throw new LlmUnreachableException(unreachable);
 
         final CosmicCalculator calculator = new CosmicCalculator();
         int processed = 0;
         int failures = 0;
         int consecutiveFailures = 0;
         boolean aborted = false;
+        boolean sessionStarted = false;
         String abortReason = null;
+        String firstError = null;
         List<String> failedIds = new ArrayList<>();
+        List<DeferredCommit> deferred = new ArrayList<>();
 
         try {
             for (int i = 0; i < total; i++) {
@@ -383,29 +500,57 @@ public final class CosmicAiService {
                 postProgress(ui, doneBefore, total, label + " - Step 1/2: split" + eta);
 
                 Measured measured = new Measured();
+                boolean failed = false;
                 try {
                     measureChunk(chunk, label, doneBefore, total, eta, ui, measured);
                     if (measured.unusable) {
                         // l'LLM risponde ma mai nel formato atteso: conta come use case fallito (le frasi restano, da correggere a mano)
-                        failures++;
-                        consecutiveFailures++;
-                        failedIds.add(chunk.id);
-                    } else {
-                        consecutiveFailures = 0;
+                        failed = true;
+                        if (firstError == null) firstError = "l'LLM risponde ma non nel formato atteso";
                     }
                 } catch (AnalysisCancelled | InterruptedException c) {
                     throw c;
                 } catch (Exception e) {
                     measured.error = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                    failed = true;
+                    if (firstError == null) firstError = measured.error;
+                    postLog(ui, "ERRORE su [" + chunk.id + "] " + chunk.name + ": " + measured.error
+                            + (sessionStarted ? " (use case registrato senza misura, si prosegue)."
+                                              : " (nessuna modifica a VP finche' un use case non viene misurato)."));
+                }
+                if (failed) {
                     failures++;
                     consecutiveFailures++;
                     failedIds.add(chunk.id);
-                    postLog(ui, "ERRORE su [" + chunk.id + "] " + chunk.name + ": " + measured.error
-                            + " (use case registrato senza misura, si prosegue).");
+                } else {
+                    consecutiveFailures = 0;
+                }
+
+                // v6.0 - sessione "lazy": il modello, i diagrammi di VP e il sidecar si toccano solo dopo il primo use case
+                // misurato con successo. Finche' tutti falliscono (LLM irraggiungibile) i risultati restano in attesa.
+                if (!sessionStarted) {
+                    if (failed) {
+                        deferred.add(new DeferredCommit(i, chunk, measured));
+                        if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+                            aborted = true;
+                            abortReason = MAX_CONSECUTIVE_FAILURES + " use case consecutivi non misurabili: l'LLM non risponde o "
+                                    + "e' mal configurato (LM Studio avviato? modello caricato? context length sufficiente?).";
+                            break;
+                        }
+                        continue;
+                    }
+                    onEdtAndWait(() -> beginSession(projectName, chunks, ui));
+                    sessionStarted = true;
+                    for (DeferredCommit d : deferred) {       // gli use case falliti prima del primo successo, nell'ordine del documento
+                        final DeferredCommit dc = d;
+                        onEdtAndWait(() -> commitUseCase(dc.chunk, dc.measured, dc.index + 1, total, ui));
+                    }
+                    deferred.clear();
                 }
 
                 final int doneAfter = i + 1;
-                onEdtAndWait(() -> commitUseCase(chunk, measured, doneAfter, total, ui));
+                final Measured fMeasured = measured;
+                onEdtAndWait(() -> commitUseCase(chunk, fMeasured, doneAfter, total, ui));
                 processed = doneAfter;
 
                 if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
@@ -421,6 +566,16 @@ public final class CosmicAiService {
             abortReason = "interrotta dall'utente";
         }
 
+        // --- Nessun use case misurato: niente da scrivere. Modello in memoria, diagrammi VP e sidecar restano com'erano ---
+        if (!sessionStarted) {
+            final boolean cancelled = aborted && "interrotta dall'utente".equals(abortReason);
+            final String reason = abortReason != null ? abortReason
+                    : "nessuno dei " + total + " use case e' stato misurato" + (firstError == null ? "" : " (" + firstError + ")");
+            analysisRunning.set(false);
+            SwingUtilities.invokeLater(() -> finishWithoutSession(ui, cancelled, reason, t0));
+            return;
+        }
+
         // --- Chiusura (non bloccante: se il thread e' stato interrotto invokeAndWait fallirebbe) ---
         final boolean fAborted = aborted;
         final String fReason = abortReason;
@@ -429,6 +584,69 @@ public final class CosmicAiService {
         final List<String> fFailedIds = failedIds;
         analysisRunning.set(false);
         SwingUtilities.invokeLater(() -> finishSession(ui, fProcessed, total, fFailures, fFailedIds, fAborted, fReason, t0));
+    }
+
+    /** L'endpoint dell'LLM rifiuta le connessioni: si e' fermato prima di toccare qualunque cosa. */
+    private static final class LlmUnreachableException extends IOException {
+        private static final long serialVersionUID = 1L;
+        LlmUnreachableException(String message) { super(message); }
+    }
+
+    /**
+     * v6.0 - Verifica PRIMA di iniziare che il server dell'LLM locale accetti connessioni (solo una connessione TCP,
+     * nessuna richiesta HTTP). Fallisce SOLO per "connection refused" su un host locale (LM Studio non avviato): con host
+     * remoti, proxy, timeout o DNS lenti non si e' sicuri e si prosegue (ci pensa la sessione "lazy").
+     *
+     * @return il messaggio d'errore se l'LLM e' certamente irraggiungibile, altrimenti null
+     */
+    private String preflightLlm() {
+        CosmicSettings.Snapshot cfg = CosmicSettings.load();
+        URI uri;
+        try {
+            uri = URI.create(cfg.endpointUrl);
+        } catch (IllegalArgumentException e) {
+            return null;                                  // URL non valido: lo segnalera' la prima richiesta
+        }
+        String host = uri.getHost();
+        if (host == null || !isLoopback(host)) return null;
+        int port = uri.getPort() >= 0 ? uri.getPort() : ("https".equalsIgnoreCase(uri.getScheme()) ? 443 : 80);
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(host, port), 3000);
+            return null;
+        } catch (ConnectException e) {
+            return "LLM non raggiungibile su " + host + ":" + port + " (connessione rifiutata): avvia il server locale "
+                    + "(LM Studio > Developer > Start Server) e verifica l'URL nella tab Impostazioni. "
+                    + "Nessuna modifica e' stata fatta al modello, ai diagrammi di VP o al file .cosmic.json.";
+        } catch (IOException | RuntimeException e) {
+            return null;                                  // timeout/DNS/altro: non decisivo
+        }
+    }
+
+    private static boolean isLoopback(String host) {
+        String h = host.toLowerCase();
+        return h.equals("localhost") || h.equals("::1") || h.equals("[::1]") || h.startsWith("127.");
+    }
+
+    /**
+     * v6.0 - Fine di una run in cui NESSUN use case e' stato misurato: non c'e' sessione da chiudere. Nulla e' stato
+     * scritto (modello, VP, sidecar); si ripubblica il modello precedente sulla UI e si segnala il motivo. Solo EDT.
+     */
+    private void finishWithoutSession(CosmicAnalysisListener ui, boolean cancelled, String reason, long t0) {
+        try {
+            ui.onBusyStateChanged(false);
+            if (cancelled) {
+                ui.onLog("Analisi interrotta dall'utente prima del primo use case misurato: nessuna modifica a modello, VP e .cosmic.json.");
+            } else {
+                String msg = "Analisi non eseguita: " + reason + ". Modello, diagrammi di VP e file .cosmic.json esistente NON sono stati "
+                        + "modificati (" + formatDuration(System.currentTimeMillis() - t0) + ").";
+                ui.onLog(msg);
+                ui.onAnalysisFailed(new IOException(reason));
+            }
+            restoreModelOnUi(ui);
+        } catch (Exception e) {
+            ui.onBusyStateChanged(false);
+            ui.onAnalysisFailed(e);
+        }
     }
 
     private static String estimate(long t0, int done, int total) {
@@ -542,27 +760,34 @@ public final class CosmicAiService {
     // ----------------------------------------------------------------------
 
     private void beginSession(String projectName, List<UseCaseChunk> chunks, CosmicAnalysisListener ui) {
+        IProject project = ApplicationManager.instance().getProjectManager().getProject();
+        // v6.0 - il modello precedente dello STESSO progetto serve al generatore per riconoscere package, boundary,
+        // diagrammi e use case gia' su VP (rilanciare "Analizza" non deve duplicarli).
+        CosmicJsonModel previous = (currentModel != null && isModelOf(project)) ? currentModel : null;
         CosmicJsonModel model = new CosmicJsonModel();
         model.projectName = projectName;
         currentModel = model;
-        modelProject = ApplicationManager.instance().getProjectManager().getProject();
+        modelProject = project;
+        modelIdentity = ProjectIdentity.of(project);
         lastChunks = new ArrayList<>(chunks);
         knownUseCaseIds = new HashSet<>();
         for (UseCaseChunk c : chunks) knownUseCaseIds.add(c.id);
         lastReport = new CosmicCalculator().compute(model);
         manualUseCaseCounter = 0;
+        modelRevision++;
         synchronized (chatHistory) { chatHistory.clear(); }
 
         suppressSync.incrementAndGet();
         try {
             activeGenerator = new UseCaseDiagramGenerator();
             activeGenerator.setLogSink(ui::onLog);
-            activeGenerator.begin(projectName);
+            activeGenerator.begin(projectName, previous);
         } finally {
             suppressSync.decrementAndGet();
         }
         ui.onLog("Pipeline a due step (Split + Measure) su " + chunks.size() + " use case, uno alla volta. "
-                + "Il diagramma si costruisce man mano.");
+                + "Il diagramma si costruisce man mano."
+                + (previous != null ? " Gli elementi gia' presenti su VP vengono riusati, non duplicati." : ""));
     }
 
     /** Misura -> modello -> diagramma -> CFP -> UI, per UN use case (EDT). */
@@ -591,8 +816,8 @@ public final class CosmicAiService {
                 ui.onLog("Errore nel disegno di [" + uc.id + "]: " + drawEx + " (i dati COSMIC sono comunque nel modello).");
             }
 
-            publishCurrentScope();
             markDirty();
+            publishCurrentScope();
             ui.onUseCaseProcessed(uc, ucReport, lastReport, processed, total);
             ui.onProgress(processed, total, "UC " + processed + "/" + total + " completato: [" + uc.id + "] " + uc.name
                     + " -> " + (ucReport == null ? 0 : ucReport.totalCfp) + " CFP");
@@ -612,6 +837,18 @@ public final class CosmicAiService {
 
         for (String inc : chunk.includedIds) {
             if (knownUseCaseIds.contains(inc) && !inc.equals(uc.id) && !uc.includesIds.contains(inc)) uc.includesIds.add(inc);
+        }
+        // v6.0 - <<extend>> dagli Extension points del documento: da QUESTO use case (estensione) verso quello base,
+        // con il nome dell'extension point (stessa direzione usata da UseCaseDiagramGenerator.drawExtend).
+        for (UseCaseChunk.ExtendRef ref : chunk.extendsRefs) {
+            if (ref.targetId == null || ref.targetId.equals(uc.id) || !knownUseCaseIds.contains(ref.targetId)) continue;
+            boolean exists = false;
+            for (CosmicJsonModel.ExtendRelation e : uc.extendsList) if (ref.targetId.equals(e.targetId)) exists = true;
+            if (exists) continue;
+            CosmicJsonModel.ExtendRelation rel = new CosmicJsonModel.ExtendRelation();
+            rel.targetId = ref.targetId;
+            rel.extensionPoint = ref.extensionPoint;
+            uc.extendsList.add(rel);
         }
 
         if (measured.functionalProcesses.isEmpty()) {
@@ -919,7 +1156,8 @@ public final class CosmicAiService {
 
         List<String> missing = new ArrayList<>(), extra = new ArrayList<>(), renamed = new ArrayList<>(),
                 omissions = new ArrayList<>(), actors = new ArrayList<>(), includes = new ArrayList<>(),
-                violations = new ArrayList<>(), unmeasured = new ArrayList<>();
+                violations = new ArrayList<>(), unmeasured = new ArrayList<>(),
+                wrongArea = new ArrayList<>(), extendsMissing = new ArrayList<>();
 
         for (UseCaseChunk c : chunks) {
             UseCase uc = modelById.get(c.id);
@@ -943,6 +1181,25 @@ public final class CosmicAiService {
             for (String inc : c.includedIds) {
                 if (chunkIds.contains(inc) && !uc.includesIds.contains(inc)) includes.add("[" + c.id + "] include " + inc + " (nei requisiti) assente nel modello");
             }
+            // v6.0 - appartenenza all'area funzionale (solo se i requisiti ne hanno una: i salvataggi < v5.0 e i documenti piatti no)
+            if (c.functionalAreaRef != null || c.functionalAreaName != null) {
+                String expectedKey = FunctionalArea.keyOf(c.functionalAreaRef, c.functionalAreaName, c.subsystem);
+                FunctionalArea actual = model.areaOf(uc);
+                if (actual == null || !expectedKey.equals(actual.id)) {
+                    wrongArea.add("[" + c.id + "] requisiti: area '" + c.functionalArea + "' -> modello: "
+                            + (actual == null ? "nessuna area" : "area '" + actual.label() + "'"));
+                }
+            }
+            // v6.0 - <<extend>> dagli Extension points: freccia da QUESTO use case (estensione) verso il base
+            for (UseCaseChunk.ExtendRef ref : c.extendsRefs) {
+                if (!chunkIds.contains(ref.targetId)) continue;
+                boolean extPresent = false;
+                for (CosmicJsonModel.ExtendRelation e : uc.extendsList) if (ref.targetId.equals(e.targetId)) extPresent = true;
+                if (!extPresent) {
+                    extendsMissing.add("[" + c.id + "] extend -> " + ref.targetId
+                            + (ref.extensionPoint.isEmpty() ? "" : " (" + ref.extensionPoint + ")") + " (nei requisiti) assente nel modello");
+                }
+            }
             if (uc.violation != null) violations.add("[" + c.id + "] " + uc.violation);
         }
         for (UseCase uc : model.allUseCases()) {
@@ -962,7 +1219,9 @@ public final class CosmicAiService {
                 + section(sb, "Use case senza alcuna misura COSMIC", unmeasured)
                 + section(sb, "Possibili frasi non coperte", omissions)
                 + section(sb, "Attori dei requisiti non associati", actors)
+                + section(sb, "Use case nell'AREA FUNZIONALE sbagliata rispetto ai requisiti", wrongArea)
                 + section(sb, "Relazioni <<include>> dei requisiti mancanti", includes)
+                + section(sb, "Relazioni <<extend>> (Extension points) dei requisiti mancanti", extendsMissing)
                 + section(sb, "Violazioni della regola minima COSMIC (>= 2 CFP, Entry + Write/Exit)", violations);
         sb.append(issues == 0 ? "\nEsito: il modello e' coerente con i requisiti.\n"
                 : "\nEsito: " + issues + " segnalazioni da verificare.\n");
@@ -1016,17 +1275,34 @@ public final class CosmicAiService {
         CosmicReport r = lastReport;
         if (m == null || r == null || !m.hasUseCases()) return "Nessuna analisi eseguita: il modello e' vuoto.";
         StringBuilder sb = new StringBuilder();
-        sb.append("Progetto: ").append(m.projectName).append(" | use case: ").append(m.useCaseCount())
-          .append(" | CFP totali: ").append(r.totalCfp).append("\n");
+        sb.append("Progetto: ").append(m.projectName).append(" | aree funzionali: ").append(r.areas.size())
+          .append(" | use case: ").append(m.useCaseCount()).append(" | CFP totali: ").append(r.totalCfp).append("\n");
+
+        // v6.0 - riepilogo per AREA FUNZIONALE (ID, nome, numero di use case, CFP dell'area): la chat risponde a
+        // "quanti CFP ha l'area F-PRE-04?" senza dover sommare l'elenco degli use case.
+        sb.append("\nAree funzionali (ID | nome | n. use case | CFP):\n");
+        for (AreaReport a : r.areas) {
+            if (sb.length() > AREA_CONTEXT_MAX_CHARS) { sb.append("(elenco aree troncato)\n"); break; }
+            sb.append("- ").append(a.id).append(" | ").append(a.name == null || a.name.isEmpty() ? a.label : a.name)
+              .append(" | ").append(a.useCases.size()).append(" UC | ").append(a.totalCfp).append(" CFP");
+            if (a.subsystem != null && !a.subsystem.isEmpty()) sb.append(" | sottosistema: ").append(a.subsystem);
+            sb.append("\n");
+        }
+
+        sb.append("\nUse case (per area):\n");
         Map<String, UseCaseReport> byId = new LinkedHashMap<>();
         for (UseCaseReport ur : r.allUseCases()) byId.put(ur.id, ur);
         for (UseCase uc : m.allUseCases()) {
-            if (sb.length() > 6000) { sb.append("(elenco troncato)\n"); break; }
+            if (sb.length() > CONTEXT_MAX_CHARS) { sb.append("(elenco troncato)\n"); break; }
             UseCaseReport ur = byId.get(uc.id);
             sb.append("- [").append(uc.id).append("] ").append(uc.name).append(" | ")
               .append(ur == null ? 0 : ur.totalCfp).append(" CFP");
-            if (uc.subsystem != null) sb.append(" | ").append(uc.subsystem);
+            if (uc.areaId != null) sb.append(" | area ").append(uc.areaId);
             if (uc.violation != null) sb.append(" | VIOLAZIONE");
+            if (!uc.extendsList.isEmpty()) {
+                sb.append(" | extend ->");
+                for (CosmicJsonModel.ExtendRelation e : uc.extendsList) sb.append(' ').append(e.targetId);
+            }
             sb.append("\n");
         }
         String lower = userMessage.toLowerCase();
@@ -1152,22 +1428,35 @@ public final class CosmicAiService {
             activeId = active == null ? null : active.getId();
         } catch (Exception ignored) { }
         dto.diagramId = activeId;
-        String parentId = null;
-        try {
-            IModelElement parent = vpUseCase.getParent();
-            parentId = parent == null ? null : parent.getId();
-        } catch (Exception ignored) { }
-        areaForNewUseCase(currentModel, parentId, activeId).addUseCase(dto);
+        areaForNewUseCase(currentModel, VpProjectReader.snapOf(vpUseCase), activeId).addUseCase(dto);
         return dto;
     }
 
     /**
-     * v5.0 - In quale area finisce uno use case apparso su VP senza passare dal generatore: quella il cui PACKAGE lo
-     * contiene; altrimenti quella del DIAGRAMMA attivo; altrimenti l'area di default.
+     * v5.0 / v6.0 - In quale area finisce uno use case apparso su VP senza passare dal generatore, in quest'ordine:
+     * <ol>
+     *   <li>l'area il cui contenitore VP (ISystem o package) lo contiene gia' (id);</li>
+     *   <li>v6.0: l'area omonima del contenitore reale di VP; se il modello non ne ha una (progetto disegnato a mano, senza
+     *       .cosmic.json) la si CREA con il nome del contenitore e, se c'e', il package "sottosistema" nonno: gli use case
+     *       si raggruppano nelle aree vere invece di finire tutti in General;</li>
+     *   <li>l'area del DIAGRAMMA attivo;</li>
+     *   <li>l'area di default.</li>
+     * </ol>
      */
-    private static FunctionalArea areaForNewUseCase(CosmicJsonModel model, String parentVpId, String activeDiagramId) {
-        FunctionalArea a = model.findAreaByContainerId(parentVpId);   // genitore = ISystem (v5.1) o package (v5.0)
-        if (a == null) a = model.findAreaByDiagramId(activeDiagramId);
+    private static FunctionalArea areaForNewUseCase(CosmicJsonModel model, VpProjectReader.UseCaseSnap snap, String activeDiagramId) {
+        FunctionalArea a = model.findAreaByContainerId(snap.parentVpId);   // genitore = ISystem (v5.1) o package (v5.0)
+        if (a != null) return a;
+        VpProjectReader.ContainerSnap container = snap.areaContainer();
+        if (container != null) {
+            a = model.findAreaByVpName(container.name);
+            if (a == null) a = model.findOrCreateArea(null, container.name, snap.subsystemName());
+            if (VpProjectReader.ContainerSnap.SYSTEM.equals(container.kind) && a.vpSystemId == null) a.vpSystemId = container.vpId;
+            VpProjectReader.ContainerSnap pkg = snap.areaPackage();
+            if (pkg != null && a.vpPackageId == null) a.vpPackageId = pkg.vpId;
+            else if (pkg == null && VpProjectReader.ContainerSnap.PACKAGE.equals(container.kind) && a.vpPackageId == null) a.vpPackageId = container.vpId;
+            return a;
+        }
+        a = model.findAreaByDiagramId(activeDiagramId);
         return a != null ? a : model.defaultArea();
     }
 
@@ -1257,6 +1546,18 @@ public final class CosmicAiService {
 
     /** CFP "nello scope" del diagramma attivo (Epic 3) + totale di progetto, verso la UI. Solo EDT. */
     private void publishCurrentScope() {
+        publishCurrentScope(false);
+    }
+
+    /**
+     * v6.0 - Il watcher lo chiama ogni {@value #DIAGRAM_SCOPE_WATCHER_INTERVAL_MS} ms. Ricalcolare
+     * {@code computeScoped(...)} (scansione di tutti gli use case) ha senso solo se e' cambiato qualcosa: il diagramma
+     * attivo (id e nome), il modello (contatore di revisione e report) o il destinatario (dialog riaperto). Altrimenti il
+     * giro costa solo una lettura di {@code getActiveDiagram()}.
+     *
+     * @param force ripubblica comunque (es. la UI ha appena ricevuto un albero nuovo)
+     */
+    private void publishCurrentScope(boolean force) {
         CosmicAnalysisListener ui = activeUiListener;
         CosmicJsonModel model = currentModel;
         CosmicReport total = lastReport;
@@ -1269,12 +1570,26 @@ public final class CosmicAiService {
         }
         String id = active == null ? null : active.getId();
         String name = active == null ? null : active.getName();
+        if (!force && ui == publishedUi && total == publishedReport && modelRevision == publishedRevision
+                && Objects.equals(id, lastActiveDiagramId) && Objects.equals(name, publishedDiagramName)) {
+            return;                                   // ne' diagramma ne' modello cambiati: niente ricalcolo
+        }
         Set<String> ids = new HashSet<>();
         if (id != null) for (UseCase uc : model.allUseCases()) if (id.equals(uc.diagramId)) ids.add(uc.id);
         CosmicReport scoped = new CosmicCalculator().computeScoped(model, ids);
         lastActiveDiagramId = id;
+        publishedDiagramName = name;
+        publishedRevision = modelRevision;
+        publishedReport = total;
+        publishedUi = ui;
+        scopeComputations++;
         ui.onScopeChanged(name, scoped, total);
     }
+
+    /** Quante volte e' stato davvero ricalcolato lo scope (test e diagnostica). */
+    private int scopeComputations;
+
+    int scopeComputationCount() { return scopeComputations; }
 
     private static Object endOf(Object relationship, String getter) {
         return VpProjectReader.endOf(relationship, getter);
@@ -1289,6 +1604,7 @@ public final class CosmicAiService {
     /** Segna il modello come modificato: verra' scritto nel progetto tra {@link #PERSIST_DEBOUNCE_MS} ms (EDT). */
     private void markDirty() {
         if (currentModel == null) return;
+        modelRevision++;                 // v6.0: invalida la cache di publishCurrentScope
         persistDirty = true;
         if (persistTimer != null) persistTimer.restart();
     }
@@ -1302,7 +1618,12 @@ public final class CosmicAiService {
         CosmicJsonModel model = currentModel;
         IProject project = modelProject;
         if (model == null || project == null) { persistDirty = false; return; }
-        if (ApplicationManager.instance().getProjectManager().getProject() != project) return;
+        // v6.0 - guardia sull'identita' LOGICA: mai scrivere il modello nel sidecar di un altro progetto, anche se VP ha
+        // riusato la stessa istanza di IProject. Si scrive sull'istanza attiva (e' quella che ha il percorso aggiornato).
+        IProject active = ApplicationManager.instance().getProjectManager().getProject();
+        if (active == null || !isModelOf(active)) return;
+        project = active;
+        modelProject = active;
         suppressSync.incrementAndGet();
         try {
             // requisiti originali inclusi: servono a "Valida Modello vs Requisiti" anche dopo un riavvio di VP
@@ -1333,7 +1654,7 @@ public final class CosmicAiService {
     private void handleProjectPreSave(IProject project) {
         try {
             onEdtAndWait(() -> {
-                if (project != modelProject || currentModel == null) return;
+                if (currentModel == null || !isModelOf(project)) return;
                 persistDirty = true;
                 flushPersistence();
             });
@@ -1348,25 +1669,89 @@ public final class CosmicAiService {
      */
     private void handleProjectSaved(IProject project) {
         SwingUtilities.invokeLater(() -> {
-            if (project != modelProject || currentModel == null) return;
+            if (currentModel == null || !isModelOf(project)) return;
+            modelProject = project;
+            modelIdentity = ProjectIdentity.of(project);          // v6.0: adotta il nuovo percorso (primo salvataggio / Salva con nome)
+            if (project == watchedProject) watchedIdentity = modelIdentity;
             lastPersistLogged = null;          // il percorso puo' essere cambiato: si rilogga la destinazione
             persistDirty = true;
             flushPersistence();
         });
     }
 
+    /**
+     * v6.0 - File > New Project: il modello COSMIC del progetto precedente NON appartiene al nuovo. Si azzera subito
+     * tutto (modello, report, requisiti, chat, generatore) e si avvisa la UI con {@code onModelCleared()}, senza
+     * aspettare il giro del watcher.
+     */
+    private void handleProjectNewed(IProject project) {
+        SwingUtilities.invokeLater(() -> {
+            if (analysisRunning.get()) cancelAnalysis();            // la run apparteneva al progetto che si sta chiudendo
+            IProject active = project != null ? project : ApplicationManager.instance().getProjectManager().getProject();
+            modelChangeListener.detachAllPropertyListeners();
+            clearModelState();
+            if (active != null) bindProject(active);
+        });
+    }
+
     private void handleProjectAfterOpened(IProject project) {
-        SwingUtilities.invokeLater(() -> loadPersistedModel(project));
+        SwingUtilities.invokeLater(() -> {
+            IProject active = project != null ? project : ApplicationManager.instance().getProjectManager().getProject();
+            if (active == null) return;
+            bindProject(active);                                    // listener + PropertyChangeListener sugli elementi gia' presenti
+            loadPersistedModel(active, true);                       // forza il ricaricamento del progetto appena aperto
+        });
+    }
+
+    /** true se {@code project} e' il progetto (logico) a cui appartiene il modello in memoria. */
+    private boolean isModelOf(IProject project) {
+        return project != null && ProjectIdentity.same(modelIdentity, ProjectIdentity.of(project));
+    }
+
+    /**
+     * v6.0 - Azzera TUTTO lo stato in memoria legato a un progetto ({@code currentModel, lastReport, lastChunks, chatHistory,
+     * activeGenerator}, id noti, persistenza pendente) e notifica la UI con {@code onModelCleared()}. Non tocca mai il
+     * sidecar su disco. Solo EDT.
+     */
+    private void clearModelState() {
+        currentModel = null;
+        lastReport = null;
+        lastChunks = Collections.emptyList();
+        knownUseCaseIds = new HashSet<>();
+        activeGenerator = null;
+        persistDirty = false;
+        if (persistTimer != null) persistTimer.stop();
+        synchronized (chatHistory) { chatHistory.clear(); }
+        modelProject = null;
+        modelIdentity = null;
+        lastPersistLogged = null;
+        lastPersistError = null;
+        manualUseCaseCounter = 0;
+        modelRevision++;
+        publishedReport = null;
+        publishedUi = null;
+        lastActiveDiagramId = null;
+        publishedDiagramName = null;
+        CosmicAnalysisListener ui = uiListener();
+        if (ui != null) ui.onModelCleared();
     }
 
     /**
      * Ripopola il modello dal progetto (se contiene un JSON COSMIC), lo riconcilia con quello che c'e' davvero sul
      * canvas e lo pubblica sulla UI. Se il progetto non ha un modello salvato e prima era attivo quello di un altro
      * progetto, lo stato viene azzerato (mai mescolare due progetti). Solo EDT; idempotente.
+     *
+     * @param reload true (progetto appena aperto): rilegge il sidecar anche se il modello in memoria e' dello stesso progetto
      */
-    private void loadPersistedModel(IProject project) {
+    private void loadPersistedModel(IProject project, boolean reload) {
         if (project == null || analysisRunning.get()) return;
-        if (modelProject == project && currentModel != null) return;     // il modello in memoria e' gia' quello di questo progetto
+        boolean sameProject = currentModel != null && isModelOf(project);
+        if (sameProject && !reload) {                                    // il modello in memoria e' gia' quello di questo progetto
+            modelProject = project;
+            modelIdentity = ProjectIdentity.of(project);
+            return;
+        }
+        boolean foreignState = (currentModel != null || modelIdentity != null) && !isModelOf(project);
         CosmicAnalysisListener ui = uiListener();
 
         String json = null;
@@ -1378,17 +1763,15 @@ public final class CosmicAiService {
         }
 
         if (json == null) {
-            if (modelProject != project) {
-                boolean hadModel = currentModel != null;
-                currentModel = null;
-                lastReport = null;
-                lastChunks = Collections.emptyList();
-                knownUseCaseIds = new HashSet<>();
-                activeGenerator = null;
-                persistDirty = false;
-                modelProject = project;
-                if (hadModel && ui != null) ui.onModelCleared();
+            if (foreignState) {
+                // il nuovo progetto non ha un .cosmic.json: il vecchio stato va svuotato PRIMA di mostrare qualunque cosa
+                clearModelState();
             }
+            if (currentModel == null) {
+                modelProject = project;
+                modelIdentity = ProjectIdentity.of(project);
+            }
+            modelChangeListener.attachToExistingElements(project);
             return;
         }
 
@@ -1400,6 +1783,7 @@ public final class CosmicAiService {
         } catch (RuntimeException e) {
             String text = "Modello COSMIC salvato nel progetto non leggibile (" + e.getMessage() + "): ignorato.";
             if (ui != null) ui.onLog(text); else System.out.println("[COSMIC AI] " + text);
+            if (foreignState) clearModelState();                          // mai lasciare visibile il modello di un altro progetto
             return;
         }
 
@@ -1408,16 +1792,19 @@ public final class CosmicAiService {
 
         currentModel = model;
         modelProject = project;
+        modelIdentity = ProjectIdentity.of(project);
         lastChunks = restoredChunks;
         activeGenerator = null;
         knownUseCaseIds = new HashSet<>();
         for (UseCase uc : model.allUseCases()) knownUseCaseIds.add(uc.id);
         manualUseCaseCounter = 0;
+        modelRevision++;
         CosmicCalculator calculator = new CosmicCalculator();
         lastReport = calculator.compute(model);
         calculator.applyViolationFlags(model, lastReport);
         synchronized (chatHistory) { chatHistory.clear(); }
         if (changed) markDirty();
+        modelChangeListener.attachToExistingElements(project);            // v6.0: rename in tempo reale anche dopo la riapertura
 
         if (ui != null) {
             ui.onLog("Modello COSMIC ripristinato dal progetto: " + model.useCaseCount() + " use case, "
@@ -1431,7 +1818,7 @@ public final class CosmicAiService {
             for (String n : notes) ui.onLog("  riconciliazione: " + n);
             ui.onAnalysisCompleted(model, lastReport);
         }
-        publishCurrentScope();
+        publishCurrentScope(true);
     }
 
     /** Chiamato dal dialog quando viene mostrato: se esiste gia' un modello (es. ripristinato dal .vpp) lo mostra subito. */
@@ -1441,8 +1828,10 @@ public final class CosmicAiService {
             CosmicReport report = lastReport;
             if (listener != null && model != null && report != null && !analysisRunning.get()) {
                 listener.onAnalysisCompleted(model, report);
+            } else if (listener != null && model == null && !analysisRunning.get()) {
+                listener.onModelCleared();            // v6.0: nessun modello per il progetto attivo: mai mostrare uno stato vecchio
             }
-            publishCurrentScope();
+            publishCurrentScope(true);
         });
     }
 
@@ -1504,7 +1893,7 @@ public final class CosmicAiService {
                 uc.id = nextManualUseCaseId(model);
                 uc.vpElementId = u.vpId;
                 uc.name = u.name.isEmpty() ? uc.id : u.name;
-                areaForNewUseCase(model, u.parentVpId, null).addUseCase(uc);
+                areaForNewUseCase(model, u, null).addUseCase(uc);
                 byVp.put(u.vpId, uc);
                 added++;
                 changed = true;
@@ -1837,14 +2226,16 @@ public final class CosmicAiService {
             throw new IllegalStateException("Il progetto non contiene use case (oppure l'Open API non ha permesso di enumerarli).");
         }
         CosmicJsonModel model = currentModel;
-        if (model == null || modelProject != project) {
+        if (model == null || !isModelOf(project)) {
             model = new CosmicJsonModel();
             model.projectName = "Progetto Visual Paradigm";
             currentModel = model;
             modelProject = project;
+            modelIdentity = ProjectIdentity.of(project);
             lastChunks = Collections.emptyList();
             knownUseCaseIds = new HashSet<>();
             manualUseCaseCounter = 0;
+            modelRevision++;
         }
         Map<String, UseCase> byVp = new LinkedHashMap<>();
         for (UseCase uc : model.allUseCases()) if (uc.vpElementId != null) byVp.put(uc.vpElementId, uc);
@@ -1862,7 +2253,7 @@ public final class CosmicAiService {
                     activeId = active == null ? null : active.getId();
                 } catch (Exception ignored) { }
                 uc.diagramId = activeId;
-                areaForNewUseCase(model, u.parentVpId, activeId).addUseCase(uc);
+                areaForNewUseCase(model, u, activeId).addUseCase(uc);
                 byVp.put(u.vpId, uc);
             } else if (!u.name.isEmpty() && !u.name.equals(uc.name)) {
                 applyRename(uc, u.name);
@@ -1946,7 +2337,7 @@ public final class CosmicAiService {
         try {
             List<String> notes = new ArrayList<>();
             IProject project = ApplicationManager.instance().getProjectManager().getProject();
-            if (model != null && project != null && project == modelProject) {
+            if (model != null && project != null && isModelOf(project)) {
                 suppressSync.incrementAndGet();
                 try {
                     syncModelWithVp(project, model, notes);
@@ -1958,10 +2349,17 @@ public final class CosmicAiService {
                 CosmicCalculator calculator = new CosmicCalculator();
                 lastReport = calculator.compute(model);
                 calculator.applyViolationFlags(model, lastReport);
-                for (UseCase uc : model.allUseCases()) {
-                    try {
-                        VisualFeedbackApplier.applyToUseCase(uc, findUseCaseReport(lastReport, uc.id));
-                    } catch (Exception ignored) { /* use case senza elemento su VP */ }
+                // v6.0 - stereotipi/descrizioni si riscrivono con la sync sospesa: senza suppressSync ogni setDescription()
+                // rimbalzerebbe sui listener (property change) e rilancerebbe ricalcoli a cascata.
+                suppressSync.incrementAndGet();
+                try {
+                    for (UseCase uc : model.allUseCases()) {
+                        try {
+                            VisualFeedbackApplier.applyToUseCase(uc, findUseCaseReport(lastReport, uc.id));
+                        } catch (Exception ignored) { /* use case senza elemento su VP */ }
+                    }
+                } finally {
+                    suppressSync.decrementAndGet();
                 }
             }
             StringBuilder sum = new StringBuilder();
@@ -2034,11 +2432,30 @@ public final class CosmicAiService {
         return t.length() <= max ? t : t.substring(0, max) + "...";
     }
 
-    /** Come lo script del professore: ritenta con backoff esponenziale (5s, 10s, ...), ma con un numero massimo di tentativi. */
+    /** Un errore I/O che arriva in meno di questo tempo su una connessione riusata e' quasi certamente un socket Keep-Alive morto. */
+    private static final long STALE_CONNECTION_MAX_MS = 3_000L;
+
+    /**
+     * Come lo script del professore: ritenta con backoff esponenziale (5s, 10s, ...), ma con un numero massimo di tentativi.
+     *
+     * <h3>v6.0 - niente piu' pause silenziose</h3>
+     * LM Studio chiude i socket inattivi dopo pochi secondi: la richiesta successiva, inviata su una connessione gia'
+     * chiusa dal server, falliva subito con {@code IOException} (EOF / "header parser received no bytes" / reset) e il vecchio
+     * ciclo dormiva 5s prima di riprovare (la GPU restava ferma). Ora:
+     * <ul>
+     *   <li>un fallimento VELOCE di quel tipo viene ritentato SUBITO, una volta per chiamata, senza attesa e senza
+     *       consumare un tentativo (il JDK apre una connessione nuova);</li>
+     *   <li>il backoff resta solo per gli errori veri o ripetuti (server giu', timeout, 5xx);</li>
+     *   <li>ogni retry viene scritto nel log della UI con il motivo e l'attesa prevista.</li>
+     * </ul>
+     */
     private String callLlmWithRetry(String systemPrompt, String userText) throws IOException, InterruptedException {
         IOException last = null;
-        for (int attempt = 1; attempt <= LLM_MAX_ATTEMPTS; attempt++) {
+        boolean freeRetryUsed = false;
+        int attempt = 1;
+        while (attempt <= LLM_MAX_ATTEMPTS) {
             checkCancelled();
+            final long started = System.currentTimeMillis();
             try {
                 return extractAssistantContent(callLlm(systemPrompt, userText));
             } catch (LlmConfigException e) {
@@ -2050,11 +2467,59 @@ public final class CosmicAiService {
                 }
                 last = e;
             } catch (IOException e) {
-                last = e;   // connessione rifiutata, timeout, risposta vuota...
+                last = e;   // connessione rifiutata, timeout, risposta vuota, socket Keep-Alive chiuso dal server...
+                if (!freeRetryUsed && isStaleConnection(e) && System.currentTimeMillis() - started < STALE_CONNECTION_MAX_MS) {
+                    freeRetryUsed = true;
+                    llmLog("LLM: connessione Keep-Alive chiusa dal server (" + describe(e) + "): ritento subito su una connessione nuova, senza attesa.");
+                    continue;                // stesso numero di tentativo, nessuna pausa
+                }
             }
-            if (attempt < LLM_MAX_ATTEMPTS) Thread.sleep(LLM_RETRY_BASE_MS << (attempt - 1));
+            if (attempt < LLM_MAX_ATTEMPTS) {
+                long wait = LLM_RETRY_BASE_MS << (attempt - 1);
+                llmLog("LLM: tentativo " + attempt + "/" + LLM_MAX_ATTEMPTS + " fallito (" + describe(last) + "): nuovo tentativo tra "
+                        + (wait / 1000) + "s.");
+                Thread.sleep(wait);
+            } else {
+                llmLog("LLM: tentativo " + attempt + "/" + LLM_MAX_ATTEMPTS + " fallito (" + describe(last) + "): nessun altro tentativo.");
+            }
+            attempt++;
         }
         throw last == null ? new IOException("LLM non raggiungibile") : last;
+    }
+
+    /**
+     * Connessione riusata dal pool e gia' chiusa dal server (non un server spento: "connection refused", timeout di
+     * connessione e DNS NON rientrano).
+     */
+    static boolean isStaleConnection(IOException e) {
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof ConnectException || t instanceof java.net.UnknownHostException
+                    || t instanceof java.net.http.HttpTimeoutException) {
+                return false;
+            }
+        }
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            String m = t.getMessage() == null ? "" : t.getMessage().toLowerCase();
+            if (t instanceof java.io.EOFException || t instanceof java.net.SocketException
+                    || m.contains("header parser received no bytes") || m.contains("connection reset")
+                    || m.contains("unexpected end of file") || m.contains("broken pipe")
+                    || m.contains("connection closed") || m.contains("eof")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String describe(Throwable e) {
+        if (e == null) return "errore sconosciuto";
+        String m = e.getMessage();
+        return e.getClass().getSimpleName() + (m == null || m.isEmpty() ? "" : ": " + abbreviate(m, 160));
+    }
+
+    /** Scrive nel log della UI (EDT) o, se non c'e' una UI, sulla console con un prefisso chiaro. Chiamabile da qualunque thread. */
+    private void llmLog(String message) {
+        CosmicAnalysisListener l = uiListener();
+        if (l != null) postLog(l, message); else System.out.println("[COSMIC AI][llm] " + message);
     }
 
     private String callLlm(String systemPrompt, String userText) throws IOException, InterruptedException {

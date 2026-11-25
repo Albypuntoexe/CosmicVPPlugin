@@ -9,9 +9,17 @@ import com.vp.plugin.model.IProjectDiagramListener;
 import com.vp.plugin.model.IProjectListener;
 import com.vp.plugin.model.IProjectModelListener;
 
+import com.cosmic.vpplugin.service.VpModelLookup;
+
+import com.vp.plugin.model.IActor;
+import com.vp.plugin.model.IUseCase;
+import com.vp.plugin.model.factory.IModelElementFactory;
+
 import java.beans.PropertyChangeEvent;
 import java.beans.PropertyChangeListener;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.function.BiConsumer;
@@ -67,6 +75,9 @@ public class CosmicModelChangeListener implements IProjectListener, IProjectDiag
     /** Epic 4: invocato su aggiunta/rimozione manuale di una freccia <<extend>> (elemento, added). */
     private BiConsumer<IExtend, Boolean> onExtendChanged = (extend, added) -> { };
 
+    /** v6.0: nuovo progetto creato (File > New Project): lo stato COSMIC del progetto precedente va azzerato. */
+    private Consumer<IProject> onProjectNewed = project -> { };
+
     /** v4.0: progetto appena aperto (ricaricare il modello COSMIC salvato nel .vpp). */
     private Consumer<IProject> onProjectAfterOpened = project -> { };
 
@@ -99,6 +110,10 @@ public class CosmicModelChangeListener implements IProjectListener, IProjectDiag
         this.onIncludeChanged = (callback != null) ? callback : (include, added) -> { };
     }
 
+    public void setOnProjectNewed(Consumer<IProject> callback) {
+        this.onProjectNewed = (callback != null) ? callback : (project -> { });
+    }
+
     public void setOnProjectAfterOpened(Consumer<IProject> callback) {
         this.onProjectAfterOpened = (callback != null) ? callback : (project -> { });
     }
@@ -122,6 +137,7 @@ public class CosmicModelChangeListener implements IProjectListener, IProjectDiag
     @Override
     public void projectNewed(IProject project) {
         log("Progetto creato: " + safeName(project));
+        try { onProjectNewed.accept(project); } catch (RuntimeException e) { log("onProjectNewed: " + e); }
     }
 
     @Override
@@ -223,6 +239,50 @@ public class CosmicModelChangeListener implements IProjectListener, IProjectDiag
                     + safeName(model) + " (" + ex.getClass().getSimpleName() + "): rename/description "
                     + "non verranno sincronizzati in tempo reale per questo elemento.");
         }
+    }
+
+    /**
+     * v6.0 - Aggancia il {@link PropertyChangeListener} a TUTTI gli {@code IUseCase} e {@code IActor} gia' presenti nel
+     * progetto. {@code modelAdded} scatta solo per gli elementi creati a progetto aperto: dopo la riapertura di un .vpp
+     * salvato i rename sul canvas non sarebbero piu' intercettati. L'operazione e' idempotente (la
+     * {@link WeakHashMap} impedisce doppie registrazioni): si puo' richiamare a ogni (ri)caricamento del progetto.
+     *
+     * @return il numero di elementi NUOVI agganciati in questa chiamata
+     */
+    public int attachToExistingElements(IProject project) {
+        if (project == null) {
+            return 0;
+        }
+        int attached = 0;
+        for (String type : new String[]{IModelElementFactory.MODEL_TYPE_USE_CASE, IModelElementFactory.MODEL_TYPE_ACTOR}) {
+            for (Object o : VpModelLookup.elementsOfType(project, type)) {
+                if ((o instanceof IUseCase || o instanceof IActor) && !attachedPropertyListeners.containsKey((IModelElement) o)) {
+                    attachPropertyChangeListener((IModelElement) o);
+                    if (attachedPropertyListeners.containsKey((IModelElement) o)) {
+                        attached++;
+                    }
+                }
+            }
+        }
+        if (attached > 0) {
+            log("PropertyChangeListener agganciato a " + attached + " elementi gia' presenti (use case/attori).");
+        }
+        return attached;
+    }
+
+    /** v6.0 - Stacca i listener di proprieta' da tutti gli elementi (cambio/chiusura del progetto). */
+    public void detachAllPropertyListeners() {
+        List<IModelElement> elements = new ArrayList<>(attachedPropertyListeners.keySet());
+        for (IModelElement e : elements) {
+            if (e != null) {
+                detachPropertyChangeListener(e);
+            }
+        }
+    }
+
+    /** Quanti elementi hanno un PropertyChangeListener agganciato (diagnostica e test). */
+    public int attachedElementCount() {
+        return attachedPropertyListeners.size();
     }
 
     private void detachPropertyChangeListener(IModelElement model) {

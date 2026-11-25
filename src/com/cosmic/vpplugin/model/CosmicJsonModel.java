@@ -99,6 +99,20 @@ public final class CosmicJsonModel {
     }
 
     /**
+     * v6.0 - L'area che ha lo stesso NOME di un contenitore VP (System Boundary o package): confronta etichetta
+     * ("F-PRE-04: Commissioned rooms management"), nome e codice senza distinguere maiuscole/minuscole e spazi multipli.
+     * Serve a riconoscere le aree di un progetto VP disegnato a mano. Null se nessuna area coincide.
+     */
+    public FunctionalArea findAreaByVpName(String vpName) {
+        String key = actorKey(vpName);
+        if (key.isEmpty()) return null;
+        for (FunctionalArea a : areas) {
+            if (key.equals(actorKey(a.label())) || key.equals(actorKey(a.name)) || key.equals(actorKey(a.id))) return a;
+        }
+        return null;
+    }
+
+    /**
      * Restituisce l'area identificata da {@code ref} (es. "F-PRE-04"), oppure da {@code subsystem + nome} se il
      * documento non da' un codice; la crea se non esiste. Con ref e nome entrambi vuoti: l'area di default.
      */

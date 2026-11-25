@@ -116,6 +116,19 @@ public final class ProjectModelStore {
         }
     }
 
+    /**
+     * v6.0 - Percorso del file .vpp del progetto, per l'identita' logica del progetto ({@code ProjectIdentity}); null se il
+     * progetto non e' (ancora) su disco o se l'Open API non espone il percorso. Non lancia mai eccezioni.
+     */
+    public static File projectFileOrNull(IProject project) {
+        if (project == null) return null;
+        try {
+            return projectFileOf(project);
+        } catch (StoreException | RuntimeException e) {
+            return null;
+        }
+    }
+
     /** Percorso del sidecar, per i messaggi all'utente. */
     public static String locationOf(IProject project) {
         try {

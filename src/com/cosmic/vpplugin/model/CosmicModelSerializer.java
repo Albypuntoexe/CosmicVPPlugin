@@ -59,8 +59,11 @@ public final class CosmicModelSerializer {
      * Versione dello schema di persistenza (da incrementare se un campo cambia significato).
      * v2 (plugin 4.1): aggiunge la sezione "requirements".
      * v3 (plugin 5.0): gerarchia "functionalAreas" (attori e use case annidati nell'area) e area nei requisiti.
+     * v4 (plugin 6.0): i requisiti portano anche "extensionPoints" (voci dichiarate) ed "extendsRefs" (relazioni
+     * &lt;&lt;extend&gt;&gt; risolte). SOLO campi aggiuntivi: i file v1-v3 si leggono ancora (campi mancanti = liste vuote) e un
+     * lettore v3 ignora i campi nuovi; il modello (use case, aree, {@code extendsList}) ha lo stesso formato della v3.
      */
-    public static final int SCHEMA_VERSION = 3;
+    public static final int SCHEMA_VERSION = 4;
 
     private CosmicModelSerializer() { }
 
@@ -148,6 +151,15 @@ public final class CosmicModelSerializer {
         field(sb, 3, "functionalAreaName", c.functionalAreaName).append(",\n");
         stringArray(sb, 3, "primaryActors", c.primaryActors).append(",\n");
         stringArray(sb, 3, "includedIds", c.includedIds).append(",\n");
+        stringArray(sb, 3, "extensionPoints", c.declaredExtensionPoints).append(",\n");
+        indent(sb, 3).append("\"extendsRefs\": [");
+        for (int i = 0; i < c.extendsRefs.size(); i++) {
+            UseCaseChunk.ExtendRef r = c.extendsRefs.get(i);
+            sb.append(i == 0 ? "" : ", ").append("{");
+            inline(sb, "targetId", r.targetId).append(", ");
+            inline(sb, "extensionPoint", r.extensionPoint).append("}");
+        }
+        sb.append("],\n");
         stringArray(sb, 3, "scenarioLines", c.scenarioLines).append("\n");
         indent(sb, 2).append("}");
     }
@@ -393,11 +405,19 @@ public final class CosmicModelSerializer {
             strings(c.get("primaryActors"), actors);
             strings(c.get("includedIds"), includes);
             strings(c.get("scenarioLines"), lines);
+            List<String> declared = new ArrayList<>();                       // v6.0 (assenti nei file v1-v3: liste vuote)
+            strings(c.get("extensionPoints"), declared);
+            List<UseCaseChunk.ExtendRef> refs = new ArrayList<>();
+            for (Object ro : list(c.get("extendsRefs"))) {
+                Map<String, Object> r = map(ro);
+                String target = r == null ? null : str(r.get("targetId"), null);
+                if (target != null) refs.add(new UseCaseChunk.ExtendRef(target, str(r.get("extensionPoint"), "")));
+            }
             try {
                 out.add(UseCaseChunk.restore((int) num(c.get("index"), out.size() + 1), id, str(c.get("name"), ""),
                         str(c.get("reference"), null), str(c.get("subsystem"), null),
                         str(c.get("functionalAreaRef"), null), str(c.get("functionalAreaName"), null),
-                        actors, includes, lines));
+                        actors, includes, declared, refs, lines));
             } catch (RuntimeException ignored) { /* chunk malformato: scartato */ }
         }
         return out;

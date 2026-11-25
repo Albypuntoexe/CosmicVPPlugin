@@ -76,6 +76,13 @@ public final class UseCaseChunker {
             "^\\s*(" + REF_ID + "(?:\\s*,\\s*[A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)*)*)\\s*[:\\-\\u2013\\u2014]\\s*(.+?)\\s*$");
     /** Numerazione letterale davanti al titolo ("2.4 F-PRE-04: ..."): solo la forma a piu' livelli, o un numero seguito da un codice F-. */
     private static final Pattern HEADING_NUMBERING = Pattern.compile("^(?:\\d+(?:\\.\\d+)+[.)]?\\s+|\\d+[.)]?\\s+(?=F[-_]))");
+    /** v6.0 - Riga della tabella "Extension points<TAB>Step No. 3 - Insert new room Step No. 6 - View room details". */
+    private static final Pattern EXTENSION_ROW = Pattern.compile("(?i)^\\s*extension\\s+points?\\b[\\s:|]*(.*)$");
+    /** Separa le voci attaccate sulla stessa riga: ogni "Step No. N" ne apre una nuova. */
+    private static final Pattern EXTENSION_SPLIT = Pattern.compile("(?i)(?=\\bstep\\s+no\\.?\\s*\\d)");
+    /** "Step No. 3 - Insert new room" -> gruppo 1 = "3", gruppo 2 = nome dello use case che estende. */
+    private static final Pattern EXTENSION_ENTRY = Pattern.compile(
+            "(?i)^step\\s+no\\.?\\s*(\\d+[a-z]?)\\s*[:\\-\\u2013\\u2014]\\s*(.+?)\\s*$");
     private static final Pattern TOC_LINE = Pattern.compile(".*(?:\\.{3,}|\\t)\\s*\\d+\\s*$");
 
     private static final int SIZE_FALLBACK_CHARS = 3500;
@@ -411,9 +418,15 @@ public final class UseCaseChunker {
             String idFromRow = null;
             String nameFromRow = null;
             String actorRaw = null;
+            List<String> declaredExtensions = new ArrayList<>();
             int headLimit = b.scenarioStart >= 0 ? b.scenarioStart : b.lines.size();
             for (int i = 0; i < headLimit; i++) {
                 String l = b.lines.get(i);
+                Matcher em = EXTENSION_ROW.matcher(l);
+                if (declaredExtensions.isEmpty() && em.matches()) {
+                    declaredExtensions.addAll(parseExtensionPoints(em.group(1)));
+                    continue;
+                }
                 Matcher idm = ID_ROW.matcher(l);
                 if (idRowNotYet(idFromRow) && idm.matches()) {
                     idFromRow = idm.group(1);
@@ -480,9 +493,167 @@ public final class UseCaseChunker {
 
             chunks.add(new UseCaseChunk(chunks.size() + 1, unique, name, reference, b.subsystem,
                     b.areaRef, b.areaName,
-                    parseActors(actorRaw), new ArrayList<>(includes), scenario));
+                    parseActors(actorRaw), new ArrayList<>(includes),
+                    declaredExtensions, Collections.<UseCaseChunk.ExtendRef>emptyList(), scenario));
         }
-        return chunks;
+        return resolveExtensions(chunks, warnings);
+    }
+
+    // ------------------------------------------------------------------ v6.0: Extension points -> <<extend>>
+
+    /**
+     * "Step No. 3 - Insert new room Step No. 6 - View room details" -> due voci; "N/A" / vuoto -> nessuna. Ogni voce e'
+     * normalizzata in "Step No. N - Nome" (trattini lunghi e spazi irregolari ridotti). Una riga senza il prefisso
+     * "Step No." resta una voce unica (o piu' voci separate da ';').
+     */
+    static List<String> parseExtensionPoints(String raw) {
+        List<String> out = new ArrayList<>();
+        String value = raw == null ? "" : raw.trim();
+        if (value.isEmpty() || Arrays.asList("n/a", "na", "none", "-", "tbd").contains(value.toLowerCase())) {
+            return out;
+        }
+        for (String part : EXTENSION_SPLIT.split(value)) {
+            for (String piece : part.split(";")) {
+                String entry = clean(piece);
+                if (entry == null || entry.isEmpty() || Arrays.asList("n/a", "na", "none", "-", "tbd").contains(entry.toLowerCase())) {
+                    continue;
+                }
+                Matcher m = EXTENSION_ENTRY.matcher(entry);
+                out.add(m.matches() ? "Step No. " + m.group(1) + " - " + clean(m.group(2)) : entry);
+            }
+        }
+        return out;
+    }
+
+    /** Nome dello use case estensione contenuto in una voce ("Step No. 3 - Insert new room" -> "Insert new room"). */
+    static String extensionTargetName(String entry) {
+        Matcher m = EXTENSION_ENTRY.matcher(entry);
+        return m.matches() ? clean(m.group(2)) : clean(entry);
+    }
+
+    /** Chiave di confronto dei nomi: minuscole, apostrofi/virgolette e punteggiatura ridotti a spazi singoli. */
+    static String nameKey(String s) {
+        if (s == null) {
+            return "";
+        }
+        return s.toLowerCase().replaceAll("[\\u2018\\u2019'`\"\\u201c\\u201d]", "").replaceAll("[^\\p{L}\\p{N}]+", " ").trim();
+    }
+
+    /**
+     * Risolve le voci "Extension points" contro gli use case del documento. In UML l'extension point e' dello use case
+     * BASE (quello che dichiara la riga) e il nome dopo "Step No. N -" e' lo use case che lo ESTENDE: la relazione viene
+     * quindi registrata sul chunk dell'estensione, con la freccia estensione -> base (come {@code UseCaseDiagramGenerator.drawExtend}).
+     * Il nome si cerca prima per uguaglianza esatta (ignorando maiuscole e punteggiatura), poi per inclusione se
+     * univoca; tra piu' omonimi si preferisce la stessa area funzionale, poi lo stesso sottosistema, poi il piu' vicino
+     * nel documento. Le voci senza use case corrispondente (es. un'operazione che nel documento non e' un use case)
+     * finiscono nei warning: non diventano relazioni inventate.
+     */
+    private static List<UseCaseChunk> resolveExtensions(List<UseCaseChunk> chunks, List<String> warnings) {
+        java.util.Map<String, List<UseCaseChunk>> byName = new java.util.HashMap<>();
+        for (UseCaseChunk c : chunks) {
+            byName.computeIfAbsent(nameKey(c.name), k -> new ArrayList<>()).add(c);
+        }
+        java.util.Map<String, List<UseCaseChunk.ExtendRef>> refsByExtension = new java.util.LinkedHashMap<>();
+        List<String> unresolved = new ArrayList<>();
+        for (UseCaseChunk base : chunks) {
+            for (String entry : base.declaredExtensionPoints) {
+                String key = nameKey(extensionTargetName(entry));
+                UseCaseChunk ext = pickExtension(base, key, byName, chunks);
+                if (ext == null) {
+                    unresolved.add("[" + base.id + "] " + entry);
+                    continue;
+                }
+                List<UseCaseChunk.ExtendRef> refs = refsByExtension.computeIfAbsent(ext.id, k -> new ArrayList<>());
+                boolean dup = false;
+                for (UseCaseChunk.ExtendRef r : refs) {
+                    if (r.targetId.equals(base.id)) {
+                        dup = true;
+                    }
+                }
+                if (!dup) {
+                    refs.add(new UseCaseChunk.ExtendRef(base.id, entry));
+                }
+            }
+        }
+        if (!unresolved.isEmpty()) {
+            StringBuilder sb = new StringBuilder();
+            sb.append(unresolved.size()).append(" extension point senza use case corrispondente nel documento (nessuna relazione <<extend>> creata): ");
+            for (int i = 0; i < unresolved.size() && i < 6; i++) {
+                sb.append(i == 0 ? "" : "; ").append(unresolved.get(i));
+            }
+            if (unresolved.size() > 6) {
+                sb.append("; ...");
+            }
+            warnings.add(sb.toString());
+        }
+        if (refsByExtension.isEmpty()) {
+            return chunks;
+        }
+        List<UseCaseChunk> out = new ArrayList<>(chunks.size());
+        for (UseCaseChunk c : chunks) {
+            List<UseCaseChunk.ExtendRef> refs = refsByExtension.get(c.id);
+            out.add(refs == null ? c : c.withExtendsRefs(refs));
+        }
+        return out;
+    }
+
+    private static UseCaseChunk pickExtension(UseCaseChunk base, String key, java.util.Map<String, List<UseCaseChunk>> byName,
+                                              List<UseCaseChunk> all) {
+        if (key.isEmpty()) {
+            return null;
+        }
+        List<UseCaseChunk> candidates = new ArrayList<>();
+        List<UseCaseChunk> exact = byName.get(key);
+        if (exact != null) {
+            for (UseCaseChunk c : exact) {
+                if (c != base) {
+                    candidates.add(c);
+                }
+            }
+        }
+        if (candidates.isEmpty() && key.length() >= 8) {
+            // inclusione ("Cancel reservation services" ~ "Cancel reservation"): solo DENTRO la stessa area funzionale
+            // (se il documento ne ha) e solo se univoca; tra aree diverse sarebbe un'associazione inventata
+            // ("Add food" non e' "Add food to meal" di un'altra area).
+            for (UseCaseChunk c : all) {
+                String ck = nameKey(c.name);
+                boolean sameArea = base.functionalAreaRef == null || base.functionalAreaRef.equals(c.functionalAreaRef);
+                if (c != base && sameArea && ck.length() >= 8 && (ck.contains(key) || key.contains(ck))) {
+                    candidates.add(c);
+                }
+            }
+            if (candidates.size() != 1) {
+                return null;
+            }
+        }
+        if (candidates.isEmpty()) {
+            return null;
+        }
+        List<UseCaseChunk> narrowed = new ArrayList<>();
+        if (base.functionalAreaRef != null) {
+            for (UseCaseChunk c : candidates) {
+                if (base.functionalAreaRef.equals(c.functionalAreaRef)) {
+                    narrowed.add(c);
+                }
+            }
+        }
+        if (narrowed.isEmpty() && base.subsystem != null) {
+            for (UseCaseChunk c : candidates) {
+                if (base.subsystem.equals(c.subsystem)) {
+                    narrowed.add(c);
+                }
+            }
+        }
+        if (!narrowed.isEmpty()) {
+            candidates = narrowed;
+        }
+        UseCaseChunk best = candidates.get(0);
+        for (UseCaseChunk c : candidates) {
+            if (Math.abs(c.index - base.index) < Math.abs(best.index - base.index)) {
+                best = c;
+            }
+        }
+        return best;
     }
 
     private static boolean idRowNotYet(String idFromRow) {

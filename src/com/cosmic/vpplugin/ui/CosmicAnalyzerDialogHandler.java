@@ -108,6 +108,8 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
     private IDialog dialog;
     private File pendingRequirementsFile;
     private boolean busy;
+    /** v6.0 - true se nella run corrente e' arrivato almeno un onProgress (la barra mostra "n / totale"). */
+    private boolean progressReported;
 
     private final JTextArea logArea = new JTextArea();
     private final JButton chooseFileButton = new JButton("Seleziona documento (.docx / .pdf / .txt)...");
@@ -580,6 +582,7 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
 
     private void setBusy(boolean isBusy) {
         busy = isBusy;
+        if (isBusy) progressReported = false;
         analyzeButton.setEnabled(!isBusy && pendingRequirementsFile != null);
         chooseFileButton.setEnabled(!isBusy);
         remeasureButton.setEnabled(!isBusy);
@@ -591,6 +594,7 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
 
     @Override
     public void onProgress(int current, int total, String stepDescription) {
+        progressReported = true;
         progressBar.setIndeterminate(false);
         progressBar.setMaximum(Math.max(1, total));
         progressBar.setValue(Math.min(current, total));
@@ -666,18 +670,46 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
 
         if (!busy) {
             exportCsvButton.setEnabled(model.hasUseCases());
-            progressBar.setIndeterminate(false);
-            if (progressBar.getMaximum() > 0 && progressBar.getValue() >= progressBar.getMaximum()) {
-                progressLabel.setText("Analisi terminata.");
-            }
+            finishProgressBar();
         }
     }
 
-    /** Il progetto attivo non ha un modello COSMIC salvato: svuota albero e tabella. */
+    /**
+     * v6.0 - A operazione finita la barra NON resta mai nello stato indeterminato ne' su "Lettura del progetto da VP...":
+     * con "Rimisura Progetto da VP" che trova 0 use case da rimisurare non arriva nessun onProgress e prima restava
+     * bloccata. Una run interrotta a meta' conserva invece il suo "n / totale".
+     */
+    private void finishProgressBar() {
+        progressBar.setIndeterminate(false);
+        String text = progressBar.getString();
+        boolean idle = text == null || " ".equals(text);
+        boolean complete = progressReported && progressBar.getMaximum() > 0 && progressBar.getValue() >= progressBar.getMaximum();
+        if (!progressReported && !idle) {
+            progressBar.setMaximum(1);                 // nessun avanzamento in questa run ("Lettura del progetto da VP...", "Preparazione...")
+            progressBar.setValue(1);
+            progressBar.setString("Completato");
+            progressLabel.setText("Operazione completata.");
+        } else if (complete) {
+            progressLabel.setText("Analisi terminata.");
+        }
+    }
+
+    /**
+     * Il progetto attivo e' cambiato/chiuso o non ha un modello COSMIC salvato: svuota albero, tabella dell'editor,
+     * totale, scope del diagramma e barra di avanzamento (mai mostrare dati di un altro progetto).
+     */
     @Override
     public void onModelCleared() {
         clearTree("Nessuna analisi eseguita");
+        treeProjectName = "";
         cfpLabel.setText(" ");
+        scopeLabel.setText(" ");                       // v6.0: restava il "Diagramma attivo ... CFP" del progetto precedente
+        progressReported = false;
+        progressBar.setIndeterminate(false);
+        progressBar.setMaximum(100);
+        progressBar.setValue(0);
+        progressBar.setString(" ");
+        progressLabel.setText(" ");
         exportCsvButton.setEnabled(false);
     }
 

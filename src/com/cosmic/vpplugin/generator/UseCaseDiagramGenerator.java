@@ -42,6 +42,7 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.Consumer;
 
@@ -71,6 +72,18 @@ import java.util.function.Consumer;
  *       (compatibile con tutte le edizioni VP, zero errori di compilazione su {@code LayoutOption}) e non sovrascrive
  *       il boundary con {@code enforceBoundary} quando il layout di VP e' gia' andato a buon fine.</li>
  * </ul>
+ *
+ * <h3>v6.0 - Idempotenza: rilanciare "Analizza" sullo stesso progetto non duplica nulla</h3>
+ * Prima della v6.0 solo gli attori venivano riusati: una seconda analisi creava di nuovo sottosistemi, package, System
+ * Boundary, diagrammi e use case (18 + 18 + 18 + 67 elementi in piu' nel DB per ogni rilancio). Ora ogni elemento si
+ * RICONCILIA con quello che c'e' gia' su VP, nell'ordine: (1) l'id memorizzato nel modello precedente dello stesso
+ * progetto; (2) il nome/gerarchia ({@link VpModelLookup}): package per nome sotto il suo genitore, ISystem per nome sotto
+ * il package, diagramma "UCD - &lt;area&gt;", use case per intestazione "[id]" della descrizione o per nome sotto il
+ * System Boundary. Un elemento trovato viene AGGIORNATO (nome, descrizione) e la sua forma sul diagramma riusata; solo
+ * cio' che manca viene creato. Anche associazioni e relazioni &lt;&lt;include&gt;&gt;/&lt;&lt;extend&gt;&gt; gia' presenti non si
+ * ricreano. Gli elementi di VP che il documento non cita piu' NON vengono cancellati.
+ * Tutta la ricerca passa da reflection ({@link VpModelLookup}): se una firma manca nell'edizione di VP in uso si
+ * ripiega sulla creazione, come nella v5.4.
  *
  * TUTTI i metodi pubblici vanno invocati sul thread grafico (EDT): l'Open API di VP non e' thread-safe.
  */
@@ -138,6 +151,16 @@ public final class UseCaseDiagramGenerator {
     /** Chiavi di attore che hanno gia' una master view in qualche diagramma di questa sessione. */
     private final Set<String> mastersOfActors = new HashSet<>();
 
+    // ---- v6.0: riconciliazione con gli elementi gia' presenti su VP ----
+    private CosmicJsonModel previousModel;
+    private ExistingIndex existing;
+    private int reusedPackages;
+    private int reusedSystems;
+    private int reusedDiagrams;
+    private int reusedUseCases;
+    private int reusedAssociations;
+    private int reusedRelations;
+
     private final List<PendingRelation> pending = new ArrayList<>();
     /** Relazioni gia' disegnate ("include|from|to"): un solo IInclude/IExtend nel model per coppia. */
     private final Set<String> drawnRelations = new HashSet<>();
@@ -161,6 +184,10 @@ public final class UseCaseDiagramGenerator {
         final List<IUseCaseUIModel> auxiliaryViews = new ArrayList<>();
         /** Connettori <<include>> e <<extend>> su questo diagramma (per ripristinare le etichette dopo il layout). */
         final List<IDiagramElement> relationConnectors = new ArrayList<>();
+        /** v6.0 - true se il diagramma esisteva gia' su VP (le forme gia' presenti vanno riusate, non ricreate). */
+        boolean reusedDiagram;
+        /** v6.0 - modelId -> forma gia' presente su un diagramma riusato (costruito al primo bisogno). */
+        Map<String, Object> existingViews;
 
         AreaState(FunctionalArea area, IPackage pkg, ISystem systemModel, ISystemUIModel boundary,
                   IUseCaseDiagramUIModel diagram) {
@@ -202,6 +229,23 @@ public final class UseCaseDiagramGenerator {
 
     /** Avvia una nuova sessione di disegno (package, boundary e diagrammi si creano al primo use case di ciascuna area). */
     public void begin(String projectName) {
+        begin(projectName, null);
+    }
+
+    /**
+     * Come {@link #begin(String)}, con il modello COSMIC PRECEDENTE dello stesso progetto (o null): gli id VP che
+     * contiene (package, System Boundary, diagramma e use case di ogni area) permettono di riconoscere gli elementi gia'
+     * generati anche se nel frattempo sono stati rinominati su VP.
+     */
+    public void begin(String projectName, CosmicJsonModel previous) {
+        this.previousModel = previous;
+        this.existing = null;
+        reusedPackages = 0;
+        reusedSystems = 0;
+        reusedDiagrams = 0;
+        reusedUseCases = 0;
+        reusedAssociations = 0;
+        reusedRelations = 0;
         this.projectName = projectName;
         subsystemPackages.clear();
         areas.clear();
@@ -231,22 +275,42 @@ public final class UseCaseDiagramGenerator {
         }
         AreaState st = ensureArea(area);
 
-        // --- MODEL: l'unico IUseCase, figlio del System Boundary dell'area ---
-        IUseCase ucModel = IModelElementFactory.instance().createUseCase();
-        ucModel.setName(uc.name);
-        ucModel.setDescription(UseCaseDescription.build(uc));
-        st.systemModel.addChild(ucModel);
-
-        // --- VIEW: la master view, CONTENUTA nella forma del boundary (containment di UI) ---
-        IUseCaseUIModel ucView = (IUseCaseUIModel) diagramManager.createDiagramElement(st.diagram, ucModel);
-        if (!st.boundary.addChild((IShapeUIModel) ucView)) {
-            logSink.accept("[" + uc.id + "] la forma non e' stata accettata come figlia del System Boundary di '"
-                    + area.label() + "'.");
+        // --- MODEL: l'unico IUseCase, figlio del System Boundary dell'area (v6.0: riusato se esiste gia') ---
+        IUseCase ucModel = reuseUseCase(st, uc);
+        boolean ucReused = ucModel != null;
+        String description = UseCaseDescription.build(uc);
+        if (ucReused) {
+            reusedUseCases++;
+            if (!Objects.equals(ucModel.getName(), uc.name)) {
+                ucModel.setName(uc.name);
+            }
+            String current = ucModel.getDescription();
+            if (current == null || !current.strip().equals(description.strip())) {
+                ucModel.setDescription(description);
+            }
+        } else {
+            ucModel = IModelElementFactory.instance().createUseCase();
+            ucModel.setName(uc.name);
+            ucModel.setDescription(description);
+            st.systemModel.addChild(ucModel);
         }
-        int index = st.ownedViews.size();
-        ucView.setBounds(ownedX(index % UC_COLS), ownedY(index / UC_COLS), UC_W, UC_H);
-        st.ownedViews.add(ucView);
-        fitBoundaryToGrid(st);
+
+        // --- VIEW: la master view, CONTENUTA nella forma del boundary (containment di UI). Se il diagramma ne ha gia' una
+        //     per questo use case (rilancio) si riusa; altrimenti si crea e si inserisce nel boundary. ---
+        IUseCaseUIModel ucView = ucReused ? existingView(st, ucModel, IUseCaseUIModel.class) : null;
+        if (ucView == null) {
+            ucView = (IUseCaseUIModel) diagramManager.createDiagramElement(st.diagram, ucModel);
+            if (!st.boundary.addChild((IShapeUIModel) ucView)) {
+                logSink.accept("[" + uc.id + "] la forma non e' stata accettata come figlia del System Boundary di '"
+                        + area.label() + "'.");
+            }
+            int index = st.ownedViews.size();
+            ucView.setBounds(ownedX(index % UC_COLS), ownedY(index / UC_COLS), UC_W, UC_H);
+            st.ownedViews.add(ucView);
+            fitBoundaryToGrid(st);
+        } else {
+            st.ownedViews.add(ucView);
+        }
 
         st.useCaseViews.put(uc.id, ucView);
         useCaseElements.put(uc.id, ucModel);
@@ -321,6 +385,12 @@ public final class UseCaseDiagramGenerator {
                 + actorsReused + " riusati dal database, " + actorAuxiliaryViews + " viste ausiliarie aggiuntive. "
                 + "Auto-layout: " + laidOut + "/" + areas.size() + " diagrammi (" + layoutStyle
                 + (lastLayoutMode.isEmpty() ? "" : ", " + lastLayoutMode) + ").");
+        if (reusedPackages + reusedSystems + reusedDiagrams + reusedUseCases + reusedAssociations + reusedRelations > 0) {
+            logSink.accept("Riuso di elementi gia' presenti su VP (nessun duplicato): " + reusedPackages + " package, "
+                    + reusedSystems + " System Boundary, " + reusedDiagrams + " diagrammi, " + reusedUseCases
+                    + " use case (aggiornati), " + reusedAssociations + " associazioni, " + reusedRelations
+                    + " relazioni <<include>>/<<extend>>.");
+        }
         pending.clear();
     }
 
@@ -337,41 +407,78 @@ public final class UseCaseDiagramGenerator {
     // Package, boundary e diagramma dell'area
     // ------------------------------------------------------------------
 
-    /** Package + System Boundary + diagramma dell'area, creati al primo bisogno. */
+    /** Package + System Boundary + diagramma dell'area: riusati se esistono gia' su VP (v6.0), altrimenti creati al primo bisogno. */
     private AreaState ensureArea(FunctionalArea area) {
         AreaState st = areas.get(area.id);
         if (st != null) {
             return st;
         }
 
-        IPackage pkg = IModelElementFactory.instance().createPackage();
-        pkg.setName(area.label());
+        Prior before = priorOf(area);
+        if (before.subsystemPackage != null && area.subsystem != null && !area.subsystem.isBlank()) {
+            subsystemPackages.putIfAbsent(area.subsystem.trim(), before.subsystemPackage);   // il sottosistema rinominato su VP si riusa
+        }
         IPackage subsystemPkg = ensureSubsystemPackage(area.subsystem);
-        if (subsystemPkg != null) {
-            subsystemPkg.addChild(pkg);
+
+        // --- package dell'area ---
+        IPackage pkg = reuseAreaPackage(before, area, subsystemPkg);
+        if (pkg == null) {
+            pkg = IModelElementFactory.instance().createPackage();
+            pkg.setName(area.label());
+            if (subsystemPkg != null) {
+                subsystemPkg.addChild(pkg);
+            }
+        } else {
+            reusedPackages++;
         }
         area.vpPackageId = pkg.getId();
 
-        // MODEL del System Boundary: figlio del package dell'area, con il nome dell'area.
-        ISystem systemModel = IModelElementFactory.instance().createSystem();
-        systemModel.setName(area.label());
-        pkg.addChild(systemModel);
+        // --- MODEL del System Boundary: figlio del package dell'area, con il nome dell'area ---
+        ISystem systemModel = reuseSystem(before, area, pkg);
+        if (systemModel == null) {
+            systemModel = IModelElementFactory.instance().createSystem();
+            systemModel.setName(area.label());
+            pkg.addChild(systemModel);
+        } else {
+            reusedSystems++;
+        }
         area.vpSystemId = systemModel.getId();
 
-        @SuppressWarnings("deprecation")
-        String diagramType = DiagramManager.DIAGRAM_TYPE_USE_CASE_DIAGRAM;
-        IUseCaseDiagramUIModel diagram = (IUseCaseDiagramUIModel) diagramManager.createDiagram(diagramType);
-        diagram.setName("UCD - " + area.label());
-        pkg.addSubDiagram(diagram);                 // il diagramma sta FISICAMENTE dentro il package dell'area
+        // --- diagramma use case: DENTRO il package dell'area ---
+        IUseCaseDiagramUIModel diagram = reuseDiagram(before, area, pkg);
+        boolean diagramReused = diagram != null;
+        if (diagram == null) {
+            @SuppressWarnings("deprecation")
+            String diagramType = DiagramManager.DIAGRAM_TYPE_USE_CASE_DIAGRAM;
+            diagram = (IUseCaseDiagramUIModel) diagramManager.createDiagram(diagramType);
+            diagram.setName(diagramName(area));
+            pkg.addSubDiagram(diagram);                 // il diagramma sta FISICAMENTE dentro il package dell'area
+        } else {
+            reusedDiagrams++;
+        }
         area.diagramId = diagram.getId();
 
-        // VIEW del System Boundary: mantiene il colore blu di default di Visual Paradigm.
-        ISystemUIModel boundary = (ISystemUIModel) diagramManager.createDiagramElement(diagram, systemModel);
-        boundary.setBounds(BOUNDARY_X, BOUNDARY_Y, boundaryWidth(1), boundaryHeight(1));
+        st = new AreaState(area, pkg, systemModel, null, diagram);
+        st.reusedDiagram = diagramReused;
+        return finishAreaState(st, systemModel, diagram);
+    }
 
-        st = new AreaState(area, pkg, systemModel, boundary, diagram);
-        areas.put(area.id, st);
+    private AreaState finishAreaState(AreaState partial, ISystem systemModel, IUseCaseDiagramUIModel diagram) {
+        // VIEW del System Boundary (mantiene il colore blu di default di Visual Paradigm): riusata se il diagramma ne ha gia' una.
+        ISystemUIModel boundary = partial.reusedDiagram ? existingView(partial, systemModel, ISystemUIModel.class) : null;
+        if (boundary == null) {
+            boundary = (ISystemUIModel) diagramManager.createDiagramElement(diagram, systemModel);
+            boundary.setBounds(BOUNDARY_X, BOUNDARY_Y, boundaryWidth(1), boundaryHeight(1));
+        }
+        AreaState st = new AreaState(partial.area, partial.pkg, systemModel, boundary, diagram);
+        st.reusedDiagram = partial.reusedDiagram;
+        st.existingViews = partial.existingViews;
+        areas.put(st.area.id, st);
         return st;
+    }
+
+    private static String diagramName(FunctionalArea area) {
+        return "UCD - " + area.label();
     }
 
     private IPackage ensureSubsystemPackage(String subsystem) {
@@ -381,11 +488,317 @@ public final class UseCaseDiagramGenerator {
         String key = subsystem.trim();
         IPackage pkg = subsystemPackages.get(key);
         if (pkg == null) {
-            pkg = IModelElementFactory.instance().createPackage();
-            pkg.setName(key);
+            pkg = index().findPackage(null, key);                       // v6.0: un sottosistema gia' presente alla radice
+            if (pkg != null) {
+                reusedPackages++;
+            } else {
+                pkg = IModelElementFactory.instance().createPackage();
+                pkg.setName(key);
+            }
             subsystemPackages.put(key, pkg);
         }
         return pkg;
+    }
+
+    // ------------------------------------------------------------------
+    // v6.0 - Riconciliazione con gli elementi gia' presenti su VP
+    // ------------------------------------------------------------------
+
+    /** Id VP gia' noti per un'area (dal modello precedente o ricavati dagli use case gia' presenti): package, System Boundary, diagramma. */
+    private static final class Prior {
+        String packageId;
+        String systemId;
+        String diagramId;
+        /** Il package "sottosistema" che contiene il package dell'area (se e' un IPackage), null altrimenti. */
+        IPackage subsystemPackage;
+    }
+
+    /**
+     * Cosa c'e' gia' su VP per questa area. Fonti, in ordine: gli id del modello precedente dello stesso progetto;
+     * poi, per cio' che manca (nessun .cosmic.json, oppure package/boundary/diagramma rinominati a mano), l'ANCORA degli
+     * use case gia' presenti con l'intestazione "[id]" nella descrizione: il loro System Boundary/package/diagramma sono
+     * quelli dell'area, qualunque nome abbiano ora.
+     */
+    private Prior priorOf(FunctionalArea area) {
+        Prior p = new Prior();
+        FunctionalArea before = previousModel == null ? null : previousModel.findArea(area.id);
+        if (before != null) {
+            p.packageId = before.vpPackageId;
+            p.systemId = before.vpSystemId;
+            p.diagramId = before.diagramId;
+        }
+        if (p.packageId == null || p.systemId == null) {
+            ExistingIndex idx = index();
+            for (UseCase uc : area.useCases()) {
+                IUseCase ex = idx.useCaseByHeader.get(uc.id);
+                if (ex == null || idx.claimed.contains(ex.getId())) {
+                    continue;
+                }
+                IModelElement parent = ex.getParent();
+                if (parent instanceof ISystem) {
+                    if (p.systemId == null) {
+                        p.systemId = parent.getId();
+                    }
+                    IModelElement up = parent.getParent();
+                    if (p.packageId == null && up instanceof IPackage) {
+                        p.packageId = up.getId();
+                    }
+                } else if (parent instanceof IPackage && p.packageId == null) {
+                    p.packageId = parent.getId();
+                }
+                break;
+            }
+            if (p.diagramId == null && p.packageId != null) {
+                List<IUseCaseDiagramUIModel> inside = idx.diagramsByParent.get(p.packageId);
+                if (inside != null && inside.size() == 1) {            // un solo diagramma use case dentro il package: e' il suo
+                    p.diagramId = inside.get(0).getId();
+                }
+            }
+        }
+        if (p.packageId != null) {
+            Object pkg = VpModelLookup.elementById(index().project, p.packageId);
+            if (pkg instanceof IModelElement && ((IModelElement) pkg).getParent() instanceof IPackage) {
+                p.subsystemPackage = (IPackage) ((IModelElement) pkg).getParent();
+            }
+        }
+        return p;
+    }
+
+    /** Il package gia' esistente dell'area: per id (modello precedente), altrimenti per nome sotto il sottosistema (o alla radice). */
+    private IPackage reuseAreaPackage(Prior before, FunctionalArea area, IPackage subsystemPkg) {
+        if (before.packageId != null) {
+            Object o = VpModelLookup.elementById(index().project, before.packageId);
+            if (o instanceof IPackage) {
+                return (IPackage) o;
+            }
+        }
+        return index().findPackage(subsystemPkg == null ? null : subsystemPkg.getId(), area.label());
+    }
+
+    private ISystem reuseSystem(Prior before, FunctionalArea area, IPackage pkg) {
+        if (before.systemId != null) {
+            Object o = VpModelLookup.elementById(index().project, before.systemId);
+            if (o instanceof ISystem) {
+                return (ISystem) o;
+            }
+        }
+        return index().findSystem(pkg.getId(), area.label());
+    }
+
+    private IUseCaseDiagramUIModel reuseDiagram(Prior before, FunctionalArea area, IPackage pkg) {
+        if (before.diagramId != null) {
+            Object d = VpModelLookup.diagramOf(index().project, before.diagramId);
+            if (d instanceof IUseCaseDiagramUIModel) {
+                return (IUseCaseDiagramUIModel) d;
+            }
+        }
+        List<IUseCaseDiagramUIModel> byName = index().diagramsByName.get(diagramName(area));
+        if (byName == null || byName.isEmpty()) {
+            return null;
+        }
+        for (IUseCaseDiagramUIModel d : byName) {                      // preferisce quello che sta dentro il package dell'area
+            Object parent = VpModelLookup.endOf(d, "getParentModel");
+            if (parent != null && Objects.equals(VpModelLookup.idOf(parent), pkg.getId())) {
+                return d;
+            }
+        }
+        return byName.get(0);
+    }
+
+    /**
+     * Lo use case gia' su VP che corrisponde a {@code uc}: per id (modello precedente), poi tra i figli del System
+     * Boundary (o del package) dell'area per intestazione "[id]" della descrizione, infine per nome. Ognuno si assegna a
+     * UN solo use case del documento ({@code claimed}).
+     */
+    private IUseCase reuseUseCase(AreaState st, UseCase uc) {
+        ExistingIndex idx = index();
+        UseCase before = previousModel == null ? null : previousModel.findUseCase(uc.id);
+        if (before != null && before.vpElementId != null && !idx.claimed.contains(before.vpElementId)) {
+            Object o = VpModelLookup.elementById(idx.project, before.vpElementId);
+            if (o instanceof IUseCase) {
+                idx.claimed.add(before.vpElementId);
+                return (IUseCase) o;
+            }
+        }
+        List<IUseCase> candidates = new ArrayList<>();
+        addAll(candidates, idx.useCasesByParent.get(st.systemModel.getId()));
+        addAll(candidates, idx.useCasesByParent.get(st.pkg.getId()));
+        String header = "[" + uc.id + "]";
+        for (IUseCase c : candidates) {
+            String d = c.getDescription();
+            if (!idx.claimed.contains(c.getId()) && d != null && d.stripLeading().startsWith(header)) {
+                idx.claimed.add(c.getId());
+                return c;
+            }
+        }
+        String key = CosmicJsonModel.actorKey(uc.name);
+        for (IUseCase c : candidates) {
+            if (!idx.claimed.contains(c.getId()) && key.equals(CosmicJsonModel.actorKey(c.getName()))) {
+                idx.claimed.add(c.getId());
+                return c;
+            }
+        }
+        return null;
+    }
+
+    private static void addAll(List<IUseCase> into, List<IUseCase> from) {
+        if (from != null) {
+            into.addAll(from);
+        }
+    }
+
+    /** La forma gia' presente sul diagramma di {@code st} per questo elemento MODEL (null se non c'e' o l'API non risponde). */
+    private <T> T existingView(AreaState st, IModelElement model, Class<T> type) {
+        if (model == null) {
+            return null;
+        }
+        if (st.existingViews == null) {
+            st.existingViews = new HashMap<>();
+            for (Object view : VpModelLookup.diagramElementsOf(st.diagram)) {
+                String id = VpModelLookup.idOf(VpModelLookup.modelElementOf(view));
+                if (id != null) {
+                    st.existingViews.putIfAbsent(id, view);
+                }
+            }
+        }
+        Object view = st.existingViews.get(model.getId());
+        return type.isInstance(view) ? type.cast(view) : null;
+    }
+
+    private ExistingIndex index() {
+        if (existing == null) {
+            existing = new ExistingIndex();
+        }
+        return existing;
+    }
+
+    /**
+     * Fotografia (una per sessione) di cio' che il progetto VP contiene gia': package, System Boundary, diagrammi use
+     * case, use case per genitore, associazioni e relazioni. Costruita per reflection tramite {@link VpModelLookup}; se
+     * l'API non risponde le mappe restano vuote e il generatore crea tutto (comportamento della v5.4).
+     */
+    private static final class ExistingIndex {
+        final IProject project;
+        /** "idGenitore\0nome" -> package ("" come genitore = radice del progetto). */
+        final Map<String, IPackage> packages = new HashMap<>();
+        final Map<String, ISystem> systems = new HashMap<>();
+        final Map<String, List<IUseCase>> useCasesByParent = new HashMap<>();
+        final Map<String, List<IUseCaseDiagramUIModel>> diagramsByName = new HashMap<>();
+        /** v6.0 - id del package che CONTIENE il diagramma -> diagrammi use case al suo interno. */
+        final Map<String, List<IUseCaseDiagramUIModel>> diagramsByParent = new HashMap<>();
+        /** v6.0 - id logico ("[id]" in testa alla descrizione) -> use case gia' su VP, per riconoscerli anche se rinominati/spostati. */
+        final Map<String, IUseCase> useCaseByHeader = new HashMap<>();
+        final Set<String> associations = new HashSet<>();
+        final Set<String> relations = new HashSet<>();
+        /** Id di elementi VP gia' assegnati a uno use case del documento in questa sessione. */
+        final Set<String> claimed = new HashSet<>();
+
+        ExistingIndex() {
+            IProject p = null;
+            try {
+                p = ApplicationManager.instance().getProjectManager().getProject();
+            } catch (RuntimeException ignored) { /* nessun progetto: indice vuoto */ }
+            project = p;
+            if (p == null) {
+                return;
+            }
+            for (Object o : VpModelLookup.elementsOfType(p, IModelElementFactory.MODEL_TYPE_PACKAGE)) {
+                if (o instanceof IPackage) {
+                    IPackage pkg = (IPackage) o;
+                    packages.putIfAbsent(key(parentIdOf(pkg), pkg.getName()), pkg);
+                }
+            }
+            for (Object o : VpModelLookup.elementsOfType(p, VpModelLookup.systemModelType())) {
+                if (o instanceof ISystem) {
+                    ISystem sys = (ISystem) o;
+                    systems.putIfAbsent(key(parentIdOf(sys), sys.getName()), sys);
+                }
+            }
+            for (Object o : VpModelLookup.elementsOfType(p, IModelElementFactory.MODEL_TYPE_USE_CASE)) {
+                if (o instanceof IUseCase) {
+                    IUseCase uc = (IUseCase) o;
+                    useCasesByParent.computeIfAbsent(parentIdOf(uc), k -> new ArrayList<>()).add(uc);
+                    String headerId = headerIdOf(uc.getDescription());
+                    if (headerId != null) {
+                        useCaseByHeader.putIfAbsent(headerId, uc);
+                    }
+                }
+            }
+            for (Object d : VpModelLookup.diagramsOf(p)) {
+                if (d instanceof IUseCaseDiagramUIModel) {
+                    IUseCaseDiagramUIModel diagram = (IUseCaseDiagramUIModel) d;
+                    String name = diagram.getName();
+                    if (name != null) {
+                        diagramsByName.computeIfAbsent(name, k -> new ArrayList<>()).add(diagram);
+                    }
+                    String parentId = VpModelLookup.idOf(VpModelLookup.endOf(diagram, "getParentModel"));
+                    if (parentId != null) {
+                        diagramsByParent.computeIfAbsent(parentId, k -> new ArrayList<>()).add(diagram);
+                    }
+                }
+            }
+            for (Object a : VpModelLookup.elementsOfType(p, IModelElementFactory.MODEL_TYPE_ASSOCIATION)) {
+                String from = VpModelLookup.idOf(VpModelLookup.endOf(a, "getFrom"));
+                String to = VpModelLookup.idOf(VpModelLookup.endOf(a, "getTo"));
+                if (from != null && to != null) {
+                    associations.add(pairKey(from, to));
+                }
+            }
+            collectRelations("include|", IModelElementFactory.MODEL_TYPE_INCLUDE);
+            collectRelations("extend|", IModelElementFactory.MODEL_TYPE_EXTEND);
+        }
+
+        private void collectRelations(String prefix, String modelType) {
+            for (Object r : VpModelLookup.elementsOfType(project, modelType)) {
+                String from = VpModelLookup.idOf(VpModelLookup.endOf(r, "getFrom"));
+                String to = VpModelLookup.idOf(VpModelLookup.endOf(r, "getTo"));
+                if (from != null && to != null) {
+                    relations.add(prefix + from + "|" + to);
+                }
+            }
+        }
+
+        IPackage findPackage(String parentId, String name) {
+            return packages.get(key(parentId == null ? "" : parentId, name));
+        }
+
+        ISystem findSystem(String parentId, String name) {
+            return systems.get(key(parentId == null ? "" : parentId, name));
+        }
+
+        boolean hasAssociation(IModelElement a, IModelElement b) {
+            return associations.contains(pairKey(a.getId(), b.getId()));
+        }
+
+        boolean hasRelation(boolean include, IModelElement from, IModelElement to) {
+            return relations.contains((include ? "include|" : "extend|") + from.getId() + "|" + to.getId());
+        }
+
+        /** "[UC-GES-01.1] Nome..." -> "UC-GES-01.1"; null se la descrizione non comincia con l'intestazione generata dal plugin. */
+        private static String headerIdOf(String description) {
+            if (description == null) {
+                return null;
+            }
+            String d = description.stripLeading();
+            if (!d.startsWith("[")) {
+                return null;
+            }
+            int end = d.indexOf(']');
+            return end > 1 ? d.substring(1, end).trim() : null;
+        }
+
+        private static String parentIdOf(IModelElement e) {
+            IModelElement parent = e.getParent();
+            return parent == null || parent instanceof IProject ? "" : String.valueOf(parent.getId());
+        }
+
+        private static String key(String parentId, String name) {
+            return parentId + "\u0000" + (name == null ? "" : name.trim());
+        }
+
+        private static String pairKey(String a, String b) {
+            return a.compareTo(b) <= 0 ? a + "|" + b : b + "|" + a;
+        }
     }
 
     // ------------------------------------------------------------------
@@ -440,8 +853,11 @@ public final class UseCaseDiagramGenerator {
         // VIEW: la forma su questo diagramma. La prima in assoluto e' la master view; ogni altra e' ausiliaria.
         IActorUIModel actorView = st.actorViews.get(key);
         if (actorView == null) {
-            actorView = (IActorUIModel) diagramManager.createDiagramElement(st.diagram, actorModel);
-            actorView.setBounds(ACTOR_X, BOUNDARY_Y + BOUNDARY_TITLE + st.actorViews.size() * ACTOR_Y_STEP, ACTOR_W, ACTOR_H);
+            actorView = st.reusedDiagram ? existingView(st, actorModel, IActorUIModel.class) : null;   // v6.0: forma gia' sul diagramma riusato
+            if (actorView == null) {
+                actorView = (IActorUIModel) diagramManager.createDiagramElement(st.diagram, actorModel);
+                actorView.setBounds(ACTOR_X, BOUNDARY_Y + BOUNDARY_TITLE + st.actorViews.size() * ACTOR_Y_STEP, ACTOR_W, ACTOR_H);
+            }
             refreshCaption(actorView);                      // rende visibile il nome sotto l'omino
             st.actorViews.put(key, actorView);              // fuori dal boundary: NON si aggiunge come figlio
             if (!mastersOfActors.add(key)) {
@@ -449,6 +865,10 @@ public final class UseCaseDiagramGenerator {
             }
         }
 
+        if (index().hasAssociation(actorModel, ucModel)) {      // v6.0: l'associazione esiste gia' nel DB (rilancio)
+            reusedAssociations++;
+            return;
+        }
         IAssociation associationModel = IModelElementFactory.instance().createAssociation();
         associationModel.setFrom(actorModel);
         associationModel.setTo(ucModel);
@@ -555,6 +975,10 @@ public final class UseCaseDiagramGenerator {
             String key = (rel.include ? "include|" : "extend|") + rel.fromUcId + "|" + rel.toUcId;
             if (!drawnRelations.add(key)) {
                 continue;                                         // gia' nel model: mai un secondo IInclude/IExtend
+            }
+            if (index().hasRelation(rel.include, fromModel, toModel)) {
+                reusedRelations++;                                // v6.0: gia' su VP da una generazione precedente
+                continue;
             }
             // La relazione si disegna sul diagramma dell'area del use case di PARTENZA.
             AreaState st = areas.get(useCaseHomeArea.get(rel.fromUcId));

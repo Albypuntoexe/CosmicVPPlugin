@@ -47,8 +47,37 @@ public final class UseCaseChunk {
     public final List<String> primaryActors;
     /** ID degli use case citati con "Include UC-..." (non ancora validati contro l'elenco dei chunk). */
     public final List<String> includedIds;
+    /**
+     * v6.0 - Punti di estensione DICHIARATI da questo use case (riga "Extension points" della tabella, es.
+     * "Step No. 3 - Insert new room"): testo grezzo, uno per voce. In UML l'extension point appartiene allo use case
+     * BASE; la parte dopo "Step No. N -" e' il nome dello use case che lo estende.
+     */
+    public final List<String> declaredExtensionPoints;
+    /**
+     * v6.0 - Relazioni &lt;&lt;extend&gt;&gt; in cui QUESTO use case e' l'ESTENSIONE, gia' risolte contro gli use case del
+     * documento (vedi {@code UseCaseChunker}): la freccia UML va da questo use case ({@code from}) allo use case base
+     * ({@code to} = {@link ExtendRef#targetId}), con il nome dell'extension point. E' la stessa direzione di
+     * {@code CosmicJsonModel.UseCase.extendsList} / {@code UseCaseDiagramGenerator.drawExtend}.
+     */
+    public final List<ExtendRef> extendsRefs;
     /** Righe del blocco da "MAIN SCENARIO" in poi: e' l'input dello Step 1 (Split). */
     public final List<String> scenarioLines;
+
+    /** v6.0 - Una relazione &lt;&lt;extend&gt;&gt; verso lo use case base {@code targetId}, con il nome del punto di estensione. */
+    public static final class ExtendRef {
+        public final String targetId;
+        public final String extensionPoint;
+
+        public ExtendRef(String targetId, String extensionPoint) {
+            this.targetId = targetId;
+            this.extensionPoint = extensionPoint == null ? "" : extensionPoint;
+        }
+
+        @Override
+        public String toString() {
+            return "extend -> " + targetId + (extensionPoint.isEmpty() ? "" : " @ " + extensionPoint);
+        }
+    }
     /** Frasi del MAIN SCENARIO (solo testo della frase), per la descrizione dello use case in VP. */
     public final List<String> mainSentences;
     /** Frasi di Alternative flow / Exceptions, ognuna con prefisso "[sezione]". */
@@ -74,9 +103,30 @@ public final class UseCaseChunk {
                 primaryActors, includedIds, scenarioLines);
     }
 
+    /**
+     * v6.0 - Come sopra, con gli extension point dichiarati e le relazioni &lt;&lt;extend&gt;&gt; risolte (i file precedenti
+     * alla v6.0 non li hanno: arrivano liste vuote).
+     */
+    public static UseCaseChunk restore(int index, String id, String name, String reference, String subsystem,
+                                       String functionalAreaRef, String functionalAreaName,
+                                       List<String> primaryActors, List<String> includedIds,
+                                       List<String> declaredExtensionPoints, List<ExtendRef> extendsRefs,
+                                       List<String> scenarioLines) {
+        return new UseCaseChunk(index, id, name, reference, subsystem, functionalAreaRef, functionalAreaName,
+                primaryActors, includedIds, declaredExtensionPoints, extendsRefs, scenarioLines);
+    }
+
     UseCaseChunk(int index, String id, String name, String reference, String subsystem,
                  String functionalAreaRef, String functionalAreaName,
                  List<String> primaryActors, List<String> includedIds, List<String> scenarioLines) {
+        this(index, id, name, reference, subsystem, functionalAreaRef, functionalAreaName,
+                primaryActors, includedIds, Collections.<String>emptyList(), Collections.<ExtendRef>emptyList(), scenarioLines);
+    }
+
+    UseCaseChunk(int index, String id, String name, String reference, String subsystem,
+                 String functionalAreaRef, String functionalAreaName,
+                 List<String> primaryActors, List<String> includedIds,
+                 List<String> declaredExtensionPoints, List<ExtendRef> extendsRefs, List<String> scenarioLines) {
         this.index = index;
         this.id = id;
         this.name = name;
@@ -88,6 +138,8 @@ public final class UseCaseChunk {
                 : (this.functionalAreaName == null ? this.functionalAreaRef : this.functionalAreaRef + ": " + this.functionalAreaName);
         this.primaryActors = Collections.unmodifiableList(new ArrayList<>(primaryActors));
         this.includedIds = Collections.unmodifiableList(new ArrayList<>(includedIds));
+        this.declaredExtensionPoints = Collections.unmodifiableList(new ArrayList<>(declaredExtensionPoints));
+        this.extendsRefs = Collections.unmodifiableList(new ArrayList<>(extendsRefs));
         this.scenarioLines = Collections.unmodifiableList(new ArrayList<>(scenarioLines));
 
         List<String> main = new ArrayList<>();
@@ -116,6 +168,12 @@ public final class UseCaseChunk {
         this.mainSentences = Collections.unmodifiableList(main);
         this.otherSentences = Collections.unmodifiableList(other);
         this.sentenceCount = count;
+    }
+
+    /** v6.0 - Copia di questo chunk con le relazioni &lt;&lt;extend&gt;&gt; risolte (i chunk sono immutabili). */
+    public UseCaseChunk withExtendsRefs(List<ExtendRef> refs) {
+        return new UseCaseChunk(index, id, name, reference, subsystem, functionalAreaRef, functionalAreaName,
+                primaryActors, includedIds, declaredExtensionPoints, refs, scenarioLines);
     }
 
     private static String blankToNull(String s) {

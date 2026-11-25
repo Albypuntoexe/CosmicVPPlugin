@@ -3,7 +3,9 @@ package com.cosmic.vpplugin.service;
 import com.cosmic.vpplugin.generator.UseCaseDescription;
 
 import com.vp.plugin.model.IActor;
+import com.vp.plugin.model.IPackage;
 import com.vp.plugin.model.IProject;
+import com.vp.plugin.model.ISystem;
 import com.vp.plugin.model.IUseCase;
 import com.vp.plugin.model.IModelElement;
 import com.vp.plugin.model.factory.IModelElementFactory;
@@ -33,6 +35,24 @@ import java.util.Set;
  */
 final class VpProjectReader {
 
+    /** v6.0 - Un contenitore (antenato) di uno use case su VP: System Boundary, package o altro. */
+    static final class ContainerSnap {
+        static final String SYSTEM = "system";
+        static final String PACKAGE = "package";
+        static final String OTHER = "other";
+
+        final String vpId;
+        final String name;
+        /** {@link #SYSTEM} ({@code ISystem}), {@link #PACKAGE} ({@code IPackage}) o {@link #OTHER}. */
+        final String kind;
+
+        ContainerSnap(String vpId, String name, String kind) {
+            this.vpId = vpId;
+            this.name = name == null ? "" : name.trim();
+            this.kind = kind;
+        }
+    }
+
     static final class UseCaseSnap {
         final String vpId;
         final String name;
@@ -40,12 +60,60 @@ final class VpProjectReader {
         final String description;
         /** v5.0 - Id dell'elemento che CONTIENE lo use case (il package dell'area funzionale), null se non disponibile. */
         final String parentVpId;
+        /**
+         * v6.0 - Antenati nominati dello use case, dal piu' vicino (genitore) verso l'alto, fino a 3 livelli e senza la radice
+         * del progetto: tipicamente {@code ISystem} dell'area -> {@code IPackage} dell'area -> {@code IPackage} del sottosistema.
+         */
+        final List<ContainerSnap> ancestors;
 
         UseCaseSnap(String vpId, String name, String description, String parentVpId) {
+            this(vpId, name, description, parentVpId, new ArrayList<ContainerSnap>());
+        }
+
+        UseCaseSnap(String vpId, String name, String description, String parentVpId, List<ContainerSnap> ancestors) {
             this.vpId = vpId;
             this.name = name;
             this.description = description;
             this.parentVpId = parentVpId;
+            this.ancestors = ancestors;
+        }
+
+        /** Il genitore diretto (ISystem o IPackage) usabile come "area" VP, null se lo use case sta alla radice o il tipo non e' un contenitore. */
+        ContainerSnap areaContainer() {
+            if (ancestors.isEmpty()) return null;
+            ContainerSnap c = ancestors.get(0);
+            return (ContainerSnap.SYSTEM.equals(c.kind) || ContainerSnap.PACKAGE.equals(c.kind)) && !c.name.isEmpty() ? c : null;
+        }
+
+        /** Il package dell'area: il package omonimo sopra l'ISystem (struttura generata dal plugin) oppure il genitore stesso se e' un package. */
+        ContainerSnap areaPackage() {
+            ContainerSnap a = areaContainer();
+            if (a == null) return null;
+            if (ContainerSnap.PACKAGE.equals(a.kind)) return a;
+            if (ancestors.size() > 1) {
+                ContainerSnap up = ancestors.get(1);
+                if (ContainerSnap.PACKAGE.equals(up.kind) && up.name.equals(a.name)) return up;
+            }
+            return null;
+        }
+
+        /** Nome dell'area funzionale secondo VP (nome del contenitore), null se non ricavabile. */
+        String areaName() {
+            ContainerSnap a = areaContainer();
+            return a == null ? null : a.name;
+        }
+
+        /** Package "sottosistema nonno" (il package che contiene l'area), null se non c'e'. */
+        String subsystemName() {
+            ContainerSnap a = areaContainer();
+            if (a == null) return null;
+            ContainerSnap pkg = areaPackage();
+            int next = ancestors.indexOf(pkg != null ? pkg : a) + 1;
+            if (next < ancestors.size()) {
+                ContainerSnap c = ancestors.get(next);
+                if (ContainerSnap.PACKAGE.equals(c.kind) && !c.name.isEmpty()) return c.name;
+            }
+            return null;
         }
     }
 
@@ -88,13 +156,7 @@ final class VpProjectReader {
         for (Object o : elementsOfType(project, IModelElementFactory.MODEL_TYPE_USE_CASE)) {
             if (!(o instanceof IUseCase)) continue;
             IUseCase uc = (IUseCase) o;
-            String desc = uc.getDescription();
-            String parentId = null;
-            try {
-                IModelElement parent = uc.getParent();
-                parentId = parent == null ? null : parent.getId();
-            } catch (Exception ignored) { /* edizione di VP senza getParent: lo use case finira' nell'area del diagramma attivo */ }
-            snap.useCases.add(new UseCaseSnap(uc.getId(), safe(uc.getName()), desc == null ? "" : desc, parentId));
+            snap.useCases.add(snapOf(uc));
         }
         for (Object o : elementsOfType(project, IModelElementFactory.MODEL_TYPE_ACTOR)) {
             if (o instanceof IActor) snap.actors.add(new ActorSnap(((IActor) o).getId(), safe(((IActor) o).getName())));
@@ -117,6 +179,28 @@ final class VpProjectReader {
             }
         }
         return snap;
+    }
+
+    /**
+     * v6.0 - Fotografia di UN use case (anche per quelli che compaiono su VP mentre il plugin e' attivo), con nome e tipo
+     * dei contenitori: serve a raggruppare nelle aree reali di VP gli use case di un progetto disegnato a mano.
+     */
+    static UseCaseSnap snapOf(IUseCase uc) {
+        String desc = uc.getDescription();
+        String parentId = null;
+        List<ContainerSnap> chain = new ArrayList<>();
+        try {
+            IModelElement parent = uc.getParent();
+            parentId = parent == null ? null : parent.getId();
+            IModelElement cur = parent;
+            for (int depth = 0; cur != null && depth < 3 && !(cur instanceof IProject); depth++) {
+                String kind = cur instanceof ISystem ? ContainerSnap.SYSTEM
+                        : cur instanceof IPackage ? ContainerSnap.PACKAGE : ContainerSnap.OTHER;
+                chain.add(new ContainerSnap(cur.getId(), cur.getName(), kind));
+                cur = cur.getParent();
+            }
+        } catch (Exception ignored) { /* edizione di VP senza getParent: lo use case finira' nell'area del diagramma attivo */ }
+        return new UseCaseSnap(uc.getId(), safe(uc.getName()), desc == null ? "" : desc, parentId, chain);
     }
 
     private static LinkSnap link(Object relationship) {
