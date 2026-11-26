@@ -539,6 +539,24 @@ public final class UseCaseChunker {
         return s.toLowerCase().replaceAll("[\\u2018\\u2019'`\"\\u201c\\u201d]", "").replaceAll("[^\\p{L}\\p{N}]+", " ").trim();
     }
 
+    /** v6.3 - Chiave "morbida" dei nomi: senza articoli (a/an/the) e con "delete" ridotto a "remove". */
+    public static String softNameKey(String s) {
+        StringBuilder sb = new StringBuilder();
+        for (String t : nameKey(s).split(" ")) {
+            if (t.isEmpty() || t.equals("a") || t.equals("an") || t.equals("the")) {
+                continue;
+            }
+            if (t.equals("delete")) {
+                t = "remove";
+            }
+            if (sb.length() > 0) {
+                sb.append(' ');
+            }
+            sb.append(t);
+        }
+        return sb.toString();
+    }
+
     /**
      * Risolve le voci "Extension points" contro gli use case del documento. In UML l'extension point e' dello use case
      * BASE (quello che dichiara la riga) e il nome dopo "Step No. N -" e' lo use case che lo ESTENDE: la relazione viene
@@ -608,6 +626,19 @@ public final class UseCaseChunker {
             for (UseCaseChunk c : exact) {
                 if (c != base) {
                     candidates.add(c);
+                }
+            }
+        }
+        if (candidates.isEmpty()) {
+            // v6.3 - confronto "morbido" (senza articoli a/an/the, delete = remove) SOLO nella stessa area funzionale:
+            // "Insert new room" ~ "Insert a new room", "Delete food" ~ "Remove food".
+            String soft = softNameKey(key);
+            if (!soft.isEmpty()) {
+                for (UseCaseChunk c : all) {
+                    boolean sameArea = base.functionalAreaRef == null || base.functionalAreaRef.equals(c.functionalAreaRef);
+                    if (c != base && sameArea && soft.equals(softNameKey(c.name))) {
+                        candidates.add(c);
+                    }
                 }
             }
         }

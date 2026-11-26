@@ -769,9 +769,10 @@ public final class CosmicAiService {
      * v6.2 - Versione del plugin e riepilogo dei comportamenti attesi, scritti nel log di ogni Analizza / Rimisura e nel
      * messaggio di caricamento: e' l'unico modo di sapere QUALE jar sta girando su VP (se manca, e' una build precedente).
      */
-    public static final String PLUGIN_VERSION = "6.2";
+    public static final String PLUGIN_VERSION = "6.3";
     public static final String BUILD_FEATURES = "IExtend from=base/to=estensione; area da IModel; sottosistema ereditato; "
-            + "Split ripulito (intestazioni **, spazi esotici)";
+            + "Split ripulito (intestazioni **, spazi esotici); caption connettori senza reset post-layout; "
+            + "viste ausiliarie in colonna; extension point con articoli/delete=remove";
 
     /** v6.2 - "Spazi" esotici che l'LLM copia dal .docx: NBSP, U+202F (stretto), spazi larghi, ideografico. */
     private static final java.util.regex.Pattern EXOTIC_SPACES = java.util.regex.Pattern.compile(

@@ -1111,14 +1111,48 @@ public final class UseCaseDiagramGenerator {
             bringToFront(st.diagram, ucView);
         }
 
+        // v6.3 - viste ausiliarie (use case di altre aree) in una colonna ordinata a destra del boundary
+        alignAuxiliaryViews(st);
+
         // Ripristina le etichette di attori e frecce <<include>>/<<extend>> dopo il posizionamento finale
         for (IActorUIModel actorView : st.actorViews.values()) {
             refreshCaption(actorView);
         }
+        // v6.3 - sui CONNETTORI niente resetCaption() dopo il layout: riportava l'etichetta alle coordinate pre-layout, lontana
+        // dalla freccia (<<Extend>>/<<Include>> fluttuanti). Qui resta solo la visibilita'.
         for (IDiagramElement conn : st.relationConnectors) {
-            refreshCaption(conn);
+            refreshCaption(conn, false);
         }
         return mode;
+    }
+
+    /**
+     * v6.3 - Dopo l'auto-layout di VP le viste ausiliarie finivano sparse (anche sotto o a sinistra del boundary). Se almeno
+     * una sta a sinistra del bordo destro del boundary, tutte vengono riallineate in UNA colonna a destra del boundary, spaziate
+     * di {@code UC_Y_STEP} a partire dalla riga del titolo. Le coordinate interne del boundary non vengono toccate.
+     */
+    private void alignAuxiliaryViews(AreaState st) {
+        if (st.auxiliaryViews.isEmpty() || st.boundary == null || st.boundary.getWidth() <= 0) {
+            return;
+        }
+        final int right = st.boundary.getX() + st.boundary.getWidth();
+        boolean scattered = false;
+        for (IUseCaseUIModel v : st.auxiliaryViews) {
+            if (v.getX() < right) {
+                scattered = true;
+                break;
+            }
+        }
+        if (!scattered) {
+            return;
+        }
+        final int x = right + OUTSIDE_GAP;
+        final int y0 = st.boundary.getY() + BOUNDARY_TITLE;
+        int row = 0;
+        for (IUseCaseUIModel v : st.auxiliaryViews) {
+            v.setBounds(x, y0 + row * UC_Y_STEP, v.getWidth(), v.getHeight());
+            row++;
+        }
     }
 
     /**
@@ -1267,11 +1301,18 @@ public final class UseCaseDiagramGenerator {
     // ------------------------------------------------------------------
 
     private static void refreshCaption(IDiagramElement element) {
+        refreshCaption(element, true);
+    }
+
+    /** @param reset se false NON invoca resetCaption() (v6.3: usato sui connettori dopo il layout). */
+    private static void refreshCaption(IDiagramElement element, boolean reset) {
         if (element == null) {
             return;
         }
         try {
-            invokePublic(element, "resetCaption");
+            if (reset) {
+                invokePublic(element, "resetCaption");
+            }
             invokePublic(element, "setShowCaption", Boolean.TRUE);
             invokePublic(element, "setCaptionVisible", Boolean.TRUE);
             Object caption = invokeValue(element, "getCaptionUIModel");
