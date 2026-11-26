@@ -698,9 +698,12 @@ public final class CosmicAiService {
 
             // STEP 1 - Split (SYSTEM_SPLIT_UC + USER_SPLIT)
             postProgress(ui, done, total, label + " - Step 1/2: split" + suffix + eta);
+            // v6.2 - anche lo scenario ORIGINALE va ripulito: e' il ripiego del micro-loop quando lo Split ha meno frasi, e se
+            // contiene "**MAIN SCENARIO**" (descrizione scritta a mano su VP) quella riga diventava una frase e il Triggering Event.
+            final String cleanPart = cleanSplitOutput(part, part);
             String splitRaw = callLlmWithRetry(CosmicPrompts.SYSTEM_SPLIT_UC, CosmicPrompts.userSplit(part));
-            String splitText = cleanSplitOutput(splitRaw, part);
-            if (splitText == part) {
+            String splitText = cleanSplitOutput(splitRaw, cleanPart);
+            if (splitText == cleanPart) {
                 postLog(ui, "[" + ucId + "] output dello Split vuoto: uso lo scenario originale per lo Step 2.");
             }
 
@@ -713,7 +716,7 @@ public final class CosmicAiService {
                 @Override public void onLog(String message) { postLog(ui, "[" + ucId + "] " + message); }
                 @Override public void checkCancelled() { CosmicAiService.this.checkCancelled(); }
             });
-            CosmicMicroLoop.Result r = loop.measure(ucName, splitText, part);
+            CosmicMicroLoop.Result r = loop.measure(ucName, splitText, cleanPart);
             sentences += r.sentences;
             failed += r.failed.size();
             all.add(r.functionalProcess);
@@ -743,16 +746,64 @@ public final class CosmicAiService {
     private static String cleanSplitOutput(String raw, String original) {
         String t = stripMarkdownFences(raw).trim();
         t = t.replaceFirst("(?i)^(?:\\*\\*)?\\s*split\\s*:\\s*(?:\\*\\*)?", "").trim();
+        t = stripMarkdownFences(t).trim();                 // v6.2: "**Split:**" seguito da un blocco ``` (la fence non era in testa)
         // v6.1 - righe che sono solo un'intestazione ("**MAIN SCENARIO**", "**ALTERNATIVE FLOWS / EXCEPTIONS**", "## Steps"):
         // non sono frasi del processo e sporcavano Triggering Event e conteggio frasi.
         StringBuilder kept = new StringBuilder();
-        for (String line : t.split("\\r?\\n", -1)) {
-            if (HEADER_ONLY_LINE.matcher(line).matches()) continue;
-            if (kept.length() > 0) kept.append('\n');
-            kept.append(line);
+        for (String rawLine : t.split("\\r?\\n", -1)) {
+            String line = normalizeScenarioLine(rawLine);
+            // v6.2 - intestazione di sezione INCOLLATA in coda a una frase ("... message. **Alternative flow no. 1**"): si toglie
+            String[] pieces = GLUED_SECTION_HEADER.matcher(line).replaceAll("\n").split("\n", -1);
+            for (String piece : pieces) {
+                if (pieces.length > 1 && piece.trim().isEmpty()) continue;
+                if (HEADER_ONLY_LINE.matcher(piece).matches()) continue;
+                if (kept.length() > 0) kept.append('\n');
+                kept.append(pieces.length > 1 ? piece.trim() : piece);
+            }
         }
         t = kept.toString().trim();
         return t.isEmpty() ? original : t;
+    }
+
+    /**
+     * v6.2 - Versione del plugin e riepilogo dei comportamenti attesi, scritti nel log di ogni Analizza / Rimisura e nel
+     * messaggio di caricamento: e' l'unico modo di sapere QUALE jar sta girando su VP (se manca, e' una build precedente).
+     */
+    public static final String PLUGIN_VERSION = "6.2";
+    public static final String BUILD_FEATURES = "IExtend from=base/to=estensione; area da IModel; sottosistema ereditato; "
+            + "Split ripulito (intestazioni **, spazi esotici)";
+
+    /** v6.2 - "Spazi" esotici che l'LLM copia dal .docx: NBSP, U+202F (stretto), spazi larghi, ideografico. */
+    private static final java.util.regex.Pattern EXOTIC_SPACES = java.util.regex.Pattern.compile(
+            "[\\u00A0\\u1680\\u2000-\\u200A\\u202F\\u205F\\u3000]+");
+    private static final java.util.regex.Pattern ZERO_WIDTH = java.util.regex.Pattern.compile("[\\u200B-\\u200D\\u2060\\uFEFF]");
+    /** Separatore di colonna di una riga tabellare ("1&lt;NNBSP&gt;Hotel manager&lt;EM SPACE&gt;frase"): em/en space o ideografico. */
+    private static final java.util.regex.Pattern COLUMN_SEP = java.util.regex.Pattern.compile(
+            "[\\u00A0\\u202F\\u2009 ]*[\\u2002\\u2003\\u3000][\\u00A0\\u202F\\u2009 ]*");
+    private static final java.util.regex.Pattern NUMBER_PREFIX = java.util.regex.Pattern.compile(
+            "^(\\s*\\d+(?:\\.?[A-Za-z]\\d*)?[.)]?)[\\u00A0\\u202F\\u2009 \\t]+(?=\\S)");
+    /** Intestazione di sezione in grassetto ("**Alternative flow no. 1 - titolo**", "**Exceptions**") anche in coda a una frase. */
+    private static final java.util.regex.Pattern GLUED_SECTION_HEADER = java.util.regex.Pattern.compile(
+            "\\*\\*\\s*(?:alternat(?:ive|e)\\s+(?:flows?|scenarios?)|exceptions?|main\\s+(?:success\\s+)?scenario|extensions?)\\b"
+                    + "[^*\\r\\n]{0,160}?\\*\\*\\s*:?", java.util.regex.Pattern.CASE_INSENSITIVE);
+
+    /**
+     * v6.2 - Normalizza gli spazi esotici di UNA riga. Una riga numerata con separatori di colonna larghi
+     * ("1&lt;NNBSP&gt;Hotel manager&lt;EM SPACE&gt;frase") torna al formato tabellare "1&lt;TAB&gt;Hotel manager&lt;TAB&gt;frase" che il
+     * micro-loop sa leggere (prima il numero e l'attore restavano dentro la frase e nel Triggering Event); ogni altro spazio
+     * esotico diventa uno spazio normale (cosi' "MAIN&lt;NNBSP&gt;SCENARIO" torna riconoscibile come intestazione).
+     */
+    private static String normalizeScenarioLine(String line) {
+        line = ZERO_WIDTH.matcher(line).replaceAll("");
+        java.util.regex.Matcher np = NUMBER_PREFIX.matcher(line);
+        if (np.find()) {
+            String rest = line.substring(np.end());
+            java.util.regex.Matcher cs = COLUMN_SEP.matcher(rest);
+            if (cs.find()) {
+                line = np.group(1).trim() + "\t" + rest.substring(0, cs.start()) + "\t" + rest.substring(cs.end());
+            }
+        }
+        return EXOTIC_SPACES.matcher(line).replaceAll(" ");
     }
 
     private static FunctionalProcess mergeFunctionalProcesses(List<FunctionalProcess> fps) {
@@ -798,6 +849,7 @@ public final class CosmicAiService {
         } finally {
             suppressSync.decrementAndGet();
         }
+        ui.onLog("[COSMIC AI] plugin v" + PLUGIN_VERSION + " (" + BUILD_FEATURES + ").");
         ui.onLog("Pipeline a due step (Split + Measure) su " + chunks.size() + " use case, uno alla volta. "
                 + "Il diagramma si costruisce man mano."
                 + (previous != null ? " Gli elementi gia' presenti su VP vengono riusati, non duplicati." : ""));
@@ -2182,6 +2234,7 @@ public final class CosmicAiService {
         final List<RemeasureItem> work = new ArrayList<>();
         for (RemeasureItem it : items) if (it.measure) work.add(it);
         final int total = work.size();
+        postLog(ui, "[COSMIC AI] plugin v" + PLUGIN_VERSION + " (" + BUILD_FEATURES + ").");
         postLog(ui, "Rimisura da VP (" + (onlyChanged ? "solo use case nuovi/modificati" : "tutti gli use case") + "): "
                 + items.size() + " use case nel progetto, " + total + " da misurare.");
 

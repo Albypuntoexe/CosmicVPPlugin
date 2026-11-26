@@ -31,7 +31,7 @@ public class CosmicPlugin implements VPPlugin {
         installGlobalShortcut();
 
         ApplicationManager.instance().getViewManager().showMessage(
-                "[COSMIC AI] Plugin caricato. Premi CTRL+ALT+C in qualsiasi momento per aprire "
+                "[COSMIC AI] Plugin v" + CosmicAiService.PLUGIN_VERSION + " caricato. Premi CTRL+ALT+C in qualsiasi momento per aprire "
                         + "l'Analyzer (oppure usa il tasto destro su un Use Case Diagram).");
     }
 
