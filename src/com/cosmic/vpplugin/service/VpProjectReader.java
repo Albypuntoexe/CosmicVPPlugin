@@ -78,13 +78,18 @@ final class VpProjectReader {
             this.ancestors = ancestors;
         }
 
-        /** Il genitore diretto (ISystem o IPackage) usabile come "area" VP, null se lo use case sta alla radice o il tipo non e' un contenitore. */
+        /**
+         * Il contenitore usabile come "area" VP: il PRIMO antenato (dal piu' vicino) con un nome non vuoto, null se lo use case sta alla
+         * radice o nessun antenato ha nome.
+         * v6.1 - anche un contenitore di altro tipo ma con nome (es. un IModel come "Analytics") e' un'area.
+         * v6.4 - si risale oltre i contenitori ANONIMI: uno use case dentro un System Boundary senza nome ("") a sua volta dentro
+         * l'IModel/IPackage "Analytics" appartiene ad "Analytics" (prima guardava solo l'antenato 0 e cadeva in "General").
+         */
         ContainerSnap areaContainer() {
-            if (ancestors.isEmpty()) return null;
-            ContainerSnap c = ancestors.get(0);
-            // v6.1 - anche un contenitore di altro tipo ma con nome (es. un IModel come "Analytics") e' un'area: prima lo use
-            // case disegnato li' finiva in "General (no functional area)".
-            return !c.name.isEmpty() ? c : null;
+            for (ContainerSnap c : ancestors) {
+                if (!c.name.isEmpty()) return c;
+            }
+            return null;
         }
 
         /** Il package dell'area: il package omonimo sopra l'ISystem (struttura generata dal plugin) oppure il genitore stesso se e' un package. */
@@ -92,8 +97,9 @@ final class VpProjectReader {
             ContainerSnap a = areaContainer();
             if (a == null) return null;
             if (ContainerSnap.PACKAGE.equals(a.kind)) return a;
-            if (ancestors.size() > 1) {
-                ContainerSnap up = ancestors.get(1);
+            int next = ancestors.indexOf(a) + 1;
+            if (next < ancestors.size()) {
+                ContainerSnap up = ancestors.get(next);
                 if (ContainerSnap.PACKAGE.equals(up.kind) && up.name.equals(a.name)) return up;
             }
             return null;
@@ -113,7 +119,8 @@ final class VpProjectReader {
             int next = ancestors.indexOf(pkg != null ? pkg : a) + 1;
             if (next < ancestors.size()) {
                 ContainerSnap c = ancestors.get(next);
-                if (ContainerSnap.PACKAGE.equals(c.kind) && !c.name.isEmpty()) return c.name;
+                // v6.4 - vale anche un antenato di altro tipo con nome (IModel), non solo un IPackage
+                if ((ContainerSnap.PACKAGE.equals(c.kind) || ContainerSnap.OTHER.equals(c.kind)) && !c.name.isEmpty()) return c.name;
             }
             return null;
         }

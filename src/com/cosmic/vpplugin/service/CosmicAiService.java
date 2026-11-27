@@ -769,10 +769,14 @@ public final class CosmicAiService {
      * v6.2 - Versione del plugin e riepilogo dei comportamenti attesi, scritti nel log di ogni Analizza / Rimisura e nel
      * messaggio di caricamento: e' l'unico modo di sapere QUALE jar sta girando su VP (se manca, e' una build precedente).
      */
-    public static final String PLUGIN_VERSION = "6.3";
+    public static final String PLUGIN_VERSION = "6.4";
     public static final String BUILD_FEATURES = "IExtend from=base/to=estensione; area da IModel; sottosistema ereditato; "
             + "Split ripulito (intestazioni **, spazi esotici); caption connettori senza reset post-layout; "
-            + "viste ausiliarie in colonna; extension point con articoli/delete=remove";
+            + "viste ausiliarie in colonna; extension point con articoli/delete=remove; "
+            + "v6.4: caption connettori mai resettate e centrate dopo il layout, viste ausiliarie riusate e sempre in colonna, "
+            + "extension point agganciati al base (e plurali/add~insert/select~choose nella stessa area), sync a mano con "
+            + "from/to in ritardo, area da contenitore anonimo/IModel e use case spostati, rimisura con preflight LLM/nome progetto/"
+            + "tutti gli FP, riuso use case spostato, commit dell'edit di tabella";
 
     /** v6.2 - "Spazi" esotici che l'LLM copia dal .docx: NBSP, U+202F (stretto), spazi larghi, ideografico. */
     private static final java.util.regex.Pattern EXOTIC_SPACES = java.util.regex.Pattern.compile(
@@ -1529,6 +1533,11 @@ public final class CosmicAiService {
     /** v6.1 - Aggiunge lo use case all'area e gli fa ereditare il sottosistema dell'area se non ne ha uno (colonna Subsystem vuota). */
     private static void addNewUseCase(FunctionalArea area, UseCase uc) {
         area.addUseCase(uc);
+        // v6.4 - senza diagramma attivo lo use case restava con diagramId null e usciva dal conteggio CFP "nello scope" del diagramma:
+        // eredita quello (master) dell'area
+        if (uc.diagramId == null) {
+            uc.diagramId = area.diagramId;
+        }
         if ((uc.subsystem == null || uc.subsystem.trim().isEmpty()) && area.subsystem != null && !area.subsystem.trim().isEmpty()) {
             uc.subsystem = area.subsystem;
         }
@@ -1960,6 +1969,7 @@ public final class CosmicAiService {
         Map<String, UseCase> byVp = new LinkedHashMap<>();
         for (UseCase uc : model.allUseCases()) if (uc.vpElementId != null) byVp.put(uc.vpElementId, uc);
         int added = 0;
+        int moved = 0;
         for (VpProjectReader.UseCaseSnap u : snap.useCases) {
             UseCase uc = byVp.get(u.vpId);
             if (uc == null) {
@@ -1971,11 +1981,18 @@ public final class CosmicAiService {
                 byVp.put(u.vpId, uc);
                 added++;
                 changed = true;
-            } else if (!u.name.isEmpty() && !u.name.equals(uc.name)) {
-                applyRename(uc, u.name);
-                changed = true;
+            } else {
+                if (!u.name.isEmpty() && !u.name.equals(uc.name)) {
+                    applyRename(uc, u.name);
+                    changed = true;
+                }
+                if (relocateIfMoved(model, uc, u, notes)) {         // v6.4: spostato su VP in un altro contenitore/area
+                    moved++;
+                    changed = true;
+                }
             }
         }
+        if (moved > 0) notes.add(moved + " use case spostati su VP in un altro contenitore: area aggiornata nel modello.");
         if (added > 0) notes.add(added + " use case presenti su VP ma non nel modello: aggiunti senza misura (usa 'Rimisura da VP').");
 
         // 3) relazioni
@@ -2094,6 +2111,40 @@ public final class CosmicAiService {
         do { id = "UC-USER-" + (++n); } while (ids.contains(id));
         manualUseCaseCounter = n;
         return id;
+    }
+
+    /**
+     * v6.4 - Lo use case e' gia' nel modello ma su VP sta in un contenitore diverso da quello della sua area: l'utente l'ha spostato.
+     * Si sposta SOLO con prove chiare (mai per un'enumerazione incompleta o un contenitore rinominato):
+     * <ul>
+     *   <li>lo snapshot ha un contenitore con nome (anche oltre un System Boundary anonimo);</li>
+     *   <li>nessun antenato dello use case e' il System Boundary/package registrato per l'area corrente
+     *       (se l'area ha id registrati), oppure l'area corrente e' quella di default ("General");</li>
+     *   <li>l'area di destinazione e' un'altra (esistente per id/nome del contenitore, oppure nuova col nome del contenitore).</li>
+     * </ul>
+     */
+    private static boolean relocateIfMoved(CosmicJsonModel model, UseCase uc, VpProjectReader.UseCaseSnap u, List<String> notes) {
+        FunctionalArea current = model.areaOf(uc);
+        if (current == null || u.areaContainer() == null) return false;
+        boolean defaultArea = CosmicJsonModel.DEFAULT_AREA_ID.equals(current.id);
+        boolean hasIds = current.vpSystemId != null || current.vpPackageId != null;
+        if (!defaultArea) {
+            if (!hasIds) return false;                              // area senza contenitori registrati: non si puo' dire che e' stato spostato
+            for (VpProjectReader.ContainerSnap c : u.ancestors) {
+                if (c.vpId != null && (c.vpId.equals(current.vpSystemId) || c.vpId.equals(current.vpPackageId))) return false;   // e' ancora dentro
+            }
+        }
+        FunctionalArea target = areaForNewUseCase(model, u, null);
+        if (target == null || target == current) return false;
+        String oldSubsystem = current.subsystem == null ? "" : current.subsystem.trim();
+        String ucSubsystem = uc.subsystem == null ? "" : uc.subsystem.trim();
+        if (!model.moveUseCase(uc, target)) return false;
+        if (ucSubsystem.equals(oldSubsystem)) {                     // il sottosistema era quello ereditato dall'area: segue l'area
+            uc.subsystem = target.subsystem;
+        }
+        if (uc.diagramId == null) uc.diagramId = target.diagramId;
+        notes.add("[" + uc.id + "] " + uc.name + ": spostato dall'area '" + current.label() + "' a '" + target.label() + "'.");
+        return true;
     }
 
     private static void applyRename(UseCase dto, String newName) {
@@ -2229,6 +2280,10 @@ public final class CosmicAiService {
     private void runRemeasure(boolean onlyChanged, CosmicAnalysisListener ui) throws Exception {
         final long t0 = System.currentTimeMillis();
 
+        // --- v6.4: come Analizza (v6.0), se l'LLM locale e' spento NON si tocca nulla (nemmeno il modello in memoria creato da planRemeasure) ---
+        String unreachable = preflightLlm();
+        if (unreachable != null) throw new LlmUnreachableException(unreachable);
+
         // --- Fase 1 (EDT): fotografia di VP e piano di lavoro ---
         final List<RemeasureItem> items = new ArrayList<>();
         onEdtAndWait(() -> planRemeasure(onlyChanged, items, ui));
@@ -2303,7 +2358,8 @@ public final class CosmicAiService {
         CosmicJsonModel model = currentModel;
         if (model == null || !isModelOf(project)) {
             model = new CosmicJsonModel();
-            model.projectName = "Progetto Visual Paradigm";
+            String vpName = project.getName();
+            model.projectName = (vpName == null || vpName.trim().isEmpty()) ? "Progetto Visual Paradigm" : vpName.trim();   // v6.4
             currentModel = model;
             modelProject = project;
             modelIdentity = ProjectIdentity.of(project);
@@ -2378,7 +2434,9 @@ public final class CosmicAiService {
                 }
                 uc.mainScenario.clear();
                 uc.exceptions.clear();
-                for (SubProcess sp : uc.functionalProcesses.get(0).subProcesses) uc.mainScenario.add(sp.description);
+                for (FunctionalProcess fp : uc.functionalProcesses) {          // v6.4: tutti gli FP, non solo il primo
+                    for (SubProcess sp : fp.subProcesses) uc.mainScenario.add(sp.description);
+                }
                 uc.specFingerprint = item.fingerprint;
                 if (uc.primaryActorId == null) {
                     String fu = firstEntryUser(uc.functionalProcesses.get(0));

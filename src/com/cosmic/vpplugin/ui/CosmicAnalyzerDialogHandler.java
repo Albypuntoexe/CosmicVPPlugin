@@ -42,6 +42,7 @@ import javax.swing.SwingUtilities;
 import javax.swing.filechooser.FileNameExtensionFilter;
 import javax.swing.table.AbstractTableModel;
 import javax.swing.table.DefaultTableCellRenderer;
+import javax.swing.table.TableCellEditor;
 import javax.swing.tree.DefaultMutableTreeNode;
 import javax.swing.tree.DefaultTreeModel;
 import javax.swing.tree.TreePath;
@@ -296,6 +297,8 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
         editTable.setRowHeight(22);
         editTable.setFillsViewportHeight(true);
         editTable.setSurrendersFocusOnKeystroke(true);
+        // v6.4 - una cella modificata senza premere Invio (si passa a un altro controllo) viene CONFERMATA, non persa
+        editTable.putClientProperty("terminateEditOnFocusLost", Boolean.TRUE);
         editTable.getTableHeader().setReorderingAllowed(false);
         int[] widths = {90, 30, 330, 120, 110, 130, 130, 40, 100};
         for (int i = 0; i < widths.length; i++) {
@@ -405,8 +408,32 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
         }
     }
 
+    /** v6.4 - true mentre {@link #commitPendingTableEdit()} sta confermando la cella (il commit rimbalza sulla UI: niente rientri). */
+    private boolean committingEdit;
+
+    /**
+     * v6.4 - Conferma (non annulla) la cella della tabella di correzione ancora in editing: senza Invio il valore digitato andava
+     * perso quando si esportava il CSV, si rimisurava o si cambiava selezione nell'albero.
+     *
+     * @return true se non c'era nulla da confermare o la conferma e' riuscita
+     */
+    boolean commitPendingTableEdit() {
+        if (committingEdit || !editTable.isEditing()) return true;
+        committingEdit = true;
+        try {
+            TableCellEditor editor = editTable.getCellEditor();
+            if (editor == null) return true;
+            if (editor.stopCellEditing()) return true;
+            editor.cancelCellEditing();                 // valore non valido per l'editor: l'unica scelta e' scartarlo
+            return false;
+        } finally {
+            committingEdit = false;
+        }
+    }
+
     /** v4.0 - "Rimisura Progetto da VP": chiede conferma e la modalita', poi delega al Service. */
     private void onRemeasureClicked() {
+        commitPendingTableEdit();                       // v6.4: la modifica in corso entra nel modello PRIMA di rimisurare
         if (busy) return;
         Object[] options = {"Solo nuovi/modificati", "Tutti gli use case", "Annulla"};
         String msg = "Verranno letti dal canvas di Visual Paradigm il NOME e il testo del campo Specification di ogni use case,\n"
@@ -459,6 +486,7 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
     }
 
     private void onExportCsvClicked() {
+        commitPendingTableEdit();                       // v6.4: il CSV deve contenere anche la cella appena digitata
         JFileChooser chooser = ApplicationManager.instance().getViewManager().createJFileChooser();
         chooser.setDialogTitle("Salva Report CSV");
         String base = pendingRequirementsFile == null ? "cosmic-report" : stripExtension(pendingRequirementsFile.getName()) + "-cosmic";
@@ -811,7 +839,10 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
 
     /** Riempie la tabella con i sotto-processi dello use case / FP selezionato nell'albero. */
     private void showEditorForSelection() {
-        if (editTable.isEditing()) editTable.getCellEditor().cancelCellEditing();
+        if (editTable.isEditing()) {
+            if (committingEdit) editTable.getCellEditor().cancelCellEditing();   // rientro durante il commit: come prima
+            else commitPendingTableEdit();                                       // v6.4: prima si annullava e la modifica andava persa
+        }
         TreePath sel = cosmicTree.getSelectionPath();
         NodeData d = sel == null ? null : CosmicTreeModelBuilder.dataOf(sel.getLastPathComponent());
         UseCase uc = (d == null || d.ucId == null) ? null : ucById.get(d.ucId);

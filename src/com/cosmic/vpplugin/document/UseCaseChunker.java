@@ -539,9 +539,14 @@ public final class UseCaseChunker {
         return s.toLowerCase().replaceAll("[\\u2018\\u2019'`\"\\u201c\\u201d]", "").replaceAll("[^\\p{L}\\p{N}]+", " ").trim();
     }
 
-    /** v6.3 - Chiave "morbida" dei nomi: senza articoli (a/an/the) e con "delete" ridotto a "remove". */
+    /**
+     * v6.3/v6.4 - Chiave "morbida" dei nomi: senza articoli (a/an/the), con "delete" ridotto a "remove" (v6.3) e, dalla
+     * v6.4, con il plurale semplice ridotto al singolare ("services" ~ "service") e i soli sinonimi stretti del VERBO
+     * D'AZIONE iniziale: add ~ insert, choose ~ select. Si usa SOLO dentro la stessa area funzionale (vedi pickExtension).
+     */
     public static String softNameKey(String s) {
         StringBuilder sb = new StringBuilder();
+        boolean first = true;
         for (String t : nameKey(s).split(" ")) {
             if (t.isEmpty() || t.equals("a") || t.equals("an") || t.equals("the")) {
                 continue;
@@ -549,12 +554,39 @@ public final class UseCaseChunker {
             if (t.equals("delete")) {
                 t = "remove";
             }
+            if (first) {                        // sinonimi solo sul verbo iniziale: "Add food" ~ "Insert food", non "Food add"
+                if (t.equals("add")) {
+                    t = "insert";
+                } else if (t.equals("choose")) {
+                    t = "select";
+                }
+                first = false;
+            }
+            t = singular(t);
             if (sb.length() > 0) {
                 sb.append(' ');
             }
             sb.append(t);
         }
         return sb.toString();
+    }
+
+    /** v6.4 - Plurale inglese semplice -> singolare (services -> service, categories -> category, addresses -> address; status/address restano). */
+    static String singular(String t) {
+        int n = t.length();
+        if (n <= 3) {
+            return t;
+        }
+        if (t.endsWith("ies") && n > 4) {
+            return t.substring(0, n - 3) + "y";
+        }
+        if (t.endsWith("sses") || t.endsWith("ches") || t.endsWith("shes") || t.endsWith("xes")) {
+            return t.substring(0, n - 2);
+        }
+        if (t.endsWith("ss") || t.endsWith("us") || t.endsWith("is")) {
+            return t;
+        }
+        return t.endsWith("s") ? t.substring(0, n - 1) : t;
     }
 
     /**

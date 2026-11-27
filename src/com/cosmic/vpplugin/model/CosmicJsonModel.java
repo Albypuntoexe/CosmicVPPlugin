@@ -256,6 +256,19 @@ public final class CosmicJsonModel {
         return true;
     }
 
+    /**
+     * v6.4 - Sposta lo use case nell'area {@code target} (l'utente l'ha trascinato su VP in un altro contenitore). A differenza di
+     * {@link #removeUseCase} NON tocca le relazioni include/extend: lo use case resta lo stesso, cambia solo l'area che lo contiene.
+     *
+     * @return true se lo spostamento e' avvenuto (false se era gia' nell'area, non e' nel modello o {@code target} e' null)
+     */
+    public boolean moveUseCase(UseCase uc, FunctionalArea target) {
+        FunctionalArea owner = areaOf(uc);
+        if (uc == null || target == null || owner == null || owner == target || !owner.useCases.remove(uc)) return false;
+        target.addUseCase(uc);
+        return true;
+    }
+
     /** Rimuove da tutte le aree gli attori che soddisfano il predicato; ritorna true se ne ha tolto almeno uno. */
     public boolean removeActorsIf(java.util.function.Predicate<Actor> filter) {
         boolean changed = false;

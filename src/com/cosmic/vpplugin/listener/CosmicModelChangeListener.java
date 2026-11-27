@@ -1,6 +1,7 @@
 package com.cosmic.vpplugin.listener;
 
 import com.vp.plugin.diagram.IDiagramUIModel;
+import com.vp.plugin.model.IAssociation;
 import com.vp.plugin.model.IExtend;
 import com.vp.plugin.model.IInclude;
 import com.vp.plugin.model.IModelElement;
@@ -20,6 +21,7 @@ import java.beans.PropertyChangeListener;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.function.BiConsumer;
@@ -94,6 +96,19 @@ public class CosmicModelChangeListener implements IProjectListener, IProjectDiag
     /** Un solo listener per elemento, per evitare doppie notifiche se modelAdded viene chiamato più volte sullo stesso oggetto. */
     private final WeakHashMap<IModelElement, PropertyChangeListener> attachedPropertyListeners = new WeakHashMap<>();
 
+    /**
+     * v6.4 - Proprieta' (in minuscolo) con cui VP valorizza gli estremi di un connettore disegnato a mano. {@code modelAdded} scatta
+     * PRIMA che {@code from}/{@code to} siano popolati: la relazione va (ri)esaminata quando arrivano.
+     */
+    private static final Set<String> RELATION_END_PROPERTIES = Set.of("from", "to", "frommodel", "tomodel");
+
+    /** v6.4 - relazione -> "idFrom|idTo" gia' notificato al Service: ogni coppia si notifica una volta sola (poi il Service e' idempotente). */
+    private final WeakHashMap<IModelElement, String> dispatchedRelations = new WeakHashMap<>();
+    /** v6.4 - relazioni rimosse dal progetto: i tentativi differiti si fermano. */
+    private final Set<IModelElement> removedRelations = Collections.newSetFromMap(new WeakHashMap<>());
+    private volatile int relationRetryDelayMs = 150;
+    private volatile int relationRetryMaxAttempts = 20;
+
     public void setOnModelAdded(Consumer<IModelElement> onModelAdded) {
         this.onModelAdded = (onModelAdded != null) ? onModelAdded : (element -> { });
     }
@@ -128,6 +143,15 @@ public class CosmicModelChangeListener implements IProjectListener, IProjectDiag
 
     public void setOnExtendChanged(BiConsumer<IExtend, Boolean> callback) {
         this.onExtendChanged = (callback != null) ? callback : (extend, added) -> { };
+    }
+
+    /**
+     * v6.4 - Retry differito (EDT) per i connettori <<include>>/<<extend>>/associazione i cui estremi {@code from}/{@code to} non sono
+     * ancora valorizzati quando scatta {@code modelAdded}: ogni {@code delayMs} si riprova, al piu' {@code maxAttempts} volte.
+     */
+    public void setRelationRetryPolicy(int delayMs, int maxAttempts) {
+        this.relationRetryDelayMs = Math.max(1, delayMs);
+        this.relationRetryMaxAttempts = Math.max(0, maxAttempts);
     }
 
     // ==================================================================
@@ -192,10 +216,16 @@ public class CosmicModelChangeListener implements IProjectListener, IProjectDiag
 
         attachPropertyChangeListener(model);
 
-        if (model instanceof IInclude) {
-            onIncludeChanged.accept((IInclude) model, true);
-        } else if (model instanceof IExtend) {
-            onExtendChanged.accept((IExtend) model, true);
+        if (isRelation(model)) {
+            // v6.4 - se VP non ha ancora popolato from/to (connettore disegnato a mano) l'evento NON va perso: lo si riprende dal
+            // PropertyChangeListener ("from"/"to") o dal retry differito sull'EDT.
+            synchronized (removedRelations) { removedRelations.remove(model); }
+            if (relationReady(model)) {
+                dispatchRelation(model, false);      // IAssociation: gia' notificata sopra da onModelAdded
+            } else {
+                log("Relazione " + safeType(model) + " aggiunta con estremi non ancora valorizzati: li aspetto (property change + retry).");
+                scheduleRelationRetry(model, 1);
+            }
         }
     }
 
@@ -206,6 +236,10 @@ public class CosmicModelChangeListener implements IProjectListener, IProjectDiag
 
         detachPropertyChangeListener(model);
 
+        if (isRelation(model)) {
+            synchronized (removedRelations) { removedRelations.add(model); }
+            synchronized (dispatchedRelations) { dispatchedRelations.remove(model); }
+        }
         if (model instanceof IInclude) {
             onIncludeChanged.accept((IInclude) model, false);
         } else if (model instanceof IExtend) {
@@ -298,6 +332,15 @@ public class CosmicModelChangeListener implements IProjectListener, IProjectDiag
 
     private void handlePropertyChange(PropertyChangeEvent evt) {
         String propertyName = evt.getPropertyName();
+        Object relationSource = evt.getSource();
+        if (propertyName != null && relationSource instanceof IModelElement && isRelation((IModelElement) relationSource)
+                && RELATION_END_PROPERTIES.contains(propertyName.toLowerCase(Locale.ROOT))) {
+            // v6.4 - VP ha valorizzato (o cambiato) un estremo del connettore: se ora ci sono entrambi lo si notifica al Service
+            if (dispatchRelation((IModelElement) relationSource, true)) {
+                log("Estremo '" + propertyName + "' valorizzato su " + safeType((IModelElement) relationSource) + ": relazione sincronizzata.");
+            }
+            return;
+        }
         if (propertyName == null || !WATCHED_PROPERTIES.contains(propertyName)) {
             return; // ignora bounds/colore/altri eventi grafici non rilevanti per COSMIC
         }
@@ -307,6 +350,78 @@ public class CosmicModelChangeListener implements IProjectListener, IProjectDiag
         }
         log("Proprieta' '" + propertyName + "' modificata su " + safeName((IModelElement) source));
         onElementPropertyChanged.accept((IModelElement) source, propertyName);
+    }
+
+    // ==================================================================
+    // v6.4 - Connettori disegnati a mano: estremi valorizzati in ritardo
+    // ==================================================================
+
+    private static boolean isRelation(IModelElement m) {
+        return m instanceof IInclude || m instanceof IExtend || m instanceof IAssociation;
+    }
+
+    private static boolean relationReady(IModelElement relation) {
+        return VpModelLookup.endOf(relation, "getFrom") != null && VpModelLookup.endOf(relation, "getTo") != null;
+    }
+
+    private static String endId(Object end) {
+        return end instanceof IModelElement ? String.valueOf(((IModelElement) end).getId()) : String.valueOf(end);
+    }
+
+    /**
+     * Notifica al Service la relazione, ma solo se ENTRAMBI gli estremi sono valorizzati e la coppia (from|to) non e' gia' stata
+     * notificata. I callback del Service sono idempotenti, quindi una notifica ripetuta non duplica nulla.
+     *
+     * @param notifyAssociation se true anche le {@code IAssociation} vengono (ri)notificate tramite {@code onModelAdded}
+     * @return true se la relazione e' completa (notificata ora o in precedenza) o rimossa: i tentativi possono fermarsi
+     */
+    private boolean dispatchRelation(IModelElement relation, boolean notifyAssociation) {
+        synchronized (removedRelations) {
+            if (removedRelations.contains(relation)) {
+                return true;
+            }
+        }
+        Object from = VpModelLookup.endOf(relation, "getFrom");
+        Object to = VpModelLookup.endOf(relation, "getTo");
+        if (from == null || to == null) {
+            return false;
+        }
+        String pair = endId(from) + "|" + endId(to);
+        synchronized (dispatchedRelations) {
+            if (pair.equals(dispatchedRelations.get(relation))) {
+                return true;
+            }
+            dispatchedRelations.put(relation, pair);
+        }
+        if (relation instanceof IInclude) {
+            onIncludeChanged.accept((IInclude) relation, true);
+        } else if (relation instanceof IExtend) {
+            onExtendChanged.accept((IExtend) relation, true);
+        } else if (notifyAssociation) {
+            onModelAdded.accept(relation);
+        }
+        return true;
+    }
+
+    /** Riprova ogni {@code relationRetryDelayMs} (sull'EDT, con {@code javax.swing.Timer}) finche' gli estremi non ci sono. */
+    private void scheduleRelationRetry(IModelElement relation, int attempt) {
+        if (attempt > relationRetryMaxAttempts) {
+            log("Relazione " + safeType(relation) + ": estremi mai valorizzati dopo " + relationRetryMaxAttempts + " tentativi, la ignoro.");
+            return;
+        }
+        javax.swing.Timer timer = new javax.swing.Timer(relationRetryDelayMs, e -> {
+            try {
+                if (!dispatchRelation(relation, true)) {
+                    scheduleRelationRetry(relation, attempt + 1);
+                } else {
+                    log("Relazione " + safeType(relation) + ": estremi disponibili al tentativo " + attempt + ", sincronizzata.");
+                }
+            } catch (RuntimeException ex) {
+                log("Retry relazione: " + ex);
+            }
+        });
+        timer.setRepeats(false);
+        timer.start();
     }
 
     // ==================================================================
