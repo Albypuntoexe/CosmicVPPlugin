@@ -769,11 +769,12 @@ public final class CosmicAiService {
      * v6.2 - Versione del plugin e riepilogo dei comportamenti attesi, scritti nel log di ogni Analizza / Rimisura e nel
      * messaggio di caricamento: e' l'unico modo di sapere QUALE jar sta girando su VP (se manca, e' una build precedente).
      */
-    public static final String PLUGIN_VERSION = "6.4";
+    public static final String PLUGIN_VERSION = "6.5";
     public static final String BUILD_FEATURES = "IExtend from=base/to=estensione; area da IModel; sottosistema ereditato; "
             + "Split ripulito (intestazioni **, spazi esotici); caption connettori senza reset post-layout; "
             + "viste ausiliarie in colonna; extension point con articoli/delete=remove; "
-            + "v6.4: caption connettori mai resettate e centrate dopo il layout, viste ausiliarie riusate e sempre in colonna, "
+            + "v6.5 = layout grafico identico alla v6.3 (nessuna scrittura su caption/attori, alignAuxiliaryViews v6.3) + fix non grafici v6.4: "
+            + "viste ausiliarie gia' presenti riusate al rilancio, "
             + "extension point agganciati al base (e plurali/add~insert/select~choose nella stessa area), sync a mano con "
             + "from/to in ritardo, area da contenitore anonimo/IModel e use case spostati, rimisura con preflight LLM/nome progetto/"
             + "tutti gli FP, riuso use case spostato, commit dell'edit di tabella";

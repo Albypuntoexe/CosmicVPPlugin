@@ -187,8 +187,6 @@ public final class UseCaseDiagramGenerator {
         final List<IUseCaseUIModel> auxiliaryViews = new ArrayList<>();
         /** Connettori <<include>> e <<extend>> su questo diagramma (per ripristinare le etichette dopo il layout). */
         final List<IDiagramElement> relationConnectors = new ArrayList<>();
-        /** v6.4 - connettore -> {vista di partenza, vista di arrivo}: serve a riallineare la caption al punto medio dopo il layout. */
-        final Map<IDiagramElement, IDiagramElement[]> connectorEnds = new java.util.IdentityHashMap<>();
         /** v6.0 - true se il diagramma esisteva gia' su VP (le forme gia' presenti vanno riusate, non ricreate). */
         boolean reusedDiagram;
         /** v6.0 - modelId -> forma gia' presente su un diagramma riusato (costruito al primo bisogno). */
@@ -1070,8 +1068,7 @@ public final class UseCaseDiagramGenerator {
         if (connector instanceof IDiagramElement) {
             IDiagramElement connEl = (IDiagramElement) connector;
             st.relationConnectors.add(connEl);
-            st.connectorEnds.put(connEl, new IDiagramElement[] {baseView, includedView});
-            refreshCaption(connEl, false);     // v6.4 - MAI resetCaption() su un connettore (VP 17.x porta la caption a (0,0))
+            refreshCaption(connEl);
         }
         if (!(connector instanceof IIncludeUIModel)) {
             logSink.accept("<<include>> " + rel.fromUcId + " -> " + rel.toUcId + ": il connettore creato non e' un IIncludeUIModel.");
@@ -1100,8 +1097,7 @@ public final class UseCaseDiagramGenerator {
         if (connector instanceof IDiagramElement) {
             IDiagramElement connEl = (IDiagramElement) connector;
             st.relationConnectors.add(connEl);
-            st.connectorEnds.put(connEl, new IDiagramElement[] {baseView, extensionView});
-            refreshCaption(connEl, false);     // v6.4 - MAI resetCaption() su un connettore
+            refreshCaption(connEl);
         }
     }
 
@@ -1204,85 +1200,39 @@ public final class UseCaseDiagramGenerator {
             bringToFront(st.diagram, ucView);
         }
 
-        // v6.3/v6.4 - viste ausiliarie (use case di altre aree) in una colonna ordinata a destra del boundary; attori a sinistra
+        // v6.3 - viste ausiliarie (use case di altre aree) in una colonna ordinata a destra del boundary
         alignAuxiliaryViews(st);
 
         // Ripristina le etichette di attori e frecce <<include>>/<<extend>> dopo il posizionamento finale
         for (IActorUIModel actorView : st.actorViews.values()) {
             refreshCaption(actorView);
         }
-        // v6.3 - sui CONNETTORI niente resetCaption(): su VP 17.x porta l'etichetta a (0,0) (o alle coordinate pre-layout).
-        // v6.4 - lo spostamento programmatico delle viste (alignAuxiliaryViews, layout) non trascina la ICaptionUIModel dei connettori
-        // collegati: qui la si riporta al punto medio tra le due viste, cosi' <<include>>/<<extend>> restano sulla freccia.
+        // v6.3 - sui CONNETTORI niente resetCaption() dopo il layout: riportava l'etichetta alle coordinate pre-layout, lontana
+        // dalla freccia (<<Extend>>/<<Include>> fluttuanti). Qui resta solo la visibilita'.
         for (IDiagramElement conn : st.relationConnectors) {
             refreshCaption(conn, false);
-            IDiagramElement[] ends = st.connectorEnds.get(conn);
-            if (ends != null) {
-                centerCaptionOnConnector(conn, ends[0], ends[1]);
-            }
         }
         return mode;
     }
 
     /**
-     * v6.4 - Porta la {@code ICaptionUIModel} del connettore al PUNTO MEDIO tra il centro della vista di partenza e quello della vista di
-     * arrivo (coordinate di diagramma). Tutto per reflection ({@code getCaptionUIModel} -> {@code setBounds} oppure
-     * {@code setX}/{@code setY}, oppure {@code setLocation}): se l'edizione di VP non espone la caption non succede nulla.
-     *
-     * @return true se la posizione e' stata scritta
-     */
-    static boolean centerCaptionOnConnector(IDiagramElement connector, IDiagramElement from, IDiagramElement to) {
-        if (connector == null || from == null || to == null) {
-            return false;
-        }
-        try {
-            Object caption = invokeValue(connector, "getCaptionUIModel");
-            if (caption == null) {
-                return false;
-            }
-            int mx = (from.getX() + from.getWidth() / 2 + to.getX() + to.getWidth() / 2) / 2;
-            int my = (from.getY() + from.getHeight() / 2 + to.getY() + to.getHeight() / 2) / 2;
-            int w = intOf(invokeValue(caption, "getWidth"), 80);
-            int h = intOf(invokeValue(caption, "getHeight"), 20);
-            int x = mx - w / 2;
-            int y = my - h / 2;
-            if (invokePublic(caption, "setBounds", x, y, w, h) != InvocationResult.NOT_FOUND) {
-                return true;
-            }
-            if (invokePublic(caption, "setX", x) != InvocationResult.NOT_FOUND) {
-                invokePublic(caption, "setY", y);
-                return true;
-            }
-            return invokePublic(caption, "setLocation", x, y) != InvocationResult.NOT_FOUND;
-        } catch (RuntimeException | LinkageError ignored) {
-            return false;
-        }
-    }
-
-    private static int intOf(Object value, int fallback) {
-        return value instanceof Number && ((Number) value).intValue() > 0 ? ((Number) value).intValue() : fallback;
-    }
-
-    /**
-     * v6.4 - Dopo l'auto-layout di VP le viste ausiliarie possono finire ovunque: a sinistra, sotto, oppure TROPPO a destra
-     * (x molto maggiore del bordo) sovrapposte fra loro o a un attore (la v6.3 le sistemava solo se x &lt; bordo destro). Ora le
-     * viste ausiliarie vanno SEMPRE, in modo deterministico, in UNA colonna a {@code x = bordo destro + OUTSIDE_GAP}, righe di
-     * {@code UC_Y_STEP} a partire da {@code y = boundary.y + BOUNDARY_TITLE}, nell'ordine in cui sono state create. Gli attori che
-     * il layout ha portato a DESTRA del boundary tornano a sinistra ({@code bx - OUTSIDE_GAP - larghezza}), con la stessa y.
-     * Il boundary e gli use case al suo interno non vengono toccati.
+     * v6.3 - Dopo l'auto-layout di VP le viste ausiliarie finivano sparse (anche sotto o a sinistra del boundary). Se almeno
+     * una sta a sinistra del bordo destro del boundary, tutte vengono riallineate in UNA colonna a destra del boundary, spaziate
+     * di {@code UC_Y_STEP} a partire dalla riga del titolo. Le coordinate interne del boundary non vengono toccate.
      */
     private void alignAuxiliaryViews(AreaState st) {
-        if (st.boundary == null || st.boundary.getWidth() <= 0) {
+        if (st.auxiliaryViews.isEmpty() || st.boundary == null || st.boundary.getWidth() <= 0) {
             return;
         }
-        final int bx = st.boundary.getX();
-        final int right = bx + st.boundary.getWidth();
-        for (IActorUIModel a : st.actorViews.values()) {
-            if (a.getX() >= right) {                       // attore finito a destra del boundary (sulla colonna delle viste ausiliarie)
-                a.setBounds(bx - OUTSIDE_GAP - a.getWidth(), a.getY(), a.getWidth(), a.getHeight());
+        final int right = st.boundary.getX() + st.boundary.getWidth();
+        boolean scattered = false;
+        for (IUseCaseUIModel v : st.auxiliaryViews) {
+            if (v.getX() < right) {
+                scattered = true;
+                break;
             }
         }
-        if (st.auxiliaryViews.isEmpty()) {
+        if (!scattered) {
             return;
         }
         final int x = right + OUTSIDE_GAP;
