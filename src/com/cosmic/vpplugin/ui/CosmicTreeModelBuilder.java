@@ -23,7 +23,7 @@ import java.util.Map;
  *
  *   Progetto
  *    └─ Area funzionale "F-GES-03: Customers management" (v5.0: totale CFP dell'area)
- *        └─ Use Case "Insert a New Customer" (3 CFP)
+ *        └─ Use Case "Insert a New Customer" (3 CFP)   (v7.0: gli use case astratti/frammenti non mostrano "0 CFP")
  *            ├─ FP "Insert new customer - Validation" (1 CFP)
  *            │    └─ 1. Enter customer data [nessun movimento]
  *            └─ FP "Insert new customer - Storage" (2 CFP)
@@ -162,26 +162,47 @@ public final class CosmicTreeModelBuilder {
      */
     public static DefaultMutableTreeNode buildUseCaseNode(UseCase uc, UseCaseReport ucReport) {
         int ucCfp = (ucReport != null) ? ucReport.totalCfp : 0;
+        boolean measurable = uc.isMeasurable() && (ucReport == null || ucReport.measurable);
 
         StringBuilder ucLabel = new StringBuilder();
-        ucLabel.append("Use Case [").append(uc.id).append("] ").append(uc.name)
-               .append(" -> ").append(ucCfp).append(" CFP");
+        ucLabel.append("Use Case [").append(uc.id).append("] ").append(uc.name);
+        if (measurable) {
+            ucLabel.append(" -> ").append(ucCfp).append(" CFP");
+        } else {
+            // v7.0 - niente "0 CFP" per cio' che non e' un processo funzionale: si dice COSA e' e DOVE viene misurato.
+            ucLabel.append(" -> ").append(uc.abstractUc
+                    ? "ASTRATTO (non misurato: contano i casi d'uso figli)"
+                    : "frammento incluso (misurato dentro gli use case che lo includono)");
+        }
         if (uc.subsystem != null && !uc.subsystem.isBlank()) {
             ucLabel.append("  (subsystem: ").append(uc.subsystem).append(")");
         }
-        if (uc.functionalProcesses.size() != 1) {
+        if (measurable && uc.functionalProcesses.size() != 1) {
             // Evidenzia esplicitamente il caso non-1:1, cosi' l'utente
             // non deve contare i figli per notarlo.
             ucLabel.append("  [" + uc.functionalProcesses.size() + " Functional Process]");
         }
-        if (uc.violation != null && !uc.violation.isBlank()) {
+        if (measurable && ucReport != null && ucReport.composite) {
+            ucLabel.append("  [composito: i CFP stanno negli use case inclusi]");
+        }
+        if (measurable && uc.violation != null && !uc.violation.isBlank()) {
             ucLabel.append("  \u26A0 VIOLAZIONE");
         }
 
         DefaultMutableTreeNode ucNode = node(NodeData.Kind.USE_CASE, uc.id, null, ucLabel.toString());
 
+        if (uc.notes != null) {
+            for (String note : uc.notes) {
+                ucNode.add(node(NodeData.Kind.INFO, uc.id, null, "Nota: " + note));
+            }
+        }
+
         if (uc.functionalProcesses.isEmpty()) {
-            ucNode.add(node(NodeData.Kind.INFO, uc.id, null, "(nessun Functional Process ancora mappato)"));
+            if (measurable) {
+                ucNode.add(node(NodeData.Kind.INFO, uc.id, null, ucReport != null && ucReport.composite
+                        ? "(nessun movimento dati proprio: coordina gli use case inclusi, gia' misurati a parte)"
+                        : "(nessun Functional Process ancora mappato)"));
+            }
             return ucNode;
         }
 

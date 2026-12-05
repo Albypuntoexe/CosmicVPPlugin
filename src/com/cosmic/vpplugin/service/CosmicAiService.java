@@ -49,6 +49,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -65,21 +66,29 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 /**
- * Orchestratore del plugin COSMIC AI (v4.0).
+ * Orchestratore del plugin COSMIC AI (v7.0).
  *
- * <h3>Pipeline (replica dello script del professore, functions.py / prompt.py, con Micro-Loop)</h3>
- * Per OGNI use case, in loop e uno alla volta:
+ * <h3>Pipeline v7.0 (replica del metodo CosMet con Micro-Loop, senza la relazione 1:1 use case - FP)</h3>
+ * Gli use case si misurano in ordine di dipendenza ({@link UseCaseMeasurer}: prima gli use case inclusi e i padri astratti), uno alla volta:
  * <ol>
- *   <li><b>Step 1 - Split</b>: SYSTEM_SPLIT_UC + {@code "<scenario>\n\nSplit:"} (frasi atomiche numerate);</li>
- *   <li><b>Step 2 - Measure (Micro-Loop, v4.0)</b>: l'output dello Step 1 viene parsato in Java in una lista di
- *       frasi e per OGNI frase si fa una chiamata LLM indipendente che estrae il data movement (E/X/R/W) di
- *       quella sola frase; i micro-risultati sono uniti in un unico FunctionalProcess. L'LLM non misura mai uno
- *       use case intero in un colpo solo (vedi {@link CosmicMicroLoop}).</li>
+ *   <li><b>Ruolo</b>: CONCRETO (processo funzionale), FRAMMENTO incluso non autonomo ("Select customer": caso A) o ASTRATTO
+ *       (generalizzazione). Astratti e frammenti NON hanno CFP: non ricevono mai un'etichetta {@code <<CFP:N>>}.</li>
+ *   <li><b>Espansione dello scenario</b> ({@link ScenarioExpander}): al punto di include i passi del frammento sostituiscono la riga
+ *       "Include UC-X" (caso A); i passi del padre astratto sono ereditati dai figli concreti. Gli include autonomi (caso B, es.
+ *       "Create a new customer") restano righe senza data movement: si contano una volta sola, nel loro use case.</li>
+ *   <li><b>Segmentazione</b> ({@link FpSegmenter}): l'LLM propone i TRIGGERING EVENT; il codice Java valida la proposta. Ogni evento e'
+ *       un Functional Process: uno use case puo' averne piu' di uno ("Reserve rooms": tre).</li>
+ *   <li><b>Split</b> (SYSTEM_SPLIT_UC) di ogni segmento in frasi atomiche e <b>Micro-Loop</b> ({@link CosmicMicroLoop}): una chiamata LLM
+ *       per frase estrae il data movement (E/X/R/W). L'LLM non misura mai uno use case intero in un colpo solo.</li>
+ *   <li>{@link FpNormalizer}: i processi incompleti (senza Entry o senza Write/Exit) si fondono con il vicino; poi
+ *       {@link CosmicCalculator} somma i CFP (una sola Exit di messaggio per FP, nessun movimento duplicato).</li>
  * </ol>
- * <h3>Altre responsabilita' (v4.0)</h3>
+ * Ogni {@code <<extend>>} con il suo extension point e' un processo separato: lo use case che estende si misura nel proprio scenario.
+ *
+ * <h3>Altre responsabilita'</h3>
  * <ul>
  *   <li>correzione manuale dei data movement con ricalcolo istantaneo ({@link #applyManualEdit});</li>
- *   <li>"Rimisura da VP": Visual Paradigm e' la Source of Truth ({@link #remeasureFromVp});</li>
+ *   <li>"Rimisura da VP": Visual Paradigm e' la Source of Truth ({@link #remeasureFromVp}), con lo stesso motore di misura;</li>
  *   <li>persistenza del modello COSMIC nel file .vpp e riconciliazione all'apertura ({@link ProjectModelStore});</li>
  *   <li>configurazione dell'LLM da {@link CosmicSettings} (niente piu' parametri -Dcosmic.llm.*).</li>
  * </ul>
@@ -451,9 +460,9 @@ public final class CosmicAiService {
     private static final class DeferredCommit {
         final int index;
         final UseCaseChunk chunk;
-        final Measured measured;
+        final UseCaseMeasurer.Outcome measured;
 
-        DeferredCommit(int index, UseCaseChunk chunk, Measured measured) {
+        DeferredCommit(int index, UseCaseChunk chunk, UseCaseMeasurer.Outcome measured) {
             this.index = index;
             this.chunk = chunk;
             this.measured = measured;
@@ -490,27 +499,37 @@ public final class CosmicAiService {
         List<String> failedIds = new ArrayList<>();
         List<DeferredCommit> deferred = new ArrayList<>();
 
+        // v7.0 - il motore decide COME misurare ogni use case (processi funzionali multipli, include di frammenti, generalizzazione) e
+        // risolve le dipendenze in profondita': gli use case inclusi / i padri astratti si misurano PRIMA di chi li usa, ma gli use
+        // case vengono scritti su VP nell'ordine del documento, come prima.
+        final MeasureProgress progress = new MeasureProgress(ui, total);
+        final UseCaseMeasurer measurer = newMeasurer(chunks, progress);
+
         try {
             for (int i = 0; i < total; i++) {
                 checkCancelled();
                 final UseCaseChunk chunk = chunks.get(i);
                 final int doneBefore = i;
-                final String eta = estimate(t0, i, total);
-                final String label = "UC " + (i + 1) + "/" + total + " [" + chunk.id + "] " + chunk.name;
-                postProgress(ui, doneBefore, total, label + " - Step 1/2: split" + eta);
+                progress.begin(doneBefore, estimate(t0, i, total));
+                progress.onStage(chunk, "Step 1/3: triggering event");
 
-                Measured measured = new Measured();
+                UseCaseMeasurer.Outcome measured;
                 boolean failed = false;
                 try {
-                    measureChunk(chunk, label, doneBefore, total, eta, ui, measured);
+                    measured = measurer.measure(chunk.id);
+                    if (measured == null) throw new IOException("use case non trovato nel motore di misura");
                     if (measured.unusable) {
                         // l'LLM risponde ma mai nel formato atteso: conta come use case fallito (le frasi restano, da correggere a mano)
                         failed = true;
                         if (firstError == null) firstError = "l'LLM risponde ma non nel formato atteso";
+                    } else if (measured.error != null) {
+                        failed = true;
+                        if (firstError == null) firstError = measured.error;
                     }
                 } catch (AnalysisCancelled | InterruptedException c) {
                     throw c;
                 } catch (Exception e) {
+                    measured = new UseCaseMeasurer.Outcome(chunk);
                     measured.error = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
                     failed = true;
                     if (firstError == null) firstError = measured.error;
@@ -549,7 +568,7 @@ public final class CosmicAiService {
                 }
 
                 final int doneAfter = i + 1;
-                final Measured fMeasured = measured;
+                final UseCaseMeasurer.Outcome fMeasured = measured;
                 onEdtAndWait(() -> commitUseCase(chunk, fMeasured, doneAfter, total, ui));
                 processed = doneAfter;
 
@@ -666,76 +685,59 @@ public final class CosmicAiService {
     // Misura di un singolo use case: Step 1 (Split) + Step 2 (Measure)
     // ----------------------------------------------------------------------
 
-    private static final class Measured {
-        final List<FunctionalProcess> functionalProcesses = new ArrayList<>();
-        String error;
-        /** true se NESSUNA frase e' stata misurata (formato di risposta mai rispettato). */
-        boolean unusable;
+    /** Avanzamento del motore di misura sulla UI (thread di lavoro): etichetta "UC i/N [id] nome - fase" + stima del tempo. */
+    private final class MeasureProgress implements UseCaseMeasurer.Hooks {
+        private final CosmicAnalysisListener ui;
+        private final int total;
+        private volatile int done;
+        private volatile String eta = "";
+
+        MeasureProgress(CosmicAnalysisListener ui, int total) {
+            this.ui = ui;
+            this.total = total;
+        }
+
+        void begin(int doneBefore, String etaText) {
+            this.done = doneBefore;
+            this.eta = etaText == null ? "" : etaText;
+        }
+
+        private String label(UseCaseChunk chunk) {
+            return "UC " + chunk.index + "/" + total + " [" + chunk.id + "] " + chunk.name;
+        }
+
+        @Override public void onStage(UseCaseChunk chunk, String stage) {
+            postProgress(ui, done, total, label(chunk) + " - " + stage + eta);
+        }
+
+        @Override public void onSentence(UseCaseChunk chunk, int index, int count, String sentence, String stage) {
+            postProgress(ui, done, total, label(chunk) + " - " + stage + ": frase " + index + "/" + count + eta);
+        }
+
+        @Override public void onLog(UseCaseChunk chunk, String message) {
+            postLog(ui, "[" + chunk.id + "] " + message);
+        }
+
+        @Override public void checkCancelled() {
+            CosmicAiService.this.checkCancelled();
+        }
     }
 
-    private void measureChunk(UseCaseChunk chunk, String label, int done, int total, String eta,
-                              CosmicAnalysisListener ui, Measured out) throws IOException, InterruptedException {
-        List<String> parts = chunk.toParts(MAX_CHUNK_CHARS);
-        if (parts.size() > 1) {
-            postLog(ui, "[" + chunk.id + "] scenario lungo: diviso in " + parts.size() + " parti (stesso use case).");
-        }
-        measureScenario(chunk.id, chunk.name, parts, label, done, total, eta, ui, out);
+    /** Il motore di misura (vedi {@link UseCaseMeasurer}) collegato all'LLM e allo Step 1 (Split) di questo servizio. */
+    private UseCaseMeasurer newMeasurer(List<UseCaseChunk> chunks, UseCaseMeasurer.Hooks hooks) {
+        return new UseCaseMeasurer(chunks, this::callLlmWithRetry, this::splitScenarioPart, hooks, MAX_CHUNK_CHARS);
     }
 
     /**
-     * Step 1 (Split) + Step 2 (Micro-Loop) su uno scenario testuale gia' diviso in parti. Usata sia dall'analisi del
-     * documento sia da "Rimisura da VP".
+     * Step 1 (Split): SYSTEM_SPLIT_UC + USER_SPLIT su una parte di scenario. Restituisce {testo diviso, scenario ripulito}; con uno Split
+     * vuoto i due coincidono (stesso riferimento), cosi' lo Step 2 ripiega sullo scenario originale.
      */
-    private void measureScenario(String ucId, String ucName, List<String> parts, String label, int done, int total, String eta,
-                                 CosmicAnalysisListener ui, Measured out) throws IOException, InterruptedException {
-        List<FunctionalProcess> all = new ArrayList<>();
-        int sentences = 0;
-        int failed = 0;
-        for (int p = 0; p < parts.size(); p++) {
-            checkCancelled();
-            String suffix = parts.size() > 1 ? " (parte " + (p + 1) + "/" + parts.size() + ")" : "";
-            String part = trimNewlines(parts.get(p));
-
-            // STEP 1 - Split (SYSTEM_SPLIT_UC + USER_SPLIT)
-            postProgress(ui, done, total, label + " - Step 1/2: split" + suffix + eta);
-            // v6.2 - anche lo scenario ORIGINALE va ripulito: e' il ripiego del micro-loop quando lo Split ha meno frasi, e se
-            // contiene "**MAIN SCENARIO**" (descrizione scritta a mano su VP) quella riga diventava una frase e il Triggering Event.
-            final String cleanPart = cleanSplitOutput(part, part);
-            String splitRaw = callLlmWithRetry(CosmicPrompts.SYSTEM_SPLIT_UC, CosmicPrompts.userSplit(part));
-            String splitText = cleanSplitOutput(splitRaw, cleanPart);
-            if (splitText == cleanPart) {
-                postLog(ui, "[" + ucId + "] output dello Split vuoto: uso lo scenario originale per lo Step 2.");
-            }
-
-            // STEP 2 - Micro-Loop: una chiamata LLM per frase
-            final String partSuffix = suffix;
-            CosmicMicroLoop loop = new CosmicMicroLoop(this::callLlmWithRetry, new CosmicMicroLoop.Observer() {
-                @Override public void onSentence(int index, int count, String sentence) {
-                    postProgress(ui, done, total, label + " - Step 2/2: frase " + index + "/" + count + partSuffix + eta);
-                }
-                @Override public void onLog(String message) { postLog(ui, "[" + ucId + "] " + message); }
-                @Override public void checkCancelled() { CosmicAiService.this.checkCancelled(); }
-            });
-            CosmicMicroLoop.Result r = loop.measure(ucName, splitText, cleanPart);
-            sentences += r.sentences;
-            failed += r.failed.size();
-            all.add(r.functionalProcess);
-        }
-        if (all.size() > 1) {
-            all = Collections.singletonList(mergeFunctionalProcesses(all));
-        }
-        out.functionalProcesses.addAll(all);
-        if (failed > 0) {
-            postLog(ui, "[" + ucId + "] " + failed + "/" + sentences + " frasi non misurate (evidenziate nella tab Struttura: correggile a mano).");
-        }
-        out.unusable = sentences > 0 && failed == sentences;
-    }
-
-    private static String trimNewlines(String s) {
-        int a = 0, b = s.length();
-        while (a < b && (s.charAt(a) == '\n' || s.charAt(a) == '\r')) a++;
-        while (b > a && (s.charAt(b - 1) == '\n' || s.charAt(b - 1) == '\r')) b--;
-        return s.substring(a, b);
+    private String[] splitScenarioPart(String part) throws IOException, InterruptedException {
+        // v6.2 - anche lo scenario ORIGINALE va ripulito: e' il ripiego del micro-loop quando lo Split ha meno frasi, e se
+        // contiene "**MAIN SCENARIO**" (descrizione scritta a mano su VP) quella riga diventava una frase e il Triggering Event.
+        final String cleanPart = cleanSplitOutput(part, part);
+        String splitRaw = callLlmWithRetry(CosmicPrompts.SYSTEM_SPLIT_UC, CosmicPrompts.userSplit(part));
+        return new String[]{cleanSplitOutput(splitRaw, cleanPart), cleanPart};
     }
 
     /** Riga fatta solo di un titolo markdown: tutta in grassetto (con ':' opzionale) oppure che comincia con '#'. */
@@ -769,15 +771,15 @@ public final class CosmicAiService {
      * v6.2 - Versione del plugin e riepilogo dei comportamenti attesi, scritti nel log di ogni Analizza / Rimisura e nel
      * messaggio di caricamento: e' l'unico modo di sapere QUALE jar sta girando su VP (se manca, e' una build precedente).
      */
-    public static final String PLUGIN_VERSION = "6.5";
-    public static final String BUILD_FEATURES = "IExtend from=base/to=estensione; area da IModel; sottosistema ereditato; "
-            + "Split ripulito (intestazioni **, spazi esotici); caption connettori senza reset post-layout; "
-            + "viste ausiliarie in colonna; extension point con articoli/delete=remove; "
-            + "v6.5 = layout grafico identico alla v6.3 (nessuna scrittura su caption/attori, alignAuxiliaryViews v6.3) + fix non grafici v6.4: "
-            + "viste ausiliarie gia' presenti riusate al rilancio, "
-            + "extension point agganciati al base (e plurali/add~insert/select~choose nella stessa area), sync a mano con "
-            + "from/to in ritardo, area da contenitore anonimo/IModel e use case spostati, rimisura con preflight LLM/nome progetto/"
-            + "tutti gli FP, riuso use case spostato, commit dell'edit di tabella";
+    public static final String PLUGIN_VERSION = "7.0";
+    public static final String BUILD_FEATURES = "v7.0 = ISystem UNICO per tutto il software (package solo come raggruppamento logico, mai come "
+            + "boundary), boundary riusato da ogni diagramma di package e use case condivisi DENTRO il boundary; "
+            + "processi funzionali multipli per use case (triggering event individuati da LLM + validazione Java, fusione dei processi incompleti); "
+            + "include Caso A (frammento non autonomo: passi sostituiti nel chiamante) / Caso B (autonomo: non ricontato); "
+            + "ogni <<extend>> con il suo extension point misurato a parte; use case astratti e generalizzazione (nessun CFP all'astratto, "
+            + "passi/attori ereditati dai figli); nessuna etichetta <<CFP:0>> per gli elementi non misurabili; "
+            + "etichette dei connettori senza sovrapposizioni; prompt per modelli piccoli (20B); "
+            + "restano le correzioni v6.5 (IExtend from=base/to=estensione, area da IModel, sync a mano, rimisura con preflight LLM)";
 
     /** v6.2 - "Spazi" esotici che l'LLM copia dal .docx: NBSP, U+202F (stretto), spazi larghi, ideografico. */
     private static final java.util.regex.Pattern EXOTIC_SPACES = java.util.regex.Pattern.compile(
@@ -812,19 +814,6 @@ public final class CosmicAiService {
         return EXOTIC_SPACES.matcher(line).replaceAll(" ");
     }
 
-    private static FunctionalProcess mergeFunctionalProcesses(List<FunctionalProcess> fps) {
-        FunctionalProcess merged = new FunctionalProcess();
-        merged.triggeringEvent = fps.get(0).triggeringEvent;
-        for (FunctionalProcess fp : fps) merged.subProcesses.addAll(fp.subProcesses);
-        renumber(merged);
-        return merged;
-    }
-
-    private static void renumber(FunctionalProcess fp) {
-        int n = 1;
-        for (SubProcess sp : fp.subProcesses) sp.step = n++;
-    }
-
     // ----------------------------------------------------------------------
     // Sessione di analisi (EDT)
     // ----------------------------------------------------------------------
@@ -836,6 +825,13 @@ public final class CosmicAiService {
         CosmicJsonModel previous = (currentModel != null && isModelOf(project)) ? currentModel : null;
         CosmicJsonModel model = new CosmicJsonModel();
         model.projectName = projectName;
+        // v7.0 - UN SOLO ISystem per l'intero software: porta il nome del progetto/software (non quello di un package) e, se il
+        // progetto era gia' stato analizzato, l'id dell'elemento VP da riusare (nessun duplicato al rilancio)
+        model.systemName = projectName;
+        if (previous != null) {
+            model.vpSystemId = previous.vpSystemId;
+            if (previous.systemName != null && !previous.systemName.trim().isEmpty()) model.systemName = previous.systemName;
+        }
         currentModel = model;
         modelProject = project;
         modelIdentity = ProjectIdentity.of(project);
@@ -856,13 +852,13 @@ public final class CosmicAiService {
             suppressSync.decrementAndGet();
         }
         ui.onLog("[COSMIC AI] plugin v" + PLUGIN_VERSION + " (" + BUILD_FEATURES + ").");
-        ui.onLog("Pipeline a due step (Split + Measure) su " + chunks.size() + " use case, uno alla volta. "
+        ui.onLog("Pipeline (triggering event + Split + Measure) su " + chunks.size() + " use case, uno alla volta. "
                 + "Il diagramma si costruisce man mano."
                 + (previous != null ? " Gli elementi gia' presenti su VP vengono riusati, non duplicati." : ""));
     }
 
     /** Misura -> modello -> diagramma -> CFP -> UI, per UN use case (EDT). */
-    private void commitUseCase(UseCaseChunk chunk, Measured measured, int processed, int total, CosmicAnalysisListener ui) {
+    private void commitUseCase(UseCaseChunk chunk, UseCaseMeasurer.Outcome measured, int processed, int total, CosmicAnalysisListener ui) {
         CosmicJsonModel model = currentModel;
         if (model == null) return;
         suppressSync.incrementAndGet();
@@ -897,7 +893,7 @@ public final class CosmicAiService {
         }
     }
 
-    private UseCase buildUseCase(UseCaseChunk chunk, Measured measured, FunctionalArea area) {
+    private UseCase buildUseCase(UseCaseChunk chunk, UseCaseMeasurer.Outcome measured, FunctionalArea area) {
         UseCase uc = new UseCase();
         uc.id = chunk.id;                       // identita' ORIGINALE dal documento, mai dall'LLM
         uc.name = chunk.name;
@@ -905,6 +901,7 @@ public final class CosmicAiService {
         uc.specification = chunk.reference == null ? "" : "Riferimento nel documento: " + chunk.reference;
         uc.mainScenario.addAll(chunk.mainSentences);
         uc.exceptions.addAll(chunk.otherSentences);
+        uc.entryCondition = chunk.meta.entryCondition;
 
         for (String inc : chunk.includedIds) {
             if (knownUseCaseIds.contains(inc) && !inc.equals(uc.id) && !uc.includesIds.contains(inc)) uc.includesIds.add(inc);
@@ -922,22 +919,41 @@ public final class CosmicAiService {
             uc.extendsList.add(rel);
         }
 
-        if (measured.functionalProcesses.isEmpty()) {
-            FunctionalProcess empty = new FunctionalProcess();
-            empty.triggeringEvent = measured.error == null ? "" : "(misura non riuscita: " + measured.error + ")";
-            measured.functionalProcesses.add(empty);
+        // v7.0 - ruolo nella misura: astratto / frammento incluso (nessun processo funzionale proprio) o concreto
+        uc.abstractUc = measured.role == UseCaseMeasurer.Role.ABSTRACT;
+        uc.fragment = measured.role == UseCaseMeasurer.Role.FRAGMENT;
+        for (String child : chunk.meta.generalizesRefs) {
+            if (knownUseCaseIds.contains(child) && !child.equals(uc.id) && !uc.generalizesIds.contains(child)) uc.generalizesIds.add(child);
         }
-        int n = 1;
-        for (FunctionalProcess fp : measured.functionalProcesses) {
-            fp.fpId = "FP" + n;
-            fp.fpName = measured.functionalProcesses.size() == 1 ? uc.name : uc.name + " - FP" + n;
-            uc.functionalProcesses.add(fp);
-            n++;
+        if (measured.expanded != null) uc.inlinedFragmentIds.addAll(measured.expanded.inlinedFragmentIds);
+        uc.notes.addAll(measured.notes);
+
+        if (uc.isMeasurable()) {
+            if (measured.functionalProcesses.isEmpty()) {
+                FunctionalProcess empty = new FunctionalProcess();
+                empty.triggeringEvent = measured.error == null ? "" : "(misura non riuscita: " + measured.error + ")";
+                measured.functionalProcesses.add(empty);
+            }
+            int n = 1;
+            for (FunctionalProcess fp : measured.functionalProcesses) {
+                fp.fpId = "FP" + n;
+                fp.fpName = measured.functionalProcesses.size() == 1 ? uc.name : uc.name + " - FP" + n;
+                uc.functionalProcesses.add(fp);
+                n++;
+            }
         }
 
-        // Attori: quelli dichiarati nel documento; in assenza, il Functional User del primo Entry misurato.
+        // Attori: quelli dichiarati nel documento; in assenza, il Functional User del primo Entry misurato. I figli di uno use case
+        // astratto ereditano anche gli attori del padre (UML: l'associazione dell'astratto vale per i suoi figli concreti).
         List<String> actorNames = new ArrayList<>(chunk.primaryActors);
-        if (actorNames.isEmpty()) {
+        for (UseCaseChunk parent : parentChunksOf(chunk.id)) {
+            for (String a : parent.primaryActors) {
+                boolean dup = false;
+                for (String have : actorNames) if (have.equalsIgnoreCase(a)) dup = true;
+                if (!dup) actorNames.add(a);
+            }
+        }
+        if (actorNames.isEmpty() && !uc.functionalProcesses.isEmpty()) {
             String fu = firstEntryUser(uc.functionalProcesses.get(0));
             if (fu != null) actorNames.add(fu);
         }
@@ -947,6 +963,15 @@ public final class CosmicAiService {
             else if (!uc.coActorIds.contains(actor.id)) uc.coActorIds.add(actor.id);
         }
         return uc;
+    }
+
+    /** v7.0 - Use case che dichiarano "Generalization of" verso {@code childId} (i suoi padri astratti), dal documento. */
+    private List<UseCaseChunk> parentChunksOf(String childId) {
+        List<UseCaseChunk> out = new ArrayList<>();
+        for (UseCaseChunk c : lastChunks) {
+            if (!c.id.equals(childId) && c.meta.generalizesRefs.contains(childId)) out.add(c);
+        }
+        return out;
     }
 
     static String firstEntryUser(FunctionalProcess fp) {
@@ -1070,13 +1095,28 @@ public final class CosmicAiService {
             for (UseCaseReport uc : area.useCases) {
                 UseCase dto = byId.get(uc.id);
                 String subsystem = dto == null || dto.subsystem == null ? "" : dto.subsystem;
-                if (uc.functionalProcesses.isEmpty()) {
-                    row(sb, uc.id, uc.name, "", "", "0", "0", "0", "0", "0", "Nessun Functional Process misurato", "", "", subsystem, area.label);
+                if (!uc.measurable) {
+                    // v7.0 - astratti e frammenti non sono processi funzionali: nessun "0" (sembrerebbe una misura), solo la spiegazione.
+                    String why = "abstract".equals(uc.role)
+                            ? "Use case astratto: non misurato (si misurano i figli concreti, che ne ereditano i requisiti)"
+                            : "Frammento incluso non autonomo: misurato dentro gli use case che lo includono";
+                    row(sb, uc.id, uc.name, "", "", "", "", "", "", "", why, "", "", subsystem, area.label);
                     continue;
                 }
-                for (int i = 0; i < uc.functionalProcesses.size(); i++) {
-                    FunctionalProcessReport fp = uc.functionalProcesses.get(i);
-                    FunctionalProcess fpDto = (dto != null && i < dto.functionalProcesses.size()) ? dto.functionalProcesses.get(i) : null;
+                if (uc.functionalProcesses.isEmpty()) {
+                    String why = uc.composite
+                            ? "Use case composito: coordina use case inclusi gia' misurati (nessun data movement proprio)"
+                            : "Nessun Functional Process misurato";
+                    row(sb, uc.id, uc.name, "", "", "0", "0", "0", "0", "0", why, "", "", subsystem, area.label);
+                    continue;
+                }
+                // v7.0 - un use case puo' avere PIU' Functional Process (uno per ogni triggering event): una riga ciascuno, abbinati per id
+                Map<String, FunctionalProcess> fpById = new LinkedHashMap<>();
+                if (dto != null) {
+                    for (FunctionalProcess f : dto.functionalProcesses) fpById.put(f.fpId, f);
+                }
+                for (FunctionalProcessReport fp : uc.functionalProcesses) {
+                    FunctionalProcess fpDto = fpById.get(fp.fpId);
                     String fu = fpDto == null ? "" : String.valueOf(firstEntryUser(fpDto) == null ? "" : firstEntryUser(fpDto));
                     row(sb, uc.id, uc.name, fp.fpId, fp.fpName,
                             String.valueOf(fp.entryCount), String.valueOf(fp.exitCount), String.valueOf(fp.readCount),
@@ -1089,24 +1129,28 @@ public final class CosmicAiService {
         return sb.toString();
     }
 
-    /** v5.0 - Totali CFP per area funzionale (+ riga TOTALE di progetto, somma dei totali di area). */
+    /** v5.0 - Totali CFP per area funzionale (+ riga TOTALE di progetto, somma dei totali di area). v7.0: anche il numero di FP. */
     private static String buildAreaCsv(CosmicReport report) {
         StringBuilder sb = new StringBuilder();
-        sb.append("Area ID;Area Name;Subsystem;Use Cases;Total CFP\n");
-        for (AreaReport a : report.areas) {
-            row(sb, a.id, a.name == null ? "" : a.name, a.subsystem == null ? "" : a.subsystem,
-                    String.valueOf(a.useCases.size()), String.valueOf(a.totalCfp));
-        }
+        sb.append("Area ID;Area Name;Subsystem;Use Cases;Total CFP;Functional Processes\n");
         int ucs = 0;
-        for (AreaReport a : report.areas) ucs += a.useCases.size();
-        row(sb, "TOTALE", "", "", String.valueOf(ucs), String.valueOf(report.totalCfp));
+        int fps = 0;
+        for (AreaReport a : report.areas) {
+            int areaFps = 0;
+            for (UseCaseReport u : a.useCases) areaFps += u.functionalProcesses.size();
+            row(sb, a.id, a.name == null ? "" : a.name, a.subsystem == null ? "" : a.subsystem,
+                    String.valueOf(a.useCases.size()), String.valueOf(a.totalCfp), String.valueOf(areaFps));
+            ucs += a.useCases.size();
+            fps += areaFps;
+        }
+        row(sb, "TOTALE", "", "", String.valueOf(ucs), String.valueOf(report.totalCfp), String.valueOf(fps));
         return sb.toString();
     }
 
     private static String buildDetailCsv(CosmicJsonModel model) {
         CosmicCalculator calculator = new CosmicCalculator();
         StringBuilder sb = new StringBuilder();
-        sb.append("Use Case ID;Use Case Name;FP ID;Step;Sub-process;FU;DG;OOI;DM;CFP\n");
+        sb.append("Use Case ID;Use Case Name;FP ID;Step;Sub-process;FU;DG;OOI;DM;CFP;Inlined From\n");
         for (UseCase uc : model.allUseCases()) {
             for (FunctionalProcess fp : uc.functionalProcesses) {
                 int[] cfp = calculator.cfpPerSubProcess(fp);
@@ -1116,7 +1160,8 @@ public final class CosmicAiService {
                             sp.functionalUser == null ? "" : sp.functionalUser,
                             sp.dataGroup == null ? "" : sp.dataGroup,
                             sp.objectOfInterest == null ? "" : sp.objectOfInterest,
-                            movementWord(sp.dataMovementType), String.valueOf(cfp[i]));
+                            movementWord(sp.dataMovementType), String.valueOf(cfp[i]),
+                            sp.inlinedFrom == null ? "" : sp.inlinedFrom);        // v7.0: use case da cui il passo e' stato incorporato (caso A / ereditarieta')
                 }
             }
         }
@@ -2302,21 +2347,49 @@ public final class CosmicAiService {
         String abortReason = null;
         List<String> failedIds = new ArrayList<>();
 
-        try {
-            for (RemeasureItem it : work) {
-                checkCancelled();
-                final String eta = estimate(t0, done, total);
-                final String label = "UC " + (done + 1) + "/" + total + " [" + it.ucId + "] " + it.name;
-                postProgress(ui, done, total, label + " - Step 1/2: split" + eta);
+        // v7.0 - stesso motore dell'analisi: processi funzionali multipli, frammenti inclusi, generalizzazione. Gli use case NON da
+        // rimisurare conservano la misura ma servono a espandere quelli modificati (ruolo e passi da VP).
+        final Map<String, UseCase> modelById = new LinkedHashMap<>();
+        final CosmicJsonModel remeasureModel = currentModel;
+        if (remeasureModel != null) for (UseCase u : remeasureModel.allUseCases()) modelById.put(u.id, u);
+        final List<UseCaseChunk> remeasureChunks = new ArrayList<>();
+        final Set<String> workIds = new HashSet<>();
+        for (RemeasureItem it : work) workIds.add(it.ucId);
+        int chunkIndex = 0;
+        for (RemeasureItem it : items) remeasureChunks.add(chunkFromSpec(it, ++chunkIndex, modelById.get(it.ucId)));
+        final MeasureProgress progress = new MeasureProgress(ui, Math.max(1, total));
+        final UseCaseMeasurer measurer = newMeasurer(remeasureChunks, progress);
+        for (RemeasureItem it : items) {
+            if (workIds.contains(it.ucId)) continue;
+            UseCase known = modelById.get(it.ucId);
+            measurer.seed(it.ucId, known != null && known.abstractUc ? UseCaseMeasurer.Role.ABSTRACT
+                    : known != null && known.fragment ? UseCaseMeasurer.Role.FRAGMENT : UseCaseMeasurer.Role.CONCRETE);
+        }
+        final Map<String, RemeasureItem> itemById = new LinkedHashMap<>();
+        for (RemeasureItem it : items) itemById.put(it.ucId, it);
 
-                Measured measured = new Measured();
+        final List<RemeasureItem> queue = new ArrayList<>(work);
+        int grandTotal = total;
+        try {
+            for (int qi = 0; qi < queue.size(); qi++) {
+                checkCancelled();
+                final RemeasureItem it = queue.get(qi);
+                final int shownTotal = grandTotal;
+                progress.begin(done, estimate(t0, done, Math.max(1, shownTotal)));
+                UseCaseChunk chunk = null;
+                for (UseCaseChunk c : remeasureChunks) if (c.id.equals(it.ucId)) chunk = c;
+                if (chunk != null) progress.onStage(chunk, "Step 1/3: triggering event");
+
+                UseCaseMeasurer.Outcome measured;
                 try {
-                    measureScenario(it.ucId, it.name, splitIntoParts(it.spec, MAX_CHUNK_CHARS), label, done, total, eta, ui, measured);
-                    if (measured.unusable) { failures++; consecutiveFailures++; failedIds.add(it.ucId); }
+                    measured = measurer.measure(it.ucId);
+                    if (measured == null) throw new IOException("use case non trovato nel motore di misura");
+                    if (measured.failed()) { failures++; consecutiveFailures++; failedIds.add(it.ucId); }
                     else consecutiveFailures = 0;
                 } catch (AnalysisCancelled | InterruptedException c) {
                     throw c;
                 } catch (Exception e) {
+                    measured = new UseCaseMeasurer.Outcome(chunk != null ? chunk : remeasureChunks.get(0));
                     measured.error = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
                     failures++;
                     consecutiveFailures++;
@@ -2324,7 +2397,24 @@ public final class CosmicAiService {
                     postLog(ui, "ERRORE su [" + it.ucId + "] " + it.name + ": " + measured.error + " (nessuna modifica al modello per questo use case).");
                 }
                 final int doneAfter = ++done;
-                onEdtAndWait(() -> commitRemeasured(it, measured, doneAfter, total, ui));
+                final UseCaseMeasurer.Outcome fMeasured = measured;
+                final boolean[] wasFragment = new boolean[1];
+                UseCase before = modelById.get(it.ucId);
+                wasFragment[0] = before != null && before.fragment;
+                onEdtAndWait(() -> commitRemeasured(it, fMeasured, doneAfter, shownTotal, ui));
+
+                // un frammento che cambia (o smette di esserlo) cambia i passi di chi lo include: anche quegli use case vanno rimisurati
+                if (!measured.failed() && (measured.role == UseCaseMeasurer.Role.FRAGMENT || wasFragment[0])) {
+                    for (String includerId : measurer.includersOf(it.ucId)) {
+                        RemeasureItem dep = itemById.get(includerId);
+                        if (dep == null || workIds.contains(includerId) || dep.spec.isEmpty()) continue;
+                        workIds.add(includerId);
+                        measurer.forget(includerId);
+                        queue.add(new RemeasureItem(dep.ucId, dep.name, dep.spec, dep.fingerprint, true));
+                        grandTotal++;
+                        postLog(ui, "[" + includerId + "] include [" + it.ucId + "], il cui ruolo di frammento e' cambiato: sara' rimisurato.");
+                    }
+                }
 
                 if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
                     aborted = true;
@@ -2342,10 +2432,40 @@ public final class CosmicAiService {
         final boolean fAborted = aborted;
         final String fReason = abortReason;
         final int fDone = done;
+        final int fTotal = grandTotal;
         final int fFailures = failures;
         final List<String> fFailed = failedIds;
         analysisRunning.set(false);
-        SwingUtilities.invokeLater(() -> finishRemeasure(ui, fDone, total, fFailures, fFailed, fAborted, fReason, t0));
+        SwingUtilities.invokeLater(() -> finishRemeasure(ui, fDone, fTotal, fFailures, fFailed, fAborted, fReason, t0));
+    }
+
+    /**
+     * v7.0 - Lo use case com'e' ORA su VP (testo del campo Specification) come chunk per il motore di misura. I metadati che il testo non
+     * porta (Entry Condition, generalizzazione, extension point) vengono dal modello; gli include sono quelli scritti nel testo.
+     */
+    private UseCaseChunk chunkFromSpec(RemeasureItem it, int index, UseCase known) {
+        List<String> lines = new ArrayList<>(Arrays.asList(it.spec.split("\\R")));
+        List<String> includes = new ArrayList<>();
+        for (UseCaseChunk.StepRow r : UseCaseChunk.parseRows(lines)) {
+            String target = UseCaseChunk.includeTargetOf(r.text);
+            if (target != null && !target.equals(it.ucId) && !includes.contains(target)) includes.add(target);
+        }
+        UseCaseChunk template = null;
+        for (UseCaseChunk c : lastChunks) if (c.id.equals(it.ucId)) template = c;
+        UseCaseChunk.Meta meta = UseCaseChunk.Meta.EMPTY;
+        if (known != null) {
+            meta = new UseCaseChunk.Meta(null, known.entryCondition, known.generalizesIds,
+                    known.abstractUc || !known.generalizesIds.isEmpty());
+        } else if (template != null) {
+            meta = template.meta;
+        }
+        return UseCaseChunk.restore(index, it.ucId, it.name,
+                template == null ? null : template.reference, template == null ? null : template.subsystem,
+                template == null ? null : template.functionalAreaRef, template == null ? null : template.functionalAreaName,
+                template == null ? Collections.<String>emptyList() : template.primaryActors, includes,
+                template == null ? Collections.<String>emptyList() : template.declaredExtensionPoints,
+                template == null ? Collections.<UseCaseChunk.ExtendRef>emptyList() : template.extendsRefs,
+                lines, meta);
     }
 
     /** EDT: legge VP e prepara gli use case (nome aggiornato, nuovi use case creati nel modello). */
@@ -2411,7 +2531,7 @@ public final class CosmicAiService {
     }
 
     /** EDT: sostituisce la misura di UN use case, ricalcola, aggiorna VP e l'albero (upsert del nodo). */
-    private void commitRemeasured(RemeasureItem item, Measured measured, int done, int total, CosmicAnalysisListener ui) {
+    private void commitRemeasured(RemeasureItem item, UseCaseMeasurer.Outcome measured, int done, int total, CosmicAnalysisListener ui) {
         CosmicJsonModel model = currentModel;
         if (model == null) return;
         UseCase uc = null;
@@ -2419,12 +2539,24 @@ public final class CosmicAiService {
         if (uc == null) return;                       // cancellato su VP durante la misura
         suppressSync.incrementAndGet();
         try {
-            boolean keepOld = measured.functionalProcesses.isEmpty()
+            boolean nonMeasurable = measured.role != UseCaseMeasurer.Role.CONCRETE && !measured.failed();
+            boolean keepOld = !nonMeasurable && (measured.functionalProcesses.isEmpty()
                     || measured.error != null
-                    || (measured.unusable && hasAnySubProcess(uc));
-            if (keepOld) {
+                    || (measured.unusable && hasAnySubProcess(uc)));
+            if (nonMeasurable) {
+                // frammento incluso o use case astratto: nessun processo funzionale proprio (e quindi nessun CFP ne' stereotipo)
+                uc.functionalProcesses.clear();
+                uc.fragment = measured.role == UseCaseMeasurer.Role.FRAGMENT;
+                uc.abstractUc = measured.role == UseCaseMeasurer.Role.ABSTRACT;
+                uc.inlinedFragmentIds.clear();
+                if (measured.expanded != null) uc.inlinedFragmentIds.addAll(measured.expanded.inlinedFragmentIds);
+                uc.notes.clear();
+                uc.notes.addAll(measured.notes);
+                uc.specFingerprint = item.fingerprint;
+            } else if (keepOld) {
                 if (measured.error == null) ui.onLog("[" + uc.id + "] nessuna frase misurata: conservo la misura precedente.");
             } else {
+                uc.fragment = false;
                 uc.functionalProcesses.clear();
                 int n = 1;
                 for (FunctionalProcess fp : measured.functionalProcesses) {
@@ -2436,8 +2568,13 @@ public final class CosmicAiService {
                 uc.mainScenario.clear();
                 uc.exceptions.clear();
                 for (FunctionalProcess fp : uc.functionalProcesses) {          // v6.4: tutti gli FP, non solo il primo
-                    for (SubProcess sp : fp.subProcesses) uc.mainScenario.add(sp.description);
+                    // v7.0: le frasi sostituite da un frammento o ereditate da un padre non sono testo di QUESTO use case
+                    for (SubProcess sp : fp.subProcesses) if (sp.inlinedFrom == null) uc.mainScenario.add(sp.description);
                 }
+                uc.inlinedFragmentIds.clear();
+                if (measured.expanded != null) uc.inlinedFragmentIds.addAll(measured.expanded.inlinedFragmentIds);
+                uc.notes.clear();
+                uc.notes.addAll(measured.notes);
                 uc.specFingerprint = item.fingerprint;
                 if (uc.primaryActorId == null) {
                     String fu = firstEntryUser(uc.functionalProcesses.get(0));

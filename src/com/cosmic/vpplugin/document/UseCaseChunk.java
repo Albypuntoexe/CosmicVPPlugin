@@ -62,6 +62,33 @@ public final class UseCaseChunk {
     public final List<ExtendRef> extendsRefs;
     /** Righe del blocco da "MAIN SCENARIO" in poi: e' l'input dello Step 1 (Split). */
     public final List<String> scenarioLines;
+    /**
+     * v7.0 - Metadati della tabella del documento che prima andavano persi: descrizione, Entry Condition, "Generalization of" e
+     * flag "abstract". {@link Meta#EMPTY} per i file di persistenza precedenti alla v7.0.
+     */
+    public final Meta meta;
+
+    /** v7.0 - Metadati dichiarati nella tabella dello use case (immutabili). */
+    public static final class Meta {
+        public static final Meta EMPTY = new Meta(null, null, Collections.<String>emptyList(), false);
+
+        /** Riga "Description" della tabella (null se assente). */
+        public final String description;
+        /** Riga "Entry Condition" della tabella (null se assente). */
+        public final String entryCondition;
+        /** Id citati dalla riga "Generalization of" (gli use case figli che SPECIALIZZANO questo); vuota se "N/A". */
+        public final List<String> generalizesRefs;
+        /** true se lo use case e' dichiarato astratto ("abstract" nel nome/descrizione oppure ha figli di generalizzazione). */
+        public final boolean abstractUc;
+
+        public Meta(String description, String entryCondition, List<String> generalizesRefs, boolean abstractUc) {
+            this.description = blankToNull(description);
+            this.entryCondition = blankToNull(entryCondition);
+            this.generalizesRefs = Collections.unmodifiableList(new ArrayList<>(generalizesRefs == null
+                    ? Collections.<String>emptyList() : generalizesRefs));
+            this.abstractUc = abstractUc;
+        }
+    }
 
     /** v6.0 - Una relazione &lt;&lt;extend&gt;&gt; verso lo use case base {@code targetId}, con il nome del punto di estensione. */
     public static final class ExtendRef {
@@ -123,10 +150,29 @@ public final class UseCaseChunk {
                 primaryActors, includedIds, Collections.<String>emptyList(), Collections.<ExtendRef>emptyList(), scenarioLines);
     }
 
+    /** v7.0 - Come sopra, con i metadati della tabella (i file precedenti alla v7.0 non li hanno: arriva {@link Meta#EMPTY}). */
+    public static UseCaseChunk restore(int index, String id, String name, String reference, String subsystem,
+                                       String functionalAreaRef, String functionalAreaName,
+                                       List<String> primaryActors, List<String> includedIds,
+                                       List<String> declaredExtensionPoints, List<ExtendRef> extendsRefs,
+                                       List<String> scenarioLines, Meta meta) {
+        return new UseCaseChunk(index, id, name, reference, subsystem, functionalAreaRef, functionalAreaName,
+                primaryActors, includedIds, declaredExtensionPoints, extendsRefs, scenarioLines, meta);
+    }
+
     UseCaseChunk(int index, String id, String name, String reference, String subsystem,
                  String functionalAreaRef, String functionalAreaName,
                  List<String> primaryActors, List<String> includedIds,
                  List<String> declaredExtensionPoints, List<ExtendRef> extendsRefs, List<String> scenarioLines) {
+        this(index, id, name, reference, subsystem, functionalAreaRef, functionalAreaName, primaryActors, includedIds,
+                declaredExtensionPoints, extendsRefs, scenarioLines, Meta.EMPTY);
+    }
+
+    UseCaseChunk(int index, String id, String name, String reference, String subsystem,
+                 String functionalAreaRef, String functionalAreaName,
+                 List<String> primaryActors, List<String> includedIds,
+                 List<String> declaredExtensionPoints, List<ExtendRef> extendsRefs, List<String> scenarioLines, Meta meta) {
+        this.meta = meta == null ? Meta.EMPTY : meta;
         this.index = index;
         this.id = id;
         this.name = name;
@@ -173,7 +219,133 @@ public final class UseCaseChunk {
     /** v6.0 - Copia di questo chunk con le relazioni &lt;&lt;extend&gt;&gt; risolte (i chunk sono immutabili). */
     public UseCaseChunk withExtendsRefs(List<ExtendRef> refs) {
         return new UseCaseChunk(index, id, name, reference, subsystem, functionalAreaRef, functionalAreaName,
-                primaryActors, includedIds, declaredExtensionPoints, refs, scenarioLines);
+                primaryActors, includedIds, declaredExtensionPoints, refs, scenarioLines, meta);
+    }
+
+    /** v7.0 - Copia di questo chunk con i metadati della tabella (descrizione, entry condition, generalizzazione). */
+    public UseCaseChunk withMeta(Meta newMeta) {
+        return new UseCaseChunk(index, id, name, reference, subsystem, functionalAreaRef, functionalAreaName,
+                primaryActors, includedIds, declaredExtensionPoints, extendsRefs, scenarioLines, newMeta);
+    }
+
+    /**
+     * v7.0 - Copia di questo chunk con uno scenario diverso (stessa identita'). Serve a misurare lo scenario ESPANSO (frammenti inclusi
+     * sostituiti al punto di include, requisiti ereditati dal genitore astratto) senza toccare il chunk originale, che resta quello
+     * salvato nel sidecar come requisito.
+     */
+    public UseCaseChunk withScenarioLines(List<String> newLines) {
+        return new UseCaseChunk(index, id, name, reference, subsystem, functionalAreaRef, functionalAreaName,
+                primaryActors, includedIds, declaredExtensionPoints, extendsRefs, newLines, meta);
+    }
+
+    // ------------------------------------------------------------------ v7.0: righe-step strutturate
+
+    /** Una riga numerata dello scenario, scomposta (etichetta, colonna attore, testo, sezione). */
+    public static final class StepRow {
+        /** Etichetta originale ("1", "5.a1", "7.i2"). */
+        public final String label;
+        /** Colonna "attore" della riga tabellare (puo' contenere piu' attori: "Hotel manager, Operator"); null se assente. */
+        public final String actor;
+        public final String text;
+        /** Intestazione di sezione corrente ("MAIN SCENARIO", "Alternative flow no. 1", "Exceptions"...), "" se nessuna. */
+        public final String section;
+        /** true se la riga e' nel MAIN SCENARIO. */
+        public final boolean main;
+
+        public StepRow(String label, String actor, String text, String section, boolean main) {
+            this.label = label;
+            this.actor = actor;
+            this.text = text;
+            this.section = section;
+            this.main = main;
+        }
+
+        /** Numero del passo del main scenario a cui la riga si riferisce ("5.a1" -> 5), -1 se non ricavabile. */
+        public int baseStep() {
+            Matcher m = Pattern.compile("^(\\d+)").matcher(label == null ? "" : label.trim());
+            return m.find() ? Integer.parseInt(m.group(1)) : -1;
+        }
+
+        /** Riga nello stesso formato dello scenario del documento ("label&lt;TAB&gt;attore&lt;TAB&gt;testo"). */
+        public String toLine() {
+            return actor == null || actor.trim().isEmpty() ? label + ". " + text : label + "\t" + actor + "\t" + text;
+        }
+    }
+
+    /** Le righe-step dello scenario con intestazioni di sezione (le intestazioni stesse non sono righe). */
+    public List<StepRow> stepRows() {
+        return parseRows(scenarioLines);
+    }
+
+    /**
+     * Scompone righe di scenario ("1\tAttore\ttesto", "5.a1. testo", intestazioni di sezione) in {@link StepRow}. Statico perche' lo
+     * usa anche la ri-misura da Visual Paradigm, che parte dal testo della descrizione e non da un chunk.
+     */
+    public static List<StepRow> parseRows(List<String> lines) {
+        List<StepRow> out = new ArrayList<>();
+        boolean inMain = true;
+        String section = "";
+        boolean sawNumbered = false;
+        int freeCounter = 0;
+        for (String raw : lines) {
+            String line = raw == null ? "" : raw.replace('\u00A0', ' ');
+            if (line.trim().isEmpty() || line.trim().equals("###")) continue;
+            Matcher row = STEP_ROW.matcher(line);
+            if (!row.matches() && SECTION_HEADER.matcher(line).matches()) {
+                String h = line.trim().replaceAll("\\s+", " ");
+                inMain = h.toLowerCase().matches("^(?:main|basic|normal).*");
+                section = h;
+                continue;
+            }
+            if (row.matches()) {
+                sawNumbered = true;
+                String rest = row.group(2);
+                int tab = rest.lastIndexOf('\t');
+                String actor = tab >= 0 ? rest.substring(0, tab).trim() : null;
+                out.add(new StepRow(row.group(1), actor == null || actor.isEmpty() ? null : actor, lastCell(rest), section, inMain));
+                continue;
+            }
+            Matcher bullet = BULLET_ROW.matcher(line);
+            if (bullet.matches()) {
+                // elenco puntato (descrizione scritta a mano su VP, o "- [Alternative flow] frase" generato dal plugin): l'etichetta
+                // "0.bN" ha base 0, quindi il flusso si attacca all'ultimo processo (nessun passo del main scenario con base 0)
+                String text = bullet.group(1).trim();
+                String rowSection = section;
+                boolean rowMain = inMain;
+                Matcher tag = SECTION_TAG.matcher(text);
+                if (tag.matches()) {
+                    rowSection = tag.group(1).trim();
+                    text = tag.group(2).trim();
+                    rowMain = rowSection.toLowerCase().matches("^(?:main|basic|normal).*");
+                }
+                if (!text.isEmpty()) out.add(new StepRow("0.b" + (++freeCounter), null, text, rowSection, rowMain));
+                continue;
+            }
+            if (sawNumbered && !out.isEmpty()) {
+                // riga di continuazione di una frase andata a capo
+                StepRow last = out.remove(out.size() - 1);
+                out.add(new StepRow(last.label, last.actor, last.text + " " + line.trim(), last.section, last.main));
+            } else {
+                out.add(new StepRow("0.t" + (++freeCounter), null, line.trim(), section, inMain));    // testo non numerato: una frase per riga
+            }
+        }
+        return out;
+    }
+
+    private static final Pattern BULLET_ROW = Pattern.compile("^\\s*[-*\u2022]\\s+(.+)$");
+    /** "[Alternative flow no. 1] frase": prefisso di sezione scritto dal plugin nelle frasi dei flussi alternativi. */
+    private static final Pattern SECTION_TAG = Pattern.compile("^\\[([^\\]]{1,120})\\]\\s*(.*)$");
+
+    /** Sentenza "Include UC-XXX (...)" a inizio frase (case-insensitive): l'id citato, altrimenti null. */
+    private static final Pattern INCLUDE_STEP = Pattern.compile(
+            "(?i)^\\s*include[sd]?\\s+(?:the\\s+)?(?:use\\s+case\\s+)?(UC[-_]?[A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)*)");
+
+    /** Id dello use case incluso se {@code sentence} e' una riga di include ("Include UC-PRE-02.1 (Select customer)"), altrimenti null. */
+    public static String includeTargetOf(String sentence) {
+        if (sentence == null) return null;
+        Matcher m = INCLUDE_STEP.matcher(sentence);
+        if (!m.find()) return null;
+        return m.group(1).replaceAll("[.\\-_]+$", "");
     }
 
     private static String blankToNull(String s) {

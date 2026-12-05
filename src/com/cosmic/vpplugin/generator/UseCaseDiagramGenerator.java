@@ -41,6 +41,7 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -84,6 +85,22 @@ import java.util.function.Consumer;
  * ricreano. Gli elementi di VP che il documento non cita piu' NON vengono cancellati.
  * Tutta la ricerca passa da reflection ({@link VpModelLookup}): se una firma manca nell'edizione di VP in uso si
  * ripiega sulla creazione, come nella v5.4.
+ *
+ * <h3>v7.0 - Un solo System Boundary per tutto il software</h3>
+ * <ul>
+ *   <li><b>Un unico {@code ISystem}</b> alla radice del progetto, con il nome del SOFTWARE (non dell'area). Ogni diagramma di package ne
+ *       disegna una vista (il rettangolo blu): e' sempre la stessa istanza del model, mai una per package.</li>
+ *   <li><b>{@code IPackage} = solo raggruppamento logico</b> (annidabile: sottosistema &gt; area). Contiene i diagrammi e gli use case,
+ *       non e' mai disegnato come confine del sistema.</li>
+ *   <li><b>Dentro il rettangolo blu stanno TUTTI gli use case del diagramma</b>, anche quelli chiamati da altri package (include/extend
+ *       verso uno use case di un'altra area): fuori restano solo gli attori.</li>
+ *   <li><b>Generalizzazione</b>: gli use case astratti sono disegnati (nome in corsivo) con le frecce {@code IGeneralization} verso i
+ *       figli; le associazioni degli attori vanno ai figli concreti.</li>
+ *   <li><b>Leggibilita'</b>: gli ovali con extension point si ingrandiscono per contenerli (nome dell'extension point senza il prefisso
+ *       "Step No. N -"), e le etichette dei connettori vengono spostate fuori dagli ovali.</li>
+ *   <li><b>Progetti creati dalle versioni precedenti</b>: i System Boundary per-area ormai inutili vengono svuotati (gli use case si
+ *       spostano nel package) e rimossi, senza duplicare nulla.</li>
+ * </ul>
  *
  * TUTTI i metodi pubblici vanno invocati sul thread grafico (EDT): l'Open API di VP non e' thread-safe.
  */
@@ -130,6 +147,13 @@ public final class UseCaseDiagramGenerator {
     // ---- stato della sessione incrementale ----
     private String projectName;
 
+    /** v7.0 - L'UNICO ISystem del software (radice del progetto), riusato dalla vista di boundary di ogni diagramma. */
+    private ISystem globalSystem;
+    /** v7.0 - System Boundary per-area creati dalle versioni precedenti (areaId -> ISystem): da svuotare e rimuovere a fine sessione. */
+    private final Map<String, ISystem> legacySystems = new LinkedHashMap<>();
+    private int legacyUseCasesMoved;
+    private int generalizationsDrawn;
+
     /** Package dei sottosistemi (nome -> IPackage). */
     private final Map<String, IPackage> subsystemPackages = new HashMap<>();
     /** Stato per area funzionale (areaId -> package + boundary + diagramma + viste). */
@@ -168,25 +192,45 @@ public final class UseCaseDiagramGenerator {
     /** v6.4 - "idBase\0nome" -> IExtensionPoint gia' agganciato allo use case base in questa sessione (uno per nome, mai doppioni). */
     private final Map<String, IExtensionPoint> extensionPoints = new HashMap<>();
     private int reusedAuxiliaryViews;
+    /** v7.0 - ucId -> DTO dello use case (aggiornato in seguito da calcolatore e feedback: serve a dimensionare l'ovale). */
+    private final Map<String, UseCase> useCaseDtos = new HashMap<>();
+    private boolean containmentWarned;
+    private boolean captionsWarned;
+    private boolean abstractWarned;
+    private boolean generalizationWarned;
+    private int captionsMoved;
+    /** v7.0 - id dell'IUseCase BASE -> nomi (puliti) dei suoi extension point: servono a dimensionare l'ovale. */
+    private final Map<String, Set<String>> extensionPointNamesOf = new HashMap<>();
 
-    /** Tutto cio' che il generatore sa di UN'area: package, boundary, diagramma e le viste che ci ha messo. */
+    /** Tutto cio' che il generatore sa di UN'area: package, diagramma, vista del System Boundary UNICO e le viste che ci ha messo. */
     private static final class AreaState {
         final FunctionalArea area;
         final IPackage pkg;
+        /** v7.0 - l'ISystem UNICO del software (lo stesso per tutte le aree). */
         final ISystem systemModel;
+        /** VIEW del System Boundary UNICO su QUESTO diagramma. */
         final ISystemUIModel boundary;
         final IUseCaseDiagramUIModel diagram;
         boolean opened;
-        /** VIEW: ucId -> forma su QUESTO diagramma (master view se lo use case e' dell'area, auxiliary view altrimenti). */
+        /** VIEW: ucId -> forma su QUESTO diagramma (master view se lo use case e' dell'area, vista condivisa altrimenti). */
         final Map<String, IUseCaseUIModel> useCaseViews = new HashMap<>();
-        /** Le sole viste degli use case PROPRI dell'area: quelle contenute nel boundary. */
+        /** Le viste degli use case PROPRI dell'area (master view). */
         final List<IUseCaseUIModel> ownedViews = new ArrayList<>();
+        /**
+         * v7.0 - Viste di use case di ALTRE aree chiamati da questo diagramma (include/extend): stanno DENTRO il rettangolo blu come
+         * gli altri (sono use case del sistema), ma sono viste ausiliarie dell'unico IUseCase.
+         */
+        final List<IUseCaseUIModel> auxiliaryViews = new ArrayList<>();
         /** VIEW: chiave attore -> forma su questo diagramma (fuori dal boundary). */
         final Map<String, IActorUIModel> actorViews = new LinkedHashMap<>();
-        /** Viste ausiliarie di use case di altre aree (fuori dal boundary). */
-        final List<IUseCaseUIModel> auxiliaryViews = new ArrayList<>();
-        /** Connettori <<include>> e <<extend>> su questo diagramma (per ripristinare le etichette dopo il layout). */
+        /** Connettori <<include>>, <<extend>> e generalizzazioni su questo diagramma (per ripristinare le etichette dopo il layout). */
         final List<IDiagramElement> relationConnectors = new ArrayList<>();
+        /** v7.0 - gli estremi di ogni connettore (per spostare le etichette fuori dagli ovali). */
+        final List<ConnectorLink> connectorLinks = new ArrayList<>();
+
+        /** v7.0 - vista del System Boundary PER-AREA lasciato da una versione precedente su un diagramma riusato (null se non c'e'). */
+        Object legacyBoundary;
+
         /** v6.0 - true se il diagramma esisteva gia' su VP (le forme gia' presenti vanno riusate, non ricreate). */
         boolean reusedDiagram;
         /** v6.0 - modelId -> forma gia' presente su un diagramma riusato (costruito al primo bisogno). */
@@ -202,17 +246,42 @@ public final class UseCaseDiagramGenerator {
         }
     }
 
+    /** Un connettore disegnato e le due viste che collega. */
+    private static final class ConnectorLink {
+        final IDiagramElement connector;
+        final IDiagramElement from;
+        final IDiagramElement to;
+
+        ConnectorLink(IDiagramElement connector, IDiagramElement from, IDiagramElement to) {
+            this.connector = connector;
+            this.from = from;
+            this.to = to;
+        }
+    }
+
+    private enum RelationKind { INCLUDE, EXTEND, GENERALIZATION }
+
     private static final class PendingRelation {
+        final RelationKind kind;
         final boolean include;
         final String fromUcId;
         final String toUcId;
         final String extensionPoint;
 
-        PendingRelation(boolean include, String fromUcId, String toUcId, String extensionPoint) {
-            this.include = include;
+        PendingRelation(RelationKind kind, String fromUcId, String toUcId, String extensionPoint) {
+            this.kind = kind;
+            this.include = kind == RelationKind.INCLUDE;
             this.fromUcId = fromUcId;
             this.toUcId = toUcId;
             this.extensionPoint = extensionPoint;
+        }
+
+        String label() {
+            switch (kind) {
+                case INCLUDE: return "<<include>>";
+                case EXTEND: return "<<extend>>";
+                default: return "generalizzazione";
+            }
         }
     }
 
@@ -266,6 +335,17 @@ public final class UseCaseDiagramGenerator {
         auxiliaryViews = 0;
         reusedAuxiliaryViews = 0;
         extensionPoints.clear();
+        globalSystem = null;
+        legacySystems.clear();
+        legacyUseCasesMoved = 0;
+        generalizationsDrawn = 0;
+        useCaseDtos.clear();
+        containmentWarned = false;
+        captionsWarned = false;
+        abstractWarned = false;
+        generalizationWarned = false;
+        captionsMoved = 0;
+        extensionPointNamesOf.clear();
     }
 
     /**
@@ -278,9 +358,10 @@ public final class UseCaseDiagramGenerator {
         if (area == null) {
             throw new IllegalStateException("Lo use case [" + uc.id + "] non appartiene ad alcuna area funzionale del modello.");
         }
-        AreaState st = ensureArea(area);
+        ISystem system = ensureGlobalSystem(model);
+        AreaState st = ensureArea(area, system);
 
-        // --- MODEL: l'unico IUseCase, figlio del System Boundary dell'area (v6.0: riusato se esiste gia') ---
+        // --- MODEL: l'unico IUseCase, figlio del PACKAGE dell'area (raggruppamento logico; v6.0: riusato se esiste gia') ---
         IUseCase ucModel = reuseUseCase(st, uc);
         boolean ucReused = ucModel != null;
         String description = UseCaseDescription.build(uc);
@@ -293,28 +374,29 @@ public final class UseCaseDiagramGenerator {
             if (current == null || !current.strip().equals(description.strip())) {
                 ucModel.setDescription(description);
             }
+            adoptIntoPackage(st, ucModel, uc);
         } else {
             ucModel = IModelElementFactory.instance().createUseCase();
             ucModel.setName(uc.name);
             ucModel.setDescription(description);
-            st.systemModel.addChild(ucModel);
+            st.pkg.addChild(ucModel);
         }
+        markAbstract(ucModel, uc.abstractUc);
+        useCaseDtos.put(uc.id, uc);
 
-        // --- VIEW: la master view, CONTENUTA nella forma del boundary (containment di UI). Se il diagramma ne ha gia' una
-        //     per questo use case (rilancio) si riusa; altrimenti si crea e si inserisce nel boundary. ---
+        // --- VIEW: la master view, CONTENUTA nella forma del boundary UNICO (containment di UI). Se il diagramma ne ha gia' una
+        //     per questo use case (rilancio) si riusa e si sposta nel boundary; altrimenti si crea e si inserisce nel boundary. ---
         IUseCaseUIModel ucView = ucReused ? existingView(st, ucModel, IUseCaseUIModel.class) : null;
         if (ucView == null) {
             ucView = (IUseCaseUIModel) diagramManager.createDiagramElement(st.diagram, ucModel);
-            if (!st.boundary.addChild((IShapeUIModel) ucView)) {
-                logSink.accept("[" + uc.id + "] la forma non e' stata accettata come figlia del System Boundary di '"
-                        + area.label() + "'.");
-            }
-            int index = st.ownedViews.size();
+            int index = insideCount(st);
+            placeInsideBoundary(st, ucView, uc.id, true);        // prima il containment, poi le coordinate (stesso ordine delle versioni precedenti)
             ucView.setBounds(ownedX(index % UC_COLS), ownedY(index / UC_COLS), UC_W, UC_H);
             st.ownedViews.add(ucView);
             fitBoundaryToGrid(st);
         } else {
             st.ownedViews.add(ucView);
+            placeInsideBoundary(st, ucView, uc.id, false);
         }
 
         st.useCaseViews.put(uc.id, ucView);
@@ -333,8 +415,12 @@ public final class UseCaseDiagramGenerator {
                 actorIds.add(co);
             }
         }
-        for (String actorId : actorIds) {
-            drawActorAssociation(st, model, actorId, ucModel, ucView);
+        // v7.0 - l'associazione attore-use case si disegna sugli use case CONCRETI: quelle dell'astratto sono gia' state propagate ai suoi
+        // figli (UML: i figli ereditano le associazioni del padre, e l'astratto non viene mai istanziato da un attore).
+        if (!uc.abstractUc) {
+            for (String actorId : actorIds) {
+                drawActorAssociation(st, model, actorId, ucModel, ucView);
+            }
         }
 
         // Apriamo il diagramma SOLO dopo aver inserito il primo use case e i suoi attori: evita il glitch
@@ -349,10 +435,13 @@ public final class UseCaseDiagramGenerator {
 
         // --- Relazioni (si disegnano quando esistono entrambi i model) ---
         for (String includedId : uc.includesIds) {
-            pending.add(new PendingRelation(true, uc.id, includedId, null));
+            pending.add(new PendingRelation(RelationKind.INCLUDE, uc.id, includedId, null));
         }
         for (ExtendRelation ext : uc.extendsList) {
-            pending.add(new PendingRelation(false, uc.id, ext.targetId, ext.extensionPoint));
+            pending.add(new PendingRelation(RelationKind.EXTEND, uc.id, ext.targetId, ext.extensionPoint));
+        }
+        for (String childId : uc.generalizesIds) {
+            pending.add(new PendingRelation(RelationKind.GENERALIZATION, uc.id, childId, null));
         }
         flushPendingRelations(false);
     }
@@ -363,6 +452,8 @@ public final class UseCaseDiagramGenerator {
      */
     public void finish() {
         flushPendingRelations(true);
+        removeLegacySystems();
+        settleUseCaseParents();
         int laidOut = 0;
         String lastLayoutMode = "";
         IUseCaseDiagramUIModel firstDiagram = null;
@@ -383,10 +474,13 @@ public final class UseCaseDiagramGenerator {
                 diagramManager.openDiagram(firstDiagram);
             } catch (RuntimeException ignored) { }
         }
-        logSink.accept("Generati " + areas.size() + " package/diagrammi con System Boundary (uno per area funzionale), "
+        logSink.accept("Generati " + areas.size() + " diagrammi di package, tutti con la vista dello STESSO System Boundary "
+                + "(\"" + (globalSystem == null ? "" : globalSystem.getName()) + "\"), "
                 + useCaseElements.size() + " use case nel modello VP; "
-                + auxiliaryViews + " viste ausiliarie per gli use case referenziati da altre aree"
-                + (reusedAuxiliaryViews > 0 ? " (+" + reusedAuxiliaryViews + " gia' presenti, riusate)" : "") + ". "
+                + auxiliaryViews + " viste degli use case chiamati da altri package (dentro il rettangolo blu)"
+                + (reusedAuxiliaryViews > 0 ? " (+" + reusedAuxiliaryViews + " gia' presenti, riusate)" : "")
+                + (generalizationsDrawn > 0 ? ", " + generalizationsDrawn + " generalizzazioni" : "")
+                + (captionsMoved > 0 ? ", " + captionsMoved + " etichette dei connettori spostate fuori dagli ovali" : "") + ". "
                 + "Attori: " + actorsCreated + " creati nel package '" + ACTORS_PACKAGE_NAME + "', "
                 + actorsReused + " riusati dal database, " + actorAuxiliaryViews + " viste ausiliarie aggiuntive. "
                 + "Auto-layout: " + laidOut + "/" + areas.size() + " diagrammi (" + layoutStyle
@@ -413,8 +507,42 @@ public final class UseCaseDiagramGenerator {
     // Package, boundary e diagramma dell'area
     // ------------------------------------------------------------------
 
-    /** Package + System Boundary + diagramma dell'area: riusati se esistono gia' su VP (v6.0), altrimenti creati al primo bisogno. */
-    private AreaState ensureArea(FunctionalArea area) {
+    /**
+     * L'UNICO ISystem del software, alla radice del progetto: riusato (id del modello precedente, poi nome alla radice) o creato.
+     * Non e' figlio di nessun package: i package sono solo raggruppamento logico.
+     */
+    private ISystem ensureGlobalSystem(CosmicJsonModel model) {
+        if (globalSystem != null) {
+            return globalSystem;
+        }
+        String name = model.systemLabel();
+        ISystem sys = null;
+        String id = model.vpSystemId != null ? model.vpSystemId : (previousModel == null ? null : previousModel.vpSystemId);
+        if (id != null) {
+            Object o = VpModelLookup.elementById(index().project, id);
+            if (o instanceof ISystem) {
+                sys = (ISystem) o;
+            }
+        }
+        if (sys == null) {
+            sys = index().findSystem(null, name);                      // un System Boundary alla radice con questo nome
+        }
+        if (sys == null) {
+            sys = IModelElementFactory.instance().createSystem();
+            sys.setName(name);
+        } else {
+            reusedSystems++;
+            if (!Objects.equals(sys.getName(), name) && id == null) {
+                sys.setName(name);
+            }
+        }
+        globalSystem = sys;
+        model.vpSystemId = sys.getId();
+        return sys;
+    }
+
+    /** Package + diagramma dell'area (riusati se esistono gia' su VP, v6.0) con la vista del System Boundary UNICO. */
+    private AreaState ensureArea(FunctionalArea area, ISystem system) {
         AreaState st = areas.get(area.id);
         if (st != null) {
             return st;
@@ -426,7 +554,7 @@ public final class UseCaseDiagramGenerator {
         }
         IPackage subsystemPkg = ensureSubsystemPackage(area.subsystem);
 
-        // --- package dell'area ---
+        // --- package dell'area: SOLO raggruppamento logico ---
         IPackage pkg = reuseAreaPackage(before, area, subsystemPkg);
         if (pkg == null) {
             pkg = IModelElementFactory.instance().createPackage();
@@ -439,16 +567,9 @@ public final class UseCaseDiagramGenerator {
         }
         area.vpPackageId = pkg.getId();
 
-        // --- MODEL del System Boundary: figlio del package dell'area, con il nome dell'area ---
-        ISystem systemModel = reuseSystem(before, area, pkg);
-        if (systemModel == null) {
-            systemModel = IModelElementFactory.instance().createSystem();
-            systemModel.setName(area.label());
-            pkg.addChild(systemModel);
-        } else {
-            reusedSystems++;
-        }
-        area.vpSystemId = systemModel.getId();
+        // --- v7.0: il System Boundary per-area delle versioni precedenti non serve piu' (si ripulisce a fine sessione) ---
+        collectLegacySystem(before, area, pkg, system);
+        area.vpSystemId = null;
 
         // --- diagramma use case: DENTRO il package dell'area ---
         IUseCaseDiagramUIModel diagram = reuseDiagram(before, area, pkg);
@@ -464,13 +585,28 @@ public final class UseCaseDiagramGenerator {
         }
         area.diagramId = diagram.getId();
 
-        st = new AreaState(area, pkg, systemModel, null, diagram);
+        st = new AreaState(area, pkg, system, null, diagram);
         st.reusedDiagram = diagramReused;
-        return finishAreaState(st, systemModel, diagram);
+        return finishAreaState(st, system, diagram);
+    }
+
+    /** Un System Boundary per-area di una generazione precedente (id noto, oppure figlio del package con il nome dell'area). */
+    private void collectLegacySystem(Prior before, FunctionalArea area, IPackage pkg, ISystem global) {
+        if (before.systemId != null) {
+            Object o = VpModelLookup.elementById(index().project, before.systemId);
+            if (o instanceof ISystem && !Objects.equals(((ISystem) o).getId(), global.getId())) {
+                legacySystems.put(area.id, (ISystem) o);
+                return;
+            }
+        }
+        ISystem byName = index().findSystem(pkg.getId(), area.label());
+        if (byName != null && !Objects.equals(byName.getId(), global.getId())) {
+            legacySystems.putIfAbsent(area.id, byName);
+        }
     }
 
     private AreaState finishAreaState(AreaState partial, ISystem systemModel, IUseCaseDiagramUIModel diagram) {
-        // VIEW del System Boundary (mantiene il colore blu di default di Visual Paradigm): riusata se il diagramma ne ha gia' una.
+        // VIEW del System Boundary UNICO (mantiene il colore blu di default di Visual Paradigm): riusata se il diagramma ne ha gia' una.
         ISystemUIModel boundary = partial.reusedDiagram ? existingView(partial, systemModel, ISystemUIModel.class) : null;
         if (boundary == null) {
             boundary = (ISystemUIModel) diagramManager.createDiagramElement(diagram, systemModel);
@@ -479,6 +615,10 @@ public final class UseCaseDiagramGenerator {
         AreaState st = new AreaState(partial.area, partial.pkg, systemModel, boundary, diagram);
         st.reusedDiagram = partial.reusedDiagram;
         st.existingViews = partial.existingViews;
+        ISystem legacy = legacySystems.get(st.area.id);
+        if (legacy != null && st.reusedDiagram) {
+            st.legacyBoundary = existingView(st, legacy, ISystemUIModel.class);    // le sue forme figlie passano al boundary unico
+        }
         areas.put(st.area.id, st);
         return st;
     }
@@ -581,16 +721,6 @@ public final class UseCaseDiagramGenerator {
         return index().findPackage(subsystemPkg == null ? null : subsystemPkg.getId(), area.label());
     }
 
-    private ISystem reuseSystem(Prior before, FunctionalArea area, IPackage pkg) {
-        if (before.systemId != null) {
-            Object o = VpModelLookup.elementById(index().project, before.systemId);
-            if (o instanceof ISystem) {
-                return (ISystem) o;
-            }
-        }
-        return index().findSystem(pkg.getId(), area.label());
-    }
-
     private IUseCaseDiagramUIModel reuseDiagram(Prior before, FunctionalArea area, IPackage pkg) {
         if (before.diagramId != null) {
             Object d = VpModelLookup.diagramOf(index().project, before.diagramId);
@@ -612,6 +742,58 @@ public final class UseCaseDiagramGenerator {
     }
 
     /**
+     * v7.0 - Lo use case ora sta nel PACKAGE dell'area (raggruppamento logico), non in un System Boundary. Se una generazione
+     * precedente l'aveva messo dentro un ISystem (per-area, v5.1-v6.x) lo si sposta nel package; se l'utente l'ha riorganizzato in
+     * un altro package lo si lascia dov'e'.
+     */
+    private void adoptIntoPackage(AreaState st, IUseCase ucModel, UseCase uc) {
+        IModelElement parent = ucModel.getParent();
+        if (!(parent instanceof ISystem)) {
+            return;
+        }
+        try {
+            st.pkg.addChild(ucModel);
+        } catch (RuntimeException e) {
+            logSink.accept("[" + uc.id + "] spostamento nel package '" + st.area.label() + "' non riuscito (" + e + ").");
+            return;
+        }
+        IModelElement now = ucModel.getParent();
+        if (now != null && Objects.equals(now.getId(), st.pkg.getId())) {
+            legacyUseCasesMoved++;
+        } else {
+            logSink.accept("[" + uc.id + "] e' ancora dentro il System Boundary precedente: spostalo a mano nel package '"
+                    + st.area.label() + "' (la vista nel diagramma e' comunque corretta).");
+        }
+    }
+
+    /**
+     * v7.0 - Imposta la proprieta' "Abstract" dell'use case (nome in corsivo su VP). Per reflection: se l'edizione di VP in uso non
+     * espone {@code setAbstract} l'astrazione resta comunque scritta nella descrizione e nelle frecce di generalizzazione.
+     */
+    private void markAbstract(IUseCase ucModel, boolean wanted) {
+        Object current = invokeValue(ucModel, "isAbstract");
+        if (current instanceof Boolean && ((Boolean) current) == wanted) {
+            return;
+        }
+        if (!wanted && !(current instanceof Boolean)) {
+            return;                                   // niente da disfare se l'API non risponde
+        }
+        try {
+            if (invokePublic(ucModel, "setAbstract", Boolean.valueOf(wanted)) == InvocationResult.NOT_FOUND
+                    && wanted && !abstractWarned) {
+                abstractWarned = true;
+                logSink.accept("Use case astratto '" + ucModel.getName() + "': questa edizione di VP non espone setAbstract(); "
+                        + "l'astrazione e' riportata nella descrizione e nelle generalizzazioni.");
+            }
+        } catch (RuntimeException e) {
+            if (wanted && !abstractWarned) {
+                abstractWarned = true;
+                logSink.accept("Use case astratto '" + ucModel.getName() + "': setAbstract non riuscito (" + e + ").");
+            }
+        }
+    }
+
+    /**
      * Lo use case gia' su VP che corrisponde a {@code uc}: per id (modello precedente), poi tra i figli del System
      * Boundary (o del package) dell'area per intestazione "[id]" della descrizione, infine per nome. Ognuno si assegna a
      * UN solo use case del documento ({@code claimed}).
@@ -627,7 +809,10 @@ public final class UseCaseDiagramGenerator {
             }
         }
         List<IUseCase> candidates = new ArrayList<>();
-        addAll(candidates, idx.useCasesByParent.get(st.systemModel.getId()));
+        ISystem legacy = legacySystems.get(st.area.id);               // v7.0: gli use case delle versioni precedenti stavano nel boundary per-area
+        if (legacy != null) {
+            addAll(candidates, idx.useCasesByParent.get(legacy.getId()));
+        }
         addAll(candidates, idx.useCasesByParent.get(st.pkg.getId()));
         String header = "[" + uc.id + "]";
         for (IUseCase c : candidates) {
@@ -759,6 +944,7 @@ public final class UseCaseDiagramGenerator {
             }
             collectRelations("include|", IModelElementFactory.MODEL_TYPE_INCLUDE);
             collectRelations("extend|", IModelElementFactory.MODEL_TYPE_EXTEND);
+            collectRelations("generalization|", "Generalization");
         }
 
         private void collectRelations(String prefix, String modelType) {
@@ -785,6 +971,12 @@ public final class UseCaseDiagramGenerator {
 
         boolean hasRelation(boolean include, IModelElement from, IModelElement to) {
             return relations.contains((include ? "include|" : "extend|") + from.getId() + "|" + to.getId());
+        }
+
+        /** Generalizzazione fra i due use case, in qualunque orientamento (non si duplica mai). */
+        boolean hasGeneralization(IModelElement a, IModelElement b) {
+            return relations.contains("generalization|" + a.getId() + "|" + b.getId())
+                    || relations.contains("generalization|" + b.getId() + "|" + a.getId());
         }
 
         /** "[UC-GES-01.1] Nome..." -> "UC-GES-01.1"; null se la descrizione non comincia con l'intestazione generata dal plugin. */
@@ -834,17 +1026,52 @@ public final class UseCaseDiagramGenerator {
         return (rows - 1) * UC_Y_STEP + UC_H + BOUNDARY_TITLE + BOUNDARY_PAD;
     }
 
-    /** X della colonna delle viste ausiliarie: a destra del boundary alla sua larghezza massima (3 colonne). */
-    private static int auxiliaryX() {
-        return BOUNDARY_X + boundaryWidth(UC_COLS) + OUTSIDE_GAP;
+    /** Numero di viste di use case DENTRO il rettangolo blu di questo diagramma (proprie + chiamate da altri package). */
+    private static int insideCount(AreaState st) {
+        return st.ownedViews.size() + st.auxiliaryViews.size();
     }
 
-    /** Ridimensiona il boundary sulla griglia degli use case propri (mantiene l'origine fissa per non spostare i figli). */
+    /** Ridimensiona il boundary sulla griglia degli use case interni (mantiene l'origine fissa per non spostare i figli). */
     private void fitBoundaryToGrid(AreaState st) {
-        int owned = Math.max(1, st.ownedViews.size());
-        int cols = Math.min(owned, UC_COLS);
-        int rows = (owned + UC_COLS - 1) / UC_COLS;
+        int inside = Math.max(1, insideCount(st));
+        int cols = Math.min(inside, UC_COLS);
+        int rows = (inside + UC_COLS - 1) / UC_COLS;
         st.boundary.setBounds(BOUNDARY_X, BOUNDARY_Y, boundaryWidth(cols), boundaryHeight(rows));
+    }
+
+    /** Tutte le viste di use case che devono stare dentro il rettangolo blu (proprie e ausiliarie), nell'ordine di inserimento. */
+    private static List<IUseCaseUIModel> insideViews(AreaState st) {
+        List<IUseCaseUIModel> all = new ArrayList<>(st.ownedViews);
+        for (IUseCaseUIModel v : st.auxiliaryViews) {
+            if (!all.contains(v)) {
+                all.add(v);
+            }
+        }
+        return all;
+    }
+
+    /**
+     * v7.0 - Inserisce la vista nella forma del System Boundary UNICO (containment di UI). Uno use case chiamato da un altro package
+     * (include/extend) e' uno use case del SISTEMA: sta dentro il rettangolo blu come tutti gli altri, fuori restano solo gli attori.
+     * Una vista riusata da una generazione precedente passa dal vecchio boundary per-area (se c'e') a quello unico.
+     */
+    private void placeInsideBoundary(AreaState st, IUseCaseUIModel view, String ucId, boolean fresh) {
+        if (st.legacyBoundary != null) {
+            try {
+                invokePublic(st.legacyBoundary, "removeChild", view);
+            } catch (RuntimeException ignored) { /* il vecchio boundary viene comunque rimosso a fine sessione */ }
+        }
+        boolean accepted;
+        try {
+            accepted = st.boundary.addChild((IShapeUIModel) view);
+        } catch (RuntimeException e) {
+            accepted = false;
+        }
+        if (!accepted && fresh && !containmentWarned) {
+            containmentWarned = true;
+            logSink.accept("[" + ucId + "] la forma non e' stata accettata come figlia del System Boundary di '"
+                    + st.area.label() + "' (le altre vengono inserite con lo stesso metodo).");
+        }
     }
 
     // ------------------------------------------------------------------
@@ -973,7 +1200,7 @@ public final class UseCaseDiagramGenerator {
             PendingRelation rel = it.next();
             IUseCase fromModel = useCaseElements.get(rel.fromUcId);
             IUseCase toModel = useCaseElements.get(rel.toUcId);
-            String kind = rel.include ? "<<include>>" : "<<extend>>";
+            String kind = rel.label();
 
             if (fromModel == null || toModel == null) {
                 if (finalPass) {
@@ -985,29 +1212,49 @@ public final class UseCaseDiagramGenerator {
             }
             it.remove();
 
-            String key = (rel.include ? "include|" : "extend|") + rel.fromUcId + "|" + rel.toUcId;
+            String key = rel.kind.name().toLowerCase(Locale.ROOT) + "|" + rel.fromUcId + "|" + rel.toUcId;
             if (!drawnRelations.add(key)) {
                 continue;                                         // gia' nel model: mai un secondo IInclude/IExtend
             }
+            if (rel.kind == RelationKind.EXTEND && rel.extensionPoint != null && !rel.extensionPoint.isEmpty()) {
+                registerExtensionPointName(toModel, rel.extensionPoint);       // serve a dimensionare l'ovale del base (anche al rilancio)
+            }
+            // La relazione si disegna sul diagramma dell'area del use case di PARTENZA.
+            AreaState st = areas.get(useCaseHomeArea.get(rel.fromUcId));
+
+            if (rel.kind == RelationKind.GENERALIZATION) {
+                if (index().hasGeneralization(fromModel, toModel)) {
+                    reusedRelations++;                            // gia' su VP da una generazione precedente
+                    adoptExistingViews(st, rel);
+                    continue;
+                }
+                drawGeneralization(st, rel, fromModel, toModel);
+                continue;
+            }
+
             // v6.1 - include: from = base, to = incluso. Extend: from = BASE (esteso), to = ESTENSIONE (il PendingRelation ha
             // fromUcId = estensione, toUcId = base: si inverte qui, in un solo punto).
-            boolean present = rel.include ? index().hasRelation(true, fromModel, toModel)
-                                          : index().hasRelation(false, toModel, fromModel);
-            if (!present && !rel.include && index().hasRelation(false, fromModel, toModel)) {
+            boolean include = rel.kind == RelationKind.INCLUDE;
+            boolean present = include ? index().hasRelation(true, fromModel, toModel)
+                                      : index().hasRelation(false, toModel, fromModel);
+            if (!present && !include && index().hasRelation(false, fromModel, toModel)) {
                 // Su VP c'e' gia' un extend fra i due use case ma nell'orientamento opposto: tipico dei progetti generati da
                 // v5.x/v6.0 (freccia invertita). Non si tocca (potrebbe essere una relazione disegnata a mano) e non si duplica.
                 reusedRelations++;
+                adoptExistingViews(st, rel);
                 logSink.accept("<<extend>> " + rel.fromUcId + " -> " + rel.toUcId + ": su VP esiste gia' con la direzione opposta "
                         + "(tipico di v5.x/v6.0). Non lo modifico: per correggerlo elimina l'extend dal modello VP e rilancia l'analisi.");
                 continue;
             }
             if (present) {
                 reusedRelations++;                                // v6.0: gia' su VP da una generazione precedente
+                adoptExistingViews(st, rel);                      // v7.0: una vista ausiliaria v6 (fuori dal boundary) passa dentro il rettangolo blu
+                if (!include && rel.extensionPoint != null && !rel.extensionPoint.isEmpty()) {
+                    renameExistingExtensionPoint(toModel, rel.extensionPoint);   // v7.0: nome senza il prefisso "Step No. N -"
+                }
                 continue;
             }
-            // La relazione si disegna sul diagramma dell'area del use case di PARTENZA.
-            AreaState st = areas.get(useCaseHomeArea.get(rel.fromUcId));
-            if (rel.include) {
+            if (include) {
                 drawInclude(st, rel, fromModel, toModel);
             } else {
                 drawExtend(st, rel, fromModel, toModel);
@@ -1015,41 +1262,65 @@ public final class UseCaseDiagramGenerator {
         }
     }
 
+    /** Una relazione gia' presente su VP non si ridisegna, ma le viste dei suoi estremi gia' sul diagramma si portano dentro il boundary. */
+    private void adoptExistingViews(AreaState st, PendingRelation rel) {
+        if (st == null || !st.reusedDiagram) {
+            return;
+        }
+        viewOf(st, rel.fromUcId, false);
+        viewOf(st, rel.toUcId, false);
+    }
+
     /**
      * La VIEW di {@code ucId} sul diagramma di {@code st}: la master view se lo use case e' dell'area; altrimenti una
-     * VISTA AUSILIARIA creata sull'{@code IUseCase} ESISTENTE, FUORI dal boundary (non e' parte del sistema di
-     * quest'area: e' un riferimento). Qui NON si chiama mai {@code createUseCase()}.
+     * VISTA AUSILIARIA creata sull'{@code IUseCase} ESISTENTE. v7.0: anche la vista ausiliaria sta DENTRO il rettangolo blu (e' uno
+     * use case del sistema, chiamato da un altro package); fuori restano solo gli attori. Qui NON si chiama mai {@code createUseCase()}.
      */
     private IUseCaseUIModel viewOf(AreaState st, String ucId) {
+        return viewOf(st, ucId, true);
+    }
+
+    /**
+     * @param createIfMissing false = solo ADOZIONE: se il diagramma (riusato) mostra gia' una vista dello use case la si sposta dentro il
+     *                        rettangolo blu, altrimenti non se ne crea una (usato per le relazioni gia' presenti su VP)
+     */
+    private IUseCaseUIModel viewOf(AreaState st, String ucId, boolean createIfMissing) {
         IUseCaseUIModel view = st.useCaseViews.get(ucId);
         if (view != null) {
             return view;
         }
-        IUseCase existing = useCaseElements.get(ucId);           // l'elemento model gia' presente nel DB
-        if (existing == null) {
+        IUseCase existingModel = useCaseElements.get(ucId);      // l'elemento model gia' presente nel DB
+        if (existingModel == null) {
             return null;
         }
         if (st.reusedDiagram) {
             // v6.4 - rilancio di "Analizza": la vista ausiliaria creata dalla generazione precedente c'e' gia' sul diagramma. Si riusa
             // (prima si creava un secondo ovale per ogni use case cross-area ad ogni rilancio).
-            IUseCaseUIModel found = existingView(st, existing, IUseCaseUIModel.class);
+            IUseCaseUIModel found = existingView(st, existingModel, IUseCaseUIModel.class);
             if (found != null) {
                 st.useCaseViews.put(ucId, found);
                 if (!st.ownedViews.contains(found) && !st.auxiliaryViews.contains(found)) {
                     st.auxiliaryViews.add(found);
                 }
+                placeInsideBoundary(st, found, ucId, false);     // v7.0: da "fuori a destra" (v6.x) a dentro il rettangolo blu
+                fitBoundaryToGrid(st);
                 reusedAuxiliaryViews++;
                 return found;
             }
         }
-        view = (IUseCaseUIModel) diagramManager.createDiagramElement(st.diagram, existing);
-        int row = st.auxiliaryViews.size();
-        view.setBounds(auxiliaryX(), BOUNDARY_Y + BOUNDARY_TITLE + row * UC_Y_STEP, UC_W, UC_H);
+        if (!createIfMissing) {
+            return null;
+        }
+        view = (IUseCaseUIModel) diagramManager.createDiagramElement(st.diagram, existingModel);
+        int index = insideCount(st);
+        placeInsideBoundary(st, view, ucId, true);
+        view.setBounds(ownedX(index % UC_COLS), ownedY(index / UC_COLS), UC_W, UC_H);
         st.useCaseViews.put(ucId, view);
         st.auxiliaryViews.add(view);
+        fitBoundaryToGrid(st);
         auxiliaryViews++;
-        logSink.accept("[" + ucId + "] referenziato nel diagramma '" + st.area.label() + "' con una vista ausiliaria "
-                + "(use case dell'area " + useCaseHomeArea.get(ucId) + ", nessun duplicato nel modello).");
+        logSink.accept("[" + ucId + "] chiamato dal diagramma '" + st.area.label() + "': vista dello stesso use case DENTRO il rettangolo "
+                + "blu (use case dell'area " + useCaseHomeArea.get(ucId) + ", nessun duplicato nel modello).");
         return view;
     }
 
@@ -1068,6 +1339,7 @@ public final class UseCaseDiagramGenerator {
         if (connector instanceof IDiagramElement) {
             IDiagramElement connEl = (IDiagramElement) connector;
             st.relationConnectors.add(connEl);
+            st.connectorLinks.add(new ConnectorLink(connEl, (IDiagramElement) baseView, (IDiagramElement) includedView));
             refreshCaption(connEl);
         }
         if (!(connector instanceof IIncludeUIModel)) {
@@ -1097,7 +1369,40 @@ public final class UseCaseDiagramGenerator {
         if (connector instanceof IDiagramElement) {
             IDiagramElement connEl = (IDiagramElement) connector;
             st.relationConnectors.add(connEl);
+            st.connectorLinks.add(new ConnectorLink(connEl, (IDiagramElement) baseView, (IDiagramElement) extensionView));
             refreshCaption(connEl);
+        }
+    }
+
+    /**
+     * v7.0 - Generalizzazione UML: la freccia con triangolo vuoto va dal FIGLIO (concreto) al PADRE (astratto). Nel model VP
+     * {@code IGeneralization} ha {@code from} = padre (supertipo) e {@code to} = figlio (come {@code IExtend}, dove {@code from} e' il
+     * lato della punta). L'orientamento del model non e' verificabile senza VP: se l'edizione non offre {@code createGeneralization}
+     * la freccia non si disegna e resta la sola descrizione testuale (con un avviso nel log).
+     */
+    private void drawGeneralization(AreaState st, PendingRelation rel, IUseCase parentModel, IUseCase childModel) {
+        IUseCaseUIModel parentView = viewOf(st, rel.fromUcId);
+        IUseCaseUIModel childView = viewOf(st, rel.toUcId);
+        if (parentView == null || childView == null) {
+            return;
+        }
+        Object generalization = invokeValue(IModelElementFactory.instance(), "createGeneralization");
+        if (!(generalization instanceof IModelElement)) {
+            if (!generalizationWarned) {
+                generalizationWarned = true;
+                logSink.accept("Generalizzazione " + rel.fromUcId + " -> " + rel.toUcId
+                        + " NON disegnata: createGeneralization() non disponibile in questa edizione di VP.");
+            }
+            return;
+        }
+        try {
+            invokePublic(generalization, "setFrom", parentModel);
+            invokePublic(generalization, "setTo", childModel);
+            diagramManager.createConnector(st.diagram, (IModelElement) generalization,
+                    (IDiagramElement) parentView, (IDiagramElement) childView, null);
+            generalizationsDrawn++;
+        } catch (RuntimeException e) {
+            logSink.accept("Generalizzazione " + rel.fromUcId + " -> " + rel.toUcId + " non disegnata (" + e + ").");
         }
     }
 
@@ -1108,7 +1413,7 @@ public final class UseCaseDiagramGenerator {
      * non c'e' in tutte le edizioni/stub) e, in mancanza, {@code addChild}. Mai due extension point omonimi sullo stesso base.
      */
     private IExtensionPoint extensionPointOn(IUseCase base, String name) {
-        String clean = name.trim();
+        String clean = extensionPointLabel(name);
         String key = base.getId() + "\u0000" + clean.toLowerCase();
         IExtensionPoint known = extensionPoints.get(key);
         if (known != null) {
@@ -1117,6 +1422,7 @@ public final class UseCaseDiagramGenerator {
         IExtensionPoint found = findExtensionPoint(base, clean);
         if (found != null) {
             extensionPoints.put(key, found);
+            renameIfLegacy(found, clean);
             return found;
         }
         IExtensionPoint created = IModelElementFactory.instance().createExtensionPoint();
@@ -1138,7 +1444,49 @@ public final class UseCaseDiagramGenerator {
         return created;
     }
 
-    /** Un extension point omonimo gia' sul base (null se non c'e' o l'API non risponde). */
+    private static final java.util.regex.Pattern STEP_PREFIX = java.util.regex.Pattern.compile(
+            "(?i)^step\\s*(?:no\\.?|n\\.?|nr\\.?|number|#)?\\s*\\d+[a-z]?(?:\\.\\w+)*\\s*[-\u2013\u2014:.]\\s*");
+
+    /**
+     * v7.0 - Come si legge l'extension point dentro l'ovale: "Step No. 6 - View room details" -> "View room details". Il numero del
+     * passo resta nella descrizione dello use case; nel compartimento (spazio ridotto, ovale) allungava ogni riga e faceva traboccare il testo.
+     */
+    static String extensionPointLabel(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        String trimmed = raw.trim();
+        String stripped = STEP_PREFIX.matcher(trimmed).replaceFirst("").trim();
+        return stripped.isEmpty() ? trimmed : stripped;
+    }
+
+    /** Ricorda il nome (pulito) dell'extension point per dimensionare l'ovale dello use case base. */
+    private void registerExtensionPointName(IUseCase base, String rawName) {
+        String label = extensionPointLabel(rawName);
+        if (!label.isEmpty()) {
+            extensionPointNamesOf.computeIfAbsent(base.getId(), k -> new java.util.LinkedHashSet<>()).add(label);
+        }
+    }
+
+    /** Un extension point creato dalle versioni precedenti ("Step No. N - ...") prende il nome pulito, senza crearne un doppione. */
+    private void renameExistingExtensionPoint(IUseCase base, String rawName) {
+        String clean = extensionPointLabel(rawName);
+        IExtensionPoint found = findExtensionPoint(base, clean);
+        if (found != null) {
+            renameIfLegacy(found, clean);
+        }
+    }
+
+    private static void renameIfLegacy(IExtensionPoint point, String clean) {
+        try {
+            String current = point.getName();
+            if (current != null && !current.trim().equals(clean)) {
+                point.setName(clean);
+            }
+        } catch (RuntimeException ignored) { /* resta il nome precedente */ }
+    }
+
+    /** Un extension point omonimo gia' sul base (null se non c'e' o l'API non risponde). Il confronto ignora il prefisso "Step No. N -". */
     private static IExtensionPoint findExtensionPoint(IUseCase base, String name) {
         List<Object> candidates = new ArrayList<>();
         Object array = invokeValue(base, "toExtensionPointArray");
@@ -1156,7 +1504,7 @@ public final class UseCaseDiagramGenerator {
         for (Object o : candidates) {
             if (o instanceof IExtensionPoint) {
                 String n = ((IExtensionPoint) o).getName();
-                if (n != null && n.trim().equalsIgnoreCase(name)) {
+                if (n != null && (n.trim().equalsIgnoreCase(name) || extensionPointLabel(n).equalsIgnoreCase(extensionPointLabel(name)))) {
                     return (IExtensionPoint) o;
                 }
             }
@@ -1169,8 +1517,9 @@ public final class UseCaseDiagramGenerator {
     // ------------------------------------------------------------------
 
     /**
-     * Apre il diagramma, esegue l'auto-layout di VP (senza sovrascrivere il boundary se il layout riesce),
-     * garantisce lo Z-order dei figli dentro il boundary blu e rigenera le caption di attori e relazioni.
+     * Apre il diagramma, ingrandisce gli ovali con extension point, esegue l'auto-layout di VP (senza sovrascrivere il boundary se
+     * il layout riesce), garantisce lo Z-order dei figli dentro il boundary blu, sposta le etichette dei connettori fuori dagli ovali
+     * e rigenera le caption di attori e relazioni.
      *
      * @return nome del meccanismo di layout eseguito, oppure null se nessun layout automatico e' stato eseguito
      */
@@ -1179,9 +1528,16 @@ public final class UseCaseDiagramGenerator {
             diagramManager.openDiagram(st.diagram);
         } catch (RuntimeException ignored) { }
 
+        // v7.0 - prima del layout: ogni ovale e' abbastanza grande per il proprio testo (nome + extension point), cosi' il layout
+        // di VP li distanzia gia' con le dimensioni definitive.
+        enlargeForExtensionPoints(st);
+
         String mode = null;
         if (layoutStyle != LayoutStyle.NONE) {
             mode = runVpLayoutOn(diagramManager, st.diagram, layoutStyle, st.area.label(), logSink);
+        }
+        if (mode == null) {
+            regridInside(st);                                   // nessun layout di VP: la griglia iniziale tiene conto delle nuove dimensioni
         }
 
         // Se il layout di VP e' andato a buon fine, VP ha gia' dimensionato il contenitore ISystemUIModel
@@ -1194,14 +1550,11 @@ public final class UseCaseDiagramGenerator {
             }
         }
 
-        // Z-order esplicito: boundary blu sempre sullo sfondo, ovali UC sempre davanti
+        // Z-order esplicito: boundary blu sempre sullo sfondo, ovali UC (propri e chiamati da altri package) sempre davanti
         sendToBack(st.diagram, st.boundary);
-        for (IUseCaseUIModel ucView : st.ownedViews) {
+        for (IUseCaseUIModel ucView : insideViews(st)) {
             bringToFront(st.diagram, ucView);
         }
-
-        // v6.3 - viste ausiliarie (use case di altre aree) in una colonna ordinata a destra del boundary
-        alignAuxiliaryViews(st);
 
         // Ripristina le etichette di attori e frecce <<include>>/<<extend>> dopo il posizionamento finale
         for (IActorUIModel actorView : st.actorViews.values()) {
@@ -1212,36 +1565,263 @@ public final class UseCaseDiagramGenerator {
         for (IDiagramElement conn : st.relationConnectors) {
             refreshCaption(conn, false);
         }
+        // v7.0 - le etichette <<include>>/<<extend>> non devono coprire il nome di nessuno use case (es. "Search for available rooms")
+        separateCaptionsFromUseCases(st);
         return mode;
     }
 
+    // ------------------------------------------------------------------
+    // v7.0 - Leggibilita': dimensioni degli ovali, griglia di ripiego, etichette dei connettori
+    // ------------------------------------------------------------------
+
+    /** Larghezza media di un carattere dei testi dentro l'ovale (font standard di VP, ~11 px). */
+    private static final double CHAR_PX = 6.6;
+    /** Frazione del riquadro dell'ovale effettivamente utilizzabile per il testo (rettangolo inscritto nell'ellisse). */
+    private static final double INSCRIBED = 0.70;
+    private static final int UC_MAX_W = 400;
+    private static final int LINE_PX = 17;
+
     /**
-     * v6.3 - Dopo l'auto-layout di VP le viste ausiliarie finivano sparse (anche sotto o a sinistra del boundary). Se almeno
-     * una sta a sinistra del bordo destro del boundary, tutte vengono riallineate in UNA colonna a destra del boundary, spaziate
-     * di {@code UC_Y_STEP} a partire dalla riga del titolo. Le coordinate interne del boundary non vengono toccate.
+     * Gli ovali con extension point mostrano il compartimento "extension points" sotto il nome: con la dimensione standard il testo
+     * usciva dall'ellisse (pagine "Search for rooms", "View customer details"...). Altezza e larghezza si calcolano dal testo
+     * (nome + una riga per extension point) diviso la frazione inscritta nell'ellisse.
      */
-    private void alignAuxiliaryViews(AreaState st) {
-        if (st.auxiliaryViews.isEmpty() || st.boundary == null || st.boundary.getWidth() <= 0) {
-            return;
-        }
-        final int right = st.boundary.getX() + st.boundary.getWidth();
-        boolean scattered = false;
-        for (IUseCaseUIModel v : st.auxiliaryViews) {
-            if (v.getX() < right) {
-                scattered = true;
-                break;
+    private void enlargeForExtensionPoints(AreaState st) {
+        for (Map.Entry<String, IUseCaseUIModel> e : st.useCaseViews.entrySet()) {
+            IUseCase model = useCaseElements.get(e.getKey());
+            Set<String> points = model == null ? null : extensionPointNamesOf.get(model.getId());
+            IUseCaseUIModel view = e.getValue();
+            String name = model == null ? "" : String.valueOf(model.getName());
+            int chars = name.length();
+            int lines = 1 + (name.length() > 28 ? 1 : 0);
+            if (points != null && !points.isEmpty()) {
+                lines += 2 + points.size();                       // intestazione + riga vuota/separatore + una riga per punto
+                for (String p : points) {
+                    chars = Math.max(chars, p.length());
+                }
+            }
+            int width = (int) Math.min(UC_MAX_W, Math.max(UC_W, chars * CHAR_PX / INSCRIBED + 24));
+            int height = Math.max(UC_H, (int) (lines * LINE_PX / INSCRIBED) + 16);
+            if (width != view.getWidth() || height != view.getHeight()) {
+                view.setBounds(view.getX(), view.getY(), width, height);
             }
         }
-        if (!scattered) {
+    }
+
+    /**
+     * Griglia iniziale dopo l'ingrandimento degli ovali (usata solo quando non c'e' un auto-layout): larghezza di colonna e altezza di
+     * riga sono quelle del loro ovale piu' grande, cosi' nulla si sovrappone.
+     */
+    private void regridInside(AreaState st) {
+        List<IUseCaseUIModel> views = insideViews(st);
+        if (views.isEmpty()) {
             return;
         }
-        final int x = right + OUTSIDE_GAP;
-        final int y0 = st.boundary.getY() + BOUNDARY_TITLE;
-        int row = 0;
-        for (IUseCaseUIModel v : st.auxiliaryViews) {
-            v.setBounds(x, y0 + row * UC_Y_STEP, v.getWidth(), v.getHeight());
-            row++;
+        int rows = (views.size() + UC_COLS - 1) / UC_COLS;
+        int[] colW = new int[UC_COLS];
+        int[] rowH = new int[rows];
+        for (int i = 0; i < views.size(); i++) {
+            colW[i % UC_COLS] = Math.max(colW[i % UC_COLS], views.get(i).getWidth());
+            rowH[i / UC_COLS] = Math.max(rowH[i / UC_COLS], views.get(i).getHeight());
         }
+        int[] colX = new int[UC_COLS];
+        int x = BOUNDARY_X + BOUNDARY_PAD;
+        for (int c = 0; c < UC_COLS; c++) {
+            colX[c] = x;
+            x += Math.max(colW[c], UC_W) + (UC_COL_STEP - UC_W);
+        }
+        int[] rowY = new int[rows];
+        int y = BOUNDARY_Y + BOUNDARY_TITLE;
+        for (int r = 0; r < rows; r++) {
+            rowY[r] = y;
+            y += Math.max(rowH[r], UC_H) + (UC_Y_STEP - UC_H);
+        }
+        for (int i = 0; i < views.size(); i++) {
+            IUseCaseUIModel v = views.get(i);
+            v.setBounds(colX[i % UC_COLS], rowY[i / UC_COLS], v.getWidth(), v.getHeight());
+        }
+    }
+
+    /**
+     * Sposta le etichette dei connettori (&lt;&lt;include&gt;&gt;, &lt;&lt;extend&gt;&gt;) che coprono un ovale: la caption nasce a meta' del
+     * segmento fra i due centri e, con ovali larghi o vicini, finiva sopra il nome di uno use case. Per ogni caption che si sovrappone
+     * a un ovale si cerca, attorno al punto medio, la posizione libera piu' vicina.
+     *
+     * <p>Best-effort e protetto: le coordinate della caption si usano solo se la lettura e' plausibile (vicina al connettore) e si
+     * verifica che lo spostamento sia stato applicato; se l'edizione di VP non espone l'API si lascia la posizione di VP.
+     */
+    private void separateCaptionsFromUseCases(AreaState st) {
+        if (st.connectorLinks.isEmpty()) {
+            return;
+        }
+        List<IUseCaseUIModel> ovals = insideViews(st);
+        List<int[]> taken = new ArrayList<>();                      // caption gia' collocate (x, y, w, h)
+        for (ConnectorLink link : st.connectorLinks) {
+            Object caption = invokeValue(link.connector, "getCaptionUIModel");
+            int[] box = boundsOf(caption);
+            if (box == null) {
+                if (!captionsWarned) {
+                    captionsWarned = true;
+                    logSink.accept("Etichette dei connettori: questa edizione di VP non espone la posizione delle caption; "
+                            + "restano dove le mette l'auto-layout.");
+                }
+                continue;
+            }
+            int midX = (link.from.getX() + link.from.getWidth() / 2 + link.to.getX() + link.to.getWidth() / 2) / 2;
+            int midY = (link.from.getY() + link.from.getHeight() / 2 + link.to.getY() + link.to.getHeight() / 2) / 2;
+            int distance = Math.abs(box[0] + box[2] / 2 - midX) + Math.abs(box[1] + box[3] / 2 - midY);
+            if (distance > 600) {
+                continue;                                           // coordinate relative o fuori scala: non si interpretano
+            }
+            if (!collides(box, ovals, taken)) {
+                taken.add(box);
+                continue;
+            }
+            int[] free = null;
+            outer:
+            for (int radius = 14; radius <= 180; radius += 14) {
+                for (int[] dir : new int[][]{{0, -1}, {0, 1}, {1, 0}, {-1, 0}, {1, -1}, {-1, -1}, {1, 1}, {-1, 1}}) {
+                    int[] cand = {midX - box[2] / 2 + dir[0] * radius, midY - box[3] / 2 + dir[1] * radius, box[2], box[3]};
+                    if (!collides(cand, ovals, taken)) {
+                        free = cand;
+                        break outer;
+                    }
+                }
+            }
+            if (free == null) {
+                taken.add(box);
+                continue;
+            }
+            if (moveTo(caption, free[0], free[1], box)) {
+                taken.add(free);
+                captionsMoved++;
+            } else {
+                taken.add(box);
+                if (!captionsWarned) {
+                    captionsWarned = true;
+                    logSink.accept("Etichette dei connettori: spostamento non applicato da VP in questa edizione; "
+                            + "restano dove le mette l'auto-layout.");
+                }
+            }
+        }
+    }
+
+    private static boolean collides(int[] box, List<IUseCaseUIModel> ovals, List<int[]> taken) {
+        for (IUseCaseUIModel o : ovals) {
+            if (box[0] < o.getX() + o.getWidth() && box[0] + box[2] > o.getX()
+                    && box[1] < o.getY() + o.getHeight() && box[1] + box[3] > o.getY()) {
+                return true;
+            }
+        }
+        for (int[] t : taken) {
+            if (box[0] < t[0] + t[2] && box[0] + box[2] > t[0] && box[1] < t[1] + t[3] && box[1] + box[3] > t[1]) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** (x, y, w, h) di una caption per reflection; null se non leggibile o priva di dimensioni. */
+    private static int[] boundsOf(Object caption) {
+        if (caption == null) {
+            return null;
+        }
+        Object x = invokeValue(caption, "getX");
+        Object y = invokeValue(caption, "getY");
+        Object w = invokeValue(caption, "getWidth");
+        Object h = invokeValue(caption, "getHeight");
+        if (!(x instanceof Number) || !(y instanceof Number) || !(w instanceof Number) || !(h instanceof Number)) {
+            return null;
+        }
+        int width = ((Number) w).intValue();
+        int height = ((Number) h).intValue();
+        return width <= 0 || height <= 0 ? null : new int[]{((Number) x).intValue(), ((Number) y).intValue(), width, height};
+    }
+
+    /** Sposta la caption e verifica che la nuova posizione sia stata davvero applicata. */
+    private static boolean moveTo(Object caption, int x, int y, int[] before) {
+        try {
+            if (invokePublic(caption, "setBounds", x, y, before[2], before[3]) == InvocationResult.NOT_FOUND) {
+                if (invokePublic(caption, "setX", x) == InvocationResult.NOT_FOUND
+                        || invokePublic(caption, "setY", y) == InvocationResult.NOT_FOUND) {
+                    return false;
+                }
+            }
+        } catch (RuntimeException e) {
+            return false;
+        }
+        int[] after = boundsOf(caption);
+        return after != null && Math.abs(after[0] - x) <= 2 && Math.abs(after[1] - y) <= 2;
+    }
+
+    /**
+     * v7.0 - Rete di sicurezza: mettere la forma di uno use case dentro il rettangolo blu NON deve cambiarne il genitore nel MODEL
+     * (che resta il package dell'area). Se questa edizione di VP lo avesse riassegnato al System Boundary, lo si rimette nel package:
+     * il package e' il raggruppamento logico, il System Boundary e' solo il confine disegnato.
+     */
+    private void settleUseCaseParents() {
+        int moved = 0;
+        for (Map.Entry<String, IUseCase> entry : useCaseElements.entrySet()) {
+            AreaState st = areas.get(useCaseHomeArea.get(entry.getKey()));
+            IUseCase uc = entry.getValue();
+            if (st == null || !(uc.getParent() instanceof ISystem)) {
+                continue;
+            }
+            try {
+                st.pkg.addChild(uc);
+                moved++;
+            } catch (RuntimeException e) {
+                logSink.accept("[" + entry.getKey() + "] non riesco a rimettere lo use case nel package '" + st.area.label() + "' (" + e + ").");
+            }
+        }
+        if (moved > 0) {
+            logSink.accept("VP aveva assegnato " + moved + " use case al System Boundary: riportati nel package dell'area.");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // v7.0 - Pulizia dei System Boundary per-area delle versioni precedenti
+    // ------------------------------------------------------------------
+
+    /**
+     * I System Boundary per-area (v5.1-v6.x) sono sostituiti dall'unico ISystem: gli use case sono gia' stati spostati nel package
+     * (vedi {@link #adoptIntoPackage}); qui si recuperano gli eventuali elementi rimasti dentro e si elimina il contenitore, ma
+     * SOLO se e' vuoto (mai si perde un elemento che l'utente ha aggiunto a mano). Tutto per reflection e in modo non fatale.
+     */
+    private void removeLegacySystems() {
+        int removed = 0;
+        for (Map.Entry<String, ISystem> entry : legacySystems.entrySet()) {
+            ISystem legacy = entry.getValue();
+            AreaState st = areas.get(entry.getKey());
+            try {
+                if (st != null) {
+                    for (Object child : VpModelLookup.childrenOf(legacy)) {
+                        if (child instanceof IUseCase) {
+                            st.pkg.addChild((IUseCase) child);
+                            legacyUseCasesMoved++;
+                        }
+                    }
+                }
+                if (!VpModelLookup.childrenOf(legacy).isEmpty()) {
+                    logSink.accept("System Boundary precedente '" + legacy.getName() + "' NON rimosso: contiene ancora elementi "
+                            + "non gestiti dal plugin (eliminalo a mano se non serve).");
+                    continue;
+                }
+                if (invokePublic(legacy, "delete") != InvocationResult.NOT_FOUND) {
+                    removed++;
+                } else {
+                    logSink.accept("System Boundary precedente '" + legacy.getName() + "' (vuoto) da eliminare a mano: "
+                            + "questa edizione di VP non espone delete().");
+                }
+            } catch (RuntimeException e) {
+                logSink.accept("System Boundary precedente '" + legacy.getName() + "': pulizia non riuscita (" + e + ").");
+            }
+        }
+        if (!legacySystems.isEmpty()) {
+            logSink.accept("Migrazione da una versione precedente: " + legacyUseCasesMoved + " use case spostati dal System Boundary "
+                    + "per-area al package, " + removed + "/" + legacySystems.size() + " System Boundary per-area rimossi.");
+        }
+        legacySystems.clear();
     }
 
     /**
@@ -1293,15 +1873,17 @@ public final class UseCaseDiagramGenerator {
             opt = invokeValue(dm, "createHierarchicLayoutOption");
         }
         if (opt != null) {
-            invokePublic(opt, "setMinimumConnectorDistance", 20);
-            invokePublic(opt, "setMinimumLayerDistance", 50);
-            invokePublic(opt, "setMinimumShapeDistance", 40);
+            // v7.0 - piu' aria fra livelli e forme: l'etichetta <<include>>/<<extend>> sta a meta' del connettore e deve cadere nello spazio vuoto
+            invokePublic(opt, "setMinimumConnectorDistance", 24);
+            invokePublic(opt, "setMinimumLayerDistance", 90);
+            invokePublic(opt, "setMinimumShapeDistance", 50);
         }
         return opt;
     }
 
     private static boolean hasBrokenGeometry(AreaState st) {
-        if (st.ownedViews.isEmpty()) {
+        List<IUseCaseUIModel> inside = insideViews(st);
+        if (inside.isEmpty()) {
             return false;
         }
         int bx = st.boundary.getX();
@@ -1311,19 +1893,14 @@ public final class UseCaseDiagramGenerator {
         if (bw <= 0 || bh <= 0) {
             return true;
         }
-        for (IUseCaseUIModel v : st.ownedViews) {
+        for (IUseCaseUIModel v : inside) {                 // v7.0: TUTTI gli ovali (anche quelli chiamati da altri package) dentro il blu
             if (v.getX() < bx || v.getY() < by
                     || v.getX() + v.getWidth() > bx + bw
                     || v.getY() + v.getHeight() > by + bh) {
                 return true;
             }
         }
-        for (IActorUIModel a : st.actorViews.values()) {
-            if (overlaps(a, bx, by, bw, bh)) {
-                return true;
-            }
-        }
-        for (IUseCaseUIModel a : st.auxiliaryViews) {
+        for (IActorUIModel a : st.actorViews.values()) {   // gli attori restano FUORI
             if (overlaps(a, bx, by, bw, bh)) {
                 return true;
             }
@@ -1332,50 +1909,40 @@ public final class UseCaseDiagramGenerator {
     }
 
     private void enforceBoundary(AreaState st) {
-        if (st.ownedViews.isEmpty()) {
+        List<IUseCaseUIModel> inside = insideViews(st);
+        if (inside.isEmpty()) {
             return;
         }
-        int n = st.ownedViews.size();
-        int[] xs = new int[n];
-        int[] ys = new int[n];
-        int[] ws = new int[n];
-        int[] hs = new int[n];
         int minX = Integer.MAX_VALUE;
         int minY = Integer.MAX_VALUE;
         int maxX = Integer.MIN_VALUE;
         int maxY = Integer.MIN_VALUE;
-        for (int i = 0; i < n; i++) {
-            IUseCaseUIModel v = st.ownedViews.get(i);
-            xs[i] = v.getX();
-            ys[i] = v.getY();
-            ws[i] = v.getWidth();
-            hs[i] = v.getHeight();
-            minX = Math.min(minX, xs[i]);
-            minY = Math.min(minY, ys[i]);
-            maxX = Math.max(maxX, xs[i] + ws[i]);
-            maxY = Math.max(maxY, ys[i] + hs[i]);
+        for (IUseCaseUIModel v : inside) {
+            minX = Math.min(minX, v.getX());
+            minY = Math.min(minY, v.getY());
+            maxX = Math.max(maxX, v.getX() + v.getWidth());
+            maxY = Math.max(maxY, v.getY() + v.getHeight());
         }
         int bx = minX - BOUNDARY_PAD;
         int by = minY - BOUNDARY_TITLE;
         int bw = (maxX - minX) + 2 * BOUNDARY_PAD;
         int bh = (maxY - minY) + BOUNDARY_TITLE + BOUNDARY_PAD;
+        int[] xs = new int[inside.size()];
+        int[] ys = new int[inside.size()];
+        for (int i = 0; i < inside.size(); i++) {
+            xs[i] = inside.get(i).getX();
+            ys[i] = inside.get(i).getY();
+        }
         st.boundary.setBounds(bx, by, bw, bh);
-
-        for (int i = 0; i < n; i++) {
-            IUseCaseUIModel v = st.ownedViews.get(i);
+        for (int i = 0; i < inside.size(); i++) {         // setBounds del contenitore puo' trascinare i figli: si riportano dove erano
+            IUseCaseUIModel v = inside.get(i);
             if (v.getX() != xs[i] || v.getY() != ys[i]) {
-                v.setBounds(xs[i], ys[i], ws[i], hs[i]);
+                v.setBounds(xs[i], ys[i], v.getWidth(), v.getHeight());
             }
         }
-
         for (IActorUIModel a : st.actorViews.values()) {
             if (overlaps(a, bx, by, bw, bh)) {
                 a.setBounds(bx - OUTSIDE_GAP - a.getWidth(), a.getY(), a.getWidth(), a.getHeight());
-            }
-        }
-        for (IUseCaseUIModel a : st.auxiliaryViews) {
-            if (overlaps(a, bx, by, bw, bh)) {
-                a.setBounds(bx + bw + OUTSIDE_GAP, a.getY(), a.getWidth(), a.getHeight());
             }
         }
     }

@@ -50,6 +50,19 @@ public final class CosmicJsonModel {
     public String projectName;
 
     /**
+     * v7.0 - Nome dell'INTERO software (es. "Albergate"): e' il nome dell'UNICO {@code ISystem} del progetto VP. Se il documento
+     * non lo dichiara coincide con {@link #projectName}. Le aree funzionali NON sono mai sistemi: sono solo {@code IPackage}.
+     */
+    public String systemName;
+
+    /**
+     * v7.0 - IModelElement.getId() dell'UNICO {@code ISystem} (System Boundary) del progetto, creato al root del modello e
+     * riusato dal rettangolo blu di OGNI diagramma di package (null finche' non generato). Sostituisce i vecchi
+     * {@code FunctionalArea.vpSystemId} (un sistema per area, errore concettuale: il software e' uno solo).
+     */
+    public String vpSystemId;
+
+    /**
      * true se questo modello e' stato letto da un file di persistenza precedente alla v5.0 (schema 1-2, liste piatte)
      * e raggruppato in aree in base al sottosistema. Non viene salvato: serve solo a segnalarlo all'utente.
      */
@@ -96,6 +109,23 @@ public final class CosmicJsonModel {
             if (vpContainerId.equals(a.vpSystemId) || vpContainerId.equals(a.vpPackageId)) return a;
         }
         return null;
+    }
+
+    /** v7.0 - Nome dell'unico System Boundary: nome del software, altrimenti nome del progetto, altrimenti "System". */
+    public String systemLabel() {
+        if (!blank(systemName)) return systemName.trim();
+        if (!blank(projectName)) return projectName.trim();
+        return "System";
+    }
+
+    /** v7.0 - I "genitori" di generalizzazione di {@code uc}: gli use case che lo elencano in {@code generalizesIds} (di cui {@code uc} e' figlio). */
+    public List<UseCase> generalizationParentsOf(UseCase uc) {
+        List<UseCase> out = new ArrayList<>();
+        if (uc == null) return out;
+        for (UseCase other : allUseCases()) {
+            if (other != uc && other.generalizesIds.contains(uc.id)) out.add(other);
+        }
+        return out;
     }
 
     /**
@@ -251,6 +281,7 @@ public final class CosmicJsonModel {
         uc.areaId = null;
         for (UseCase other : allUseCases()) {
             other.includesIds.remove(uc.id);
+            other.generalizesIds.remove(uc.id);
             other.extendsList.removeIf(e -> uc.id.equals(e.targetId));
         }
         return true;
@@ -297,7 +328,11 @@ public final class CosmicJsonModel {
         public String subsystem;
         /** IModelElement.getId() dell'{@code IPackage} creato su VP per quest'area (null finche' non generato). */
         public String vpPackageId;
-        /** v5.1 - IModelElement.getId() dell'{@code ISystem} (System Boundary) dell'area: genitore degli use case (null finche' non generato). */
+        /**
+         * v5.1 (LEGACY dalla v7.0) - IModelElement.getId() dell'{@code ISystem} PER-AREA che le versioni precedenti creavano dentro ogni
+         * package. Dalla v7.0 il sistema e' UNO SOLO ({@link CosmicJsonModel#vpSystemId}): questo campo viene solo LETTO dai file di
+         * persistenza vecchi, per poter ripulire i System Boundary superflui, e non viene piu' scritto con nuovi valori.
+         */
         public String vpSystemId;
         /** IDiagramUIModel.getId() del diagramma use case dell'area (null finche' non generato). */
         public String diagramId;
@@ -393,6 +428,34 @@ public final class CosmicJsonModel {
         /** Relazioni <<extend>> in cui QUESTO UC e' l'estensione: la freccia va da questo UC a {@code targetId} (UC base). */
         public List<ExtendRelation> extendsList = new ArrayList<>();
 
+        /**
+         * v7.0 - GENERALIZZAZIONE ("Generalization of" del documento): id degli use case che SPECIALIZZANO questo (i figli). Se non e'
+         * vuota lo use case e' implicitamente astratto. La freccia UML va dal figlio al genitore.
+         */
+        public List<String> generalizesIds = new ArrayList<>();
+
+        /**
+         * v7.0 - true se lo use case e' ASTRATTO (non istanziabile): non e' un processo funzionale, quindi NON ha CFP, NON ha Functional
+         * Process e NON riceve stereotipi {@code <<CFP:N>>}; i suoi requisiti (attori, include, extend, scenario) si propagano ai figli
+         * concreti, che sono gli unici a essere misurati.
+         */
+        public boolean abstractUc;
+
+        /**
+         * v7.0 - true se lo use case e' un FRAMMENTO incluso NON autonomo (caso A: es. "Select customer", che esiste solo dentro lo scenario
+         * del chiamante). Non e' un processo funzionale a se': i suoi passi vengono SOSTITUITI nello scenario di ogni use case che lo
+         * include e misurati li', quindi non ha CFP propri ne' stereotipo {@code <<CFP:N>>}.
+         */
+        public boolean fragment;
+
+        /** v7.0 - Id dei frammenti (caso A) i cui passi sono stati sostituiti nello scenario di QUESTO use case al punto di include. */
+        public List<String> inlinedFragmentIds = new ArrayList<>();
+
+        /** v7.0 - Entry Condition dichiarata dal documento (serve a riconoscere i frammenti non autonomi). */
+        public String entryCondition;
+        /** v7.0 - Note di misura generate dal plugin (Entry ricostruita, processi fusi, frammento incluso, passi ereditati...). */
+        public List<String> notes = new ArrayList<>();
+
         // Mappatura verso i Processi Funzionali COSMIC (1..N per UseCase)
         public List<FunctionalProcess> functionalProcesses = new ArrayList<>();
 
@@ -415,6 +478,19 @@ public final class CosmicJsonModel {
 
         /** Area che contiene lo use case (mantenuto da {@link FunctionalArea#addUseCase}); non serializzato. */
         public String areaId;
+
+        /**
+         * v7.0 - true se lo use case e' un vero processo funzionale COSMIC misurabile: non e' astratto e non e' un frammento incluso.
+         * E' l'UNICA condizione che abilita CFP, violazioni e stereotipi {@code <<CFP:N>>} (mai piu' {@code <<CFP:0>>} sugli altri).
+         */
+        public boolean isMeasurable() {
+            return !abstractUc && !fragment;
+        }
+
+        /** true se ha figli di generalizzazione (quindi e' un genitore, astratto o no). */
+        public boolean isGeneralizationParent() {
+            return generalizesIds != null && !generalizesIds.isEmpty();
+        }
     }
 
     public static final class FunctionalProcess {
@@ -439,5 +515,11 @@ public final class CosmicJsonModel {
         public boolean unmeasured;
         /** true se l'utente ha modificato a mano questa riga (human-in-the-loop). */
         public boolean manuallyEdited;
+
+        /**
+         * v7.0 - Id dello use case di origine se il passo e' stato SOSTITUITO qui da un frammento incluso non autonomo (caso A) o
+         * EREDITATO da un use case astratto; null per i passi propri dello use case.
+         */
+        public String inlinedFrom;
     }
 }

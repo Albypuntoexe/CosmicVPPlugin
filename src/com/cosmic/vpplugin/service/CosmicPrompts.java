@@ -1,16 +1,26 @@
 package com.cosmic.vpplugin.service;
 
 /**
- * Prompt del metodo CosMet (De Vito et al.) - FILE GENERATO AUTOMATICAMENTE da {@code prompt.py}
- * del professore tramite uno script che estrae le costanti con {@code ast.literal_eval}.
- * I testi qui sotto sono quindi IDENTICI carattere per carattere all'originale Python
- * (i caratteri non-ASCII, es. le virgolette tipografiche, sono scritti come escape unicode).
- * NON modificare a mano {@link #SYSTEM_SPLIT_UC} e {@link #SYSTEM_COSMIC_MEASURE}: se il professore
- * aggiorna prompt.py, rigenerare questo file.
+ * Prompt del metodo CosMet (De Vito et al.) e prompt v7.0 per il modello locale (gpt-oss 20B).
  *
- * Mapping con functions.py:
+ * <h3>Provenienza</h3>
+ * {@link #SYSTEM_SPLIT_UC} e {@link #SYSTEM_COSMIC_MEASURE} sono generati automaticamente da {@code prompt.py} del professore tramite uno
+ * script che estrae le costanti con {@code ast.literal_eval}: i testi sono IDENTICI carattere per carattere all'originale Python (i
+ * caratteri non-ASCII, es. le virgolette tipografiche, sono scritti come escape unicode). NON vanno modificati a mano: se il professore
+ * aggiorna prompt.py, rigenerare quelle due costanti. Restano nel file come riferimento (Step 1 / Step 2 del metodo CosMet).
+ *
+ * <h3>Prompt v7.0 realmente usati dalla pipeline</h3>
+ * <ul>
+ *   <li>{@link #SYSTEM_SEGMENT_FP} (Step 1b): trova i TRIGGERING EVENT di uno use case, cioe' dove inizia ciascun processo funzionale.
+ *       Un use case puo' avere piu' FP (non piu' la relazione 1:1); la proposta e' validata dal codice Java.</li>
+ *   <li>{@link #SYSTEM_MICRO_MEASURE_V7} (Step 2, una frase per chiamata): procedura decisionale numerata per un modello da 20B, con
+ *       regole esplicite per click, form vuote, righe "Include" e messaggi. Sostituisce l'invio dei few-shot del professore, il cui
+ *       quarto esempio ("Search for ships") metteva sei triggering event in un solo processo.</li>
+ * </ul>
+ *
+ * Mapping con functions.py (metodo originale):
  *   split_sentences()  ->  SYSTEM_SPLIT_UC  +  {@link #userSplit(String)}                (Step 1)
- *   cosmic_analyze()   ->  SYSTEM_COSMIC_MEASURE (+ addendum JSON) + {@link #userMeasure} (Step 2)
+ *   cosmic_analyze()   ->  SYSTEM_COSMIC_MEASURE (+ addendum JSON) + {@link #userMeasure} (Step 2; nella v7.0 non e' piu' inviato: resta per provenienza)
  */
 public final class CosmicPrompts {
 
@@ -615,41 +625,243 @@ public final class CosmicPrompts {
     // ---------------------------------------------------------------- MICRO-LOOP (v4.0): UNA frase per chiamata
 
     /**
-     * v4.0 - Addendum dello Step 2 per il Micro-Loop. Gli esempi few-shot del professore (SYSTEM_COSMIC_MEASURE)
-     * restano INTATTI: questa sezione cambia solo il COMPITO (una frase sola invece dell'intero processo) e il
-     * formato di risposta (un oggetto JSON piccolo). L'LLM non puo' piu' "riassumere" perche' deve rispondere
-     * su una sola frase; l'intero scenario e' presente solo come CONTESTO (serve a capire, ad esempio, che il
-     * click iniziale e' l'Entry del processo e che l'errore e' un messaggio gia' contato).
+     * v7.0 - Prompt di sistema della misura PER FRASE (micro-loop), riscritto per un modello da 20B (il precedente, scritto per un
+     * modello da 200B, concatenava i few-shot del professore con un addendum che definiva l'Exit come "displays, shows, lists..." e
+     * faceva misurare come Exit una form vuota). Differenze volute:
+     * <ul>
+     *   <li>una PROCEDURA DECISIONALE numerata (si applica la prima regola che calza) invece di regole sparse negli esempi:
+     *       un modello piccolo segue meglio un algoritmo che una somiglianza con esempi lunghi;</li>
+     *   <li>la regola del "click": e' l'Entry del processo solo se identifica QUALE elemento/comando e nessun passo successivo fa
+     *       inserire dati; se apre soltanto una form in cui i dati si inseriscono dopo, non e' un data movement (Add Professor);</li>
+     *   <li>form vuote, con campi da compilare, liste statiche, richieste di conferma = nessun data movement; form con dati
+     *       letti dal DB = Exit;</li>
+     *   <li>le righe "Include UC-..." non hanno data movement (lo use case incluso si misura per conto suo);</li>
+     *   <li>esempi brevi tratti da Albergate e dagli esempi del professore, ciascuno con la regola che applica;</li>
+     *   <li>nessuna frase "a campione": la procedura e' identica per ogni frase, il contesto serve solo a decidere i click.</li>
+     * </ul>
+     * I few-shot originali del professore restano in {@link #SYSTEM_COSMIC_MEASURE} (provenienza), ma NON sono piu' inviati: il
+     * quarto esempio ("Search for ships") mette sei triggering event in un solo processo, cioe' insegnava all'LLM la regola sbagliata
+     * (un use case = un FP).
      */
-    public static final String MICRO_MEASURE_ADDENDUM =
-            "\n\n###\n\n" +
-            "TASK AND OUTPUT FORMAT (this section overrides ONLY the task and the output format shown in the examples above):\n" +
-            "You will receive the complete numbered scenario of ONE functional process, but ONLY AS CONTEXT. One line of the scenario is marked " +
-            "with '>>>' and repeated as TARGET SENTENCE. Measure ONLY the target sentence: do NOT measure, summarize or mention any other sentence. " +
-            "Apply EXACTLY the same measurement rules, the same Data Movement identification and the same reasoning shown in the examples above.\n" +
-            "Quick reminder of the rules used in the examples (they are not new rules):\n" +
-            "- Entry (E): the functional user (a person or an external system) gives data to the system: enters or fills in data, selects/presses a button " +
-            "\"relating to\" a specific item of interest (the identifier of the item enters), replies with data, a timer/event arrives with data.\n" +
-            "- Exit (X): the system gives data to a functional user (displays, shows, lists, prints, sends a request or a command to another system). " +
-            "Error, warning and confirmation messages are Exit with DG \"Messages\" and OOI \"Message\" (they are counted only once per functional process by the application).\n" +
-            "- Read (R): the system retrieves data from persistent storage (searches, reads, looks up, checks whether something already exists or is occupied).\n" +
-            "- Write (W): the system creates, updates, deletes or stores data in persistent storage.\n" +
-            "- No data movement: navigation or clicks that carry no data (selecting a menu sub-option, pressing Save/Cancel/Continue), validations of data already " +
-            "entered (formats, lengths, ranges), browsing, flow control (\"The flow of events ends/resumes ...\").\n" +
-            "The scenario has already been split into atomic sentences: the target sentence has AT MOST ONE data movement.\n" +
-            "Return ONLY one valid JSON object (no markdown fences, no comments, no explanation) with exactly this structure:\n" +
-            "{\n" +
-            "  \"functionalUser\": \"<the FU of the data movement, or null>\",\n" +
-            "  \"dataMovementType\": \"<E | X | R | W, or null when the target sentence has \\\"No data movement\\\">\",\n" +
-            "  \"dataGroup\": \"<DG or null>\",\n" +
-            "  \"objectOfInterest\": \"<OOI or null>\"\n" +
-            "}\n" +
-            "E = Entry, X = Exit, R = Read, W = Write. Use null (not a string) for fields that do not apply. Use double quotes only and no trailing commas.\n";
+    public static final String SYSTEM_MICRO_MEASURE_V7 =
+            "You are an expert COSMIC (ISO/IEC 19761) functional size measurer. You measure ONE sentence at a time.\n" +
+            "\n" +
+            "WHAT YOU RECEIVE\n" +
+            "- \"FP <name>\": the numbered steps of ONE functional process (one triggering event), written as \"number<TAB>actor<TAB>sentence\". They are CONTEXT only.\n" +
+            "- One step is marked with \">>>\" and repeated as TARGET SENTENCE. Measure ONLY the target sentence. Never measure, summarize or mention the other sentences.\n" +
+            "\n" +
+            "WHAT YOU RETURN\n" +
+            "Exactly one JSON object and nothing else (no markdown fences, no comments, no text before or after):\n" +
+            "{\"functionalUser\": \"<who gives the data, or null>\", \"dataMovementType\": \"E\" | \"X\" | \"R\" | \"W\" | null, \"dataGroup\": \"<data group or null>\", \"objectOfInterest\": \"<object of interest or null>\"}\n" +
+            "E = Entry, X = Exit, R = Read, W = Write. Use null (not a string) when the sentence has NO data movement. A sentence has AT MOST ONE data movement. If several actors are listed, use the first one as functionalUser.\n" +
+            "\n" +
+            "THE FOUR DATA MOVEMENTS\n" +
+            "- ENTRY (E): data crosses the boundary from a functional user (a person, a device, another system, a timer) INTO the software. The user types, fills in, enters, uploads, submits or selects data values; an external system, a device or a timer sends data, a command or an event.\n" +
+            "- EXIT (X): data crosses the boundary from the software TO a functional user: the system shows, lists, displays, prints or sends data that it has retrieved or computed (search results, the details of an item, totals, a list), or sends a command to another system.\n" +
+            "- READ (R): the software retrieves data from persistent storage: it searches, reads, looks up, or checks whether something already exists / is available / is occupied in a file or table.\n" +
+            "- WRITE (W): the software stores, creates, inserts, updates, saves, records, changes or deletes data in persistent storage.\n" +
+            "Data group (DG) = the set of attributes that is moved (e.g. \"Customer details\", \"Room code\"). Object of interest (OOI) = the thing the data is about (e.g. \"Customer\", \"Room\"). Use the same names for the same thing everywhere in the process.\n" +
+            "\n" +
+            "DECISION PROCEDURE - read the target sentence and apply the FIRST rule that fits:\n" +
+            "1. The sentence only says \"Include UC-...\" (another use case is included) -> null. That use case is measured on its own.\n" +
+            "2. Flow control and navigation -> null: \"The flow of events ends / resumes at step ...\", the user closes, cancels, undoes, does not confirm, chooses \"no\", browses or scrolls the results, or presses a button that carries no new data (Save, Search, Confirm, Continue, Close, Cancel) after the data was already entered.\n" +
+            "3. The system only CHECKS or VALIDATES data the user has already entered (format, length, range, mandatory fields, \"is valid\", \"is correct\") -> null. If the check looks something up in storage (\"checks that the fiscal code does not already exist in persistent storage\", \"checks if the room is occupied\") -> Read.\n" +
+            "4. Error, warning or confirmation message shown by the system (\"The system shows a confirmation message\", \"an error message stating ...\", \"a system error message\") -> X with dataGroup \"Messages\" and objectOfInterest \"Message\". (The application counts the messages of a process only once.)\n" +
+            "5. The system asks the user to confirm, or shows a message asking for confirmation -> null.\n" +
+            "6. The system shows a form, page or screen WITHOUT data coming from storage -> null. This covers a blank or empty form, a formatted screen to insert data, a form with editable fields or filters to be filled in, static drop-down lists, buttons and labels. Showing a form or page that contains data retrieved from storage (a list, the details of an item, a reservation) -> X.\n" +
+            "7. The user supplies data (types, fills in, enters, modifies, selects values) -> E. A timer tick, or a command/signal/reply sent by an external system or device -> E.\n" +
+            "8. The user presses, clicks or selects something:\n" +
+            "   - if it only opens a screen, a menu, a sub-option, a link or a form where data will be entered in a LATER step of the same process (\"selects the sub-option Rooms\", \"clicks the 'New customer' button\", \"selects the 'Book a room' link\", \"clicks 'Edit customer details'\", \"clicks 'Add guest'\") -> null;\n" +
+            "   - if it identifies WHICH item or WHAT command the process must work on and no later step of the process lets the user enter data (\"clicks 'Cancel' for the given reservation ID\", \"presses 'Delete' relating to the Professor of his interest\", \"clicks the 'Checkout' button regarding the given reservation\", \"clicks the 'Search Availability' button\", \"clicks 'View customer details' relating to the customer of his interest\") -> E, with dataGroup = the identifier or the command (e.g. \"Reservation ID\") and objectOfInterest = the item.\n" +
+            "   To decide, look at the LATER numbered steps: if a later step lets the same user fill in, enter, modify or select data values, the click is null; otherwise it is the Entry.\n" +
+            "9. The system searches, reads, retrieves, looks up -> R.\n" +
+            "10. The system stores, saves, records, creates, updates, changes or deletes -> W.\n" +
+            "11. The system displays, lists, shows, prints, sends or returns data -> X.\n" +
+            "12. Anything else -> null.\n" +
+            "\n" +
+            "EXAMPLES (the numbered steps are the context; then the answer for each step, one JSON object per step)\n" +
+            "\n" +
+            "Example 1 - FP \"Search for rooms\"\n" +
+            "1\tHotel manager\tThe hotel manager selects the sub-option \"Rooms\"\n" +
+            "2\tSystem\tThe system shows a form to search rooms by code\n" +
+            "3\tHotel manager\tThe user optionally fills in the room code to filter the results.\n" +
+            "4\tHotel manager\tThe user executes the search.\n" +
+            "5\tSystem\tThe system searches for rooms that meet the search criteria\n" +
+            "6\tSystem\tThe system displays the list of rooms that meet the search criteria\n" +
+            "7\tHotel manager\tThe Hotel Manager browses the results.\n" +
+            "Exceptions\n" +
+            "8\tSystem\tThe system shows an error message stating that no results match the search criteria.\n" +
+            "Answers:\n" +
+            "1 -> {\"functionalUser\": null, \"dataMovementType\": null, \"dataGroup\": null, \"objectOfInterest\": null}   (rule 8: it only opens the search form; data is entered in step 3)\n" +
+            "2 -> {\"functionalUser\": null, \"dataMovementType\": null, \"dataGroup\": null, \"objectOfInterest\": null}   (rule 6: empty search form)\n" +
+            "3 -> {\"functionalUser\": \"Hotel manager\", \"dataMovementType\": \"E\", \"dataGroup\": \"Room code\", \"objectOfInterest\": \"Room\"}\n" +
+            "4 -> {\"functionalUser\": null, \"dataMovementType\": null, \"dataGroup\": null, \"objectOfInterest\": null}   (rule 2)\n" +
+            "5 -> {\"functionalUser\": null, \"dataMovementType\": \"R\", \"dataGroup\": \"Room details\", \"objectOfInterest\": \"Room\"}\n" +
+            "6 -> {\"functionalUser\": null, \"dataMovementType\": \"X\", \"dataGroup\": \"Room details\", \"objectOfInterest\": \"Room\"}\n" +
+            "7 -> {\"functionalUser\": null, \"dataMovementType\": null, \"dataGroup\": null, \"objectOfInterest\": null}   (rule 2)\n" +
+            "8 -> {\"functionalUser\": null, \"dataMovementType\": \"X\", \"dataGroup\": \"Messages\", \"objectOfInterest\": \"Message\"}\n" +
+            "\n" +
+            "Example 2 - FP \"Cancel reservation\"\n" +
+            "1\tHotel manager, Operator\tThe user clicks the \"Cancel\" button for the given reservation ID\n" +
+            "2\tSystem\tThe system asks the user to confirm\n" +
+            "3\tHotel manager, Operator\tThe user confirms the operation\n" +
+            "4\tSystem\tThe system removes the Requested Services, the Children's Ages, and the Booked Rooms and deletes the Reservation header with the given reservation ID.\n" +
+            "5\tSystem\tThe system shows a confirmation message.\n" +
+            "Alternative flow no. 1\n" +
+            "3.a1\tHotel manager, Operator\tThe user does not confirm the operation. The flow of events ends.\n" +
+            "Answers:\n" +
+            "1 -> {\"functionalUser\": \"Hotel manager\", \"dataMovementType\": \"E\", \"dataGroup\": \"Reservation ID\", \"objectOfInterest\": \"Reservation\"}   (rule 8: it identifies the reservation; the only later user step is a confirmation click)\n" +
+            "2 -> {\"functionalUser\": null, \"dataMovementType\": null, \"dataGroup\": null, \"objectOfInterest\": null}   (rule 5)\n" +
+            "3 -> {\"functionalUser\": null, \"dataMovementType\": null, \"dataGroup\": null, \"objectOfInterest\": null}   (rule 2)\n" +
+            "4 -> {\"functionalUser\": null, \"dataMovementType\": \"W\", \"dataGroup\": \"Reservation details\", \"objectOfInterest\": \"Reservation\"}\n" +
+            "5 -> {\"functionalUser\": null, \"dataMovementType\": \"X\", \"dataGroup\": \"Messages\", \"objectOfInterest\": \"Message\"}\n" +
+            "3.a1 -> {\"functionalUser\": null, \"dataMovementType\": null, \"dataGroup\": null, \"objectOfInterest\": null}\n" +
+            "\n" +
+            "Example 3 - FP \"Edit customer details\"\n" +
+            "1\tHotel manager, Operator\tThe user clicks the sub-option \"Edit customer details\"\n" +
+            "2\tSystem\tThe system shows a form with the following editable fields: surname, name, date of birth, fiscal code, address, city, and notes.\n" +
+            "3\tHotel manager, Operator\tThe user modifies the fields of his interest and presses the Save button.\n" +
+            "4\tSystem\tThe system records the new customer details.\n" +
+            "5\tSystem\tThe system shows a confirmation message.\n" +
+            "Answers:\n" +
+            "1 -> {\"functionalUser\": null, \"dataMovementType\": null, \"dataGroup\": null, \"objectOfInterest\": null}   (rule 8: it only opens the form; data is entered in step 3)\n" +
+            "2 -> {\"functionalUser\": null, \"dataMovementType\": null, \"dataGroup\": null, \"objectOfInterest\": null}   (rule 6: form with editable fields)\n" +
+            "3 -> {\"functionalUser\": \"Hotel manager\", \"dataMovementType\": \"E\", \"dataGroup\": \"Customer details\", \"objectOfInterest\": \"Customer\"}\n" +
+            "4 -> {\"functionalUser\": null, \"dataMovementType\": \"W\", \"dataGroup\": \"Customer details\", \"objectOfInterest\": \"Customer\"}\n" +
+            "5 -> {\"functionalUser\": null, \"dataMovementType\": \"X\", \"dataGroup\": \"Messages\", \"objectOfInterest\": \"Message\"}\n" +
+            "\n" +
+            "Example 4 - FP \"Reservation details\"\n" +
+            "1\tOperator\tThe user presses \"Reservation\" relating to the reservation details of his interest.\n" +
+            "2\tSystem\tThe system searches for supplements in Configured season file.\n" +
+            "3\tSystem\tThe system lists the reservation details.\n" +
+            "4\tSystem\tThe system shows a blank formatted screen to insert the customer's details.\n" +
+            "Answers:\n" +
+            "1 -> {\"functionalUser\": \"Operator\", \"dataMovementType\": \"E\", \"dataGroup\": \"Reservation details\", \"objectOfInterest\": \"Reservation\"}   (rule 8: it identifies the reservation and no later user step enters data)\n" +
+            "2 -> {\"functionalUser\": null, \"dataMovementType\": \"R\", \"dataGroup\": \"Supplements\", \"objectOfInterest\": \"Season configuration\"}\n" +
+            "3 -> {\"functionalUser\": null, \"dataMovementType\": \"X\", \"dataGroup\": \"Reservation details\", \"objectOfInterest\": \"Reservation\"}\n" +
+            "4 -> {\"functionalUser\": null, \"dataMovementType\": null, \"dataGroup\": null, \"objectOfInterest\": null}   (rule 6: blank screen)\n" +
+            "\n" +
+            "Example 5 - FP \"Add room guest\"\n" +
+            "1\tHotel manager\tThe user clicks \"Add guest\"\n" +
+            "2\tHotel manager\tInclude UC-GES-03.1 (search for the customer's personal information)\n" +
+            "3\tHotel manager\tInclude UC-PRE-02.1 (select the customer from the list)\n" +
+            "4\tHotel manager\tThe user optionally enters new values for the customer's details and selects the room to assign to the customer.\n" +
+            "5\tSystem\tThe system asks the user to confirm\n" +
+            "6\tHotel manager\tThe user confirms the assignment\n" +
+            "Answers:\n" +
+            "1 -> {\"functionalUser\": null, \"dataMovementType\": null, \"dataGroup\": null, \"objectOfInterest\": null}   (rule 8: it only opens the operation; data is entered in step 4)\n" +
+            "2 -> {\"functionalUser\": null, \"dataMovementType\": null, \"dataGroup\": null, \"objectOfInterest\": null}   (rule 1)\n" +
+            "3 -> {\"functionalUser\": null, \"dataMovementType\": null, \"dataGroup\": null, \"objectOfInterest\": null}   (rule 1)\n" +
+            "4 -> {\"functionalUser\": \"Hotel manager\", \"dataMovementType\": \"E\", \"dataGroup\": \"Customer details and room\", \"objectOfInterest\": \"Customer\"}\n" +
+            "5 -> {\"functionalUser\": null, \"dataMovementType\": null, \"dataGroup\": null, \"objectOfInterest\": null}   (rule 5)\n" +
+            "6 -> {\"functionalUser\": null, \"dataMovementType\": null, \"dataGroup\": null, \"objectOfInterest\": null}   (rule 2)\n" +
+            "\n" +
+            "Example 6 - FP \"Activate processes\" (functional users that are not people)\n" +
+            "1\tBG Process\tThe BG process sends the run command to the system.\n" +
+            "2\tSystem\tThe system responds sending the \"stop\" command to the OS Process.\n" +
+            "Answers:\n" +
+            "1 -> {\"functionalUser\": \"BG Process\", \"dataMovementType\": \"E\", \"dataGroup\": \"Run command\", \"objectOfInterest\": \"BG Process\"}\n" +
+            "2 -> {\"functionalUser\": \"OS Process\", \"dataMovementType\": \"X\", \"dataGroup\": \"Stop command\", \"objectOfInterest\": \"OS Process\"}\n";
 
-    /** Prompt di sistema del Micro-Loop: esempi del professore + addendum a frase singola. */
+    /** Prompt di sistema del Micro-Loop (v7.0): procedura decisionale + esempi a frase singola. */
     public static String systemMicroMeasure() {
-        return SYSTEM_COSMIC_MEASURE + MICRO_MEASURE_ADDENDUM;
+        return SYSTEM_MICRO_MEASURE_V7;
     }
+
+    // ---------------------------------------------------------------- v7.0: STEP 1b - Triggering Event / Functional Process
+
+    /**
+     * v7.0 - Prompt di sistema della SEGMENTAZIONE: trova i triggering event di uno use case, cioe' dove inizia ciascun processo
+     * funzionale COSMIC. Prima ogni use case produceva sempre UN solo FP (relazione 1:1 imposta dal codice e dagli esempi); ora un use
+     * case puo' avere piu' FP, uno per ogni evento scatenante (esempio "Reserve rooms": tre FP). La risposta dell'LLM e' solo una
+     * PROPOSTA: il codice Java la valida (il primo FP parte dal passo 1, un confine puo' stare solo su un passo di un attore, mai su
+     * un "Include", mai in un flusso alternativo) e, dopo la misura, fonde i processi che non sono completi (senza Entry o senza
+     * Write/Exit). Con risposta assente o non valida si ricade su UN solo FP.
+     */
+    public static final String SYSTEM_SEGMENT_FP =
+            "You are an expert COSMIC (ISO/IEC 19761) functional size measurer. Your ONLY task: find the TRIGGERING EVENTS of ONE use case scenario, that is, the steps where each FUNCTIONAL PROCESS starts. You do NOT measure data movements.\n" +
+            "\n" +
+            "DEFINITIONS\n" +
+            "- A functional process (FP) is ONE complete transaction. It starts when a functional user (a person, a device, another system or a timer) performs a TRIGGERING EVENT. It ends when the software has finished answering that event (it has shown a result or a message, or it has stored data) and waits for the next event.\n" +
+            "- Each FP has exactly ONE triggering event. A use case contains one FP or several.\n" +
+            "\n" +
+            "INPUT\n" +
+            "The numbered steps of the use case, written as \"label<TAB>actor<TAB>sentence\". Alternative flows and exceptions have labels like 5.a1: they belong to the step with the same number.\n" +
+            "\n" +
+            "RULES\n" +
+            "1. Step 1 is ALWAYS the triggering event of the first FP.\n" +
+            "2. A later step starts a NEW FP only if ALL these conditions hold:\n" +
+            "   (a) the step is performed by a functional user, NEVER by \"System\" (the user presses, clicks, selects, submits, confirms; a timer or an external system sends something);\n" +
+            "   (b) the previous FP is already COMPLETE: before this step the system has ALREADY delivered a RESULT to the user (it displayed or listed data coming from storage, or showed a confirmation/error message) or it has stored data;\n" +
+            "   (c) the step asks the system for NEW work.\n" +
+            "3. These are NOT results, so they do not complete an FP: an empty or blank form, a form with editable fields or filters to fill in, static drop-down lists, a message that asks the user to confirm, a screen layout. After a step that only opens a form there is NO new FP until a result has been delivered.\n" +
+            "4. These steps NEVER start a new FP: filling in or correcting the fields of the form just shown, choosing options of that same form, pressing Save/Search/Confirm after filling in the form, closing, cancelling, undoing, browsing the results, \"the flow of events resumes/ends\", and every step of an alternative flow or exception.\n" +
+            "5. A step \"Include UC-...\" is NOT a triggering event: the included use case is a separate process measured elsewhere. A user step that comes AFTER an include starts a new FP only if rules 2-4 allow it.\n" +
+            "6. When in doubt, DO NOT split: one FP is the default.\n" +
+            "\n" +
+            "OUTPUT\n" +
+            "ONE JSON object and nothing else: {\"processes\": [{\"triggeringStep\": \"<label of the step that triggers the FP>\", \"triggeringEvent\": \"<that sentence, shortened>\"}]}\n" +
+            "The processes are listed in step order, the first one is step 1, and every triggeringStep is a label that appears in the input.\n" +
+            "\n" +
+            "EXAMPLES\n" +
+            "\n" +
+            "Example 1 - use case \"Search for rooms\" (one FP)\n" +
+            "1\tHotel manager\tThe hotel manager selects the sub-option \"Rooms\"\n" +
+            "2\tSystem\tThe system shows a form to search rooms by code\n" +
+            "3\tHotel manager\tThe user optionally fills in the room code to filter the results.\n" +
+            "4\tHotel manager\tThe user executes the search.\n" +
+            "5\tSystem\tThe system searches for rooms that meet the search criteria\n" +
+            "6\tSystem\tThe system displays the list of rooms that meet the search criteria\n" +
+            "7\tHotel manager\tThe Hotel Manager browses the results.\n" +
+            "Exceptions\n" +
+            "5.a1\tSystem\tThe system shows an error message stating that no results match the search criteria.\n" +
+            "Answer: {\"processes\": [{\"triggeringStep\": \"1\", \"triggeringEvent\": \"The hotel manager selects the sub-option \\\"Rooms\\\"\"}]}\n" +
+            "(Steps 3 and 4 only continue the form shown in step 2: an empty form is not a result.)\n" +
+            "\n" +
+            "Example 2 - use case \"Cancel reservation\" (one FP)\n" +
+            "1\tHotel manager\tThe user clicks the \"Cancel\" button for the given reservation ID\n" +
+            "2\tSystem\tThe system asks the user to confirm\n" +
+            "3\tHotel manager\tThe user confirms the operation\n" +
+            "4\tSystem\tThe system removes the reservation.\n" +
+            "5\tSystem\tThe system shows a confirmation message.\n" +
+            "Alternative flow no. 1\n" +
+            "3.a1\tHotel manager\tThe user does not confirm the operation. The flow of events ends.\n" +
+            "Answer: {\"processes\": [{\"triggeringStep\": \"1\", \"triggeringEvent\": \"The user clicks the \\\"Cancel\\\" button for the given reservation ID\"}]}\n" +
+            "(Step 3 only answers the confirmation request of step 2: no result had been delivered yet.)\n" +
+            "\n" +
+            "Example 3 - use case \"Reserve rooms\" (three FPs)\n" +
+            "1\tOperator\tThe actor clicks the \"Reserve rooms\" relating to the rooms of his interest.\n" +
+            "2\tSystem\tThe system reads from persistent storage the room details and searches for the requestable room services for the selected rooms.\n" +
+            "3\tSystem\tThe system lists the selected rooms. For each room, the system lists the requestable services.\n" +
+            "4\tOperator\tThe user presses \"Reservation\" relating to the reservation details of his interest.\n" +
+            "5\tSystem\tThe system searches for supplements in Configured season file.\n" +
+            "6\tSystem\tThe system lists the reservation details and shows a blank formatted screen to insert the customer's details.\n" +
+            "7\tOperator\tThe user optionally enters the customer's details and fills in the selection for the reservation details.\n" +
+            "8\tSystem\tThe system stores the reservation header.\n" +
+            "9\tSystem\tThe system shows a confirmation message\n" +
+            "Answer: {\"processes\": [{\"triggeringStep\": \"1\", \"triggeringEvent\": \"The actor clicks the \\\"Reserve rooms\\\" relating to the rooms of his interest\"}, {\"triggeringStep\": \"4\", \"triggeringEvent\": \"The user presses \\\"Reservation\\\" relating to the reservation details of his interest\"}, {\"triggeringStep\": \"7\", \"triggeringEvent\": \"The user enters the customer's details and fills in the selection for the reservation details\"}]}\n" +
+            "(After step 3 the rooms were listed: the first FP is complete, so the press of step 4 is a new triggering event. After step 6 the reservation details were listed: complete again, so step 7 is a new triggering event.)\n" +
+            "\n" +
+            "Example 4 - use case \"Book a room\" (one FP, includes are separate processes)\n" +
+            "1\tOperator\tThe user selects the \"Book a room\" Link\n" +
+            "2\tSystem\tThe system displays a form containing the room filters.\n" +
+            "3\tOperator\tThe user fills in the filters.\n" +
+            "4\tOperator\tInclude UC-PRE-01 (Search for available rooms)\n" +
+            "5\tOperator\tInclude UC-PRE-02 (Reserve rooms)\n" +
+            "Alternative flow no. 1\n" +
+            "4.a1\tOperator\tThe user selects one or more children.\n" +
+            "5.a1\tSystem\tThe system presents drop-down lists to specify every child's age.\n" +
+            "Answer: {\"processes\": [{\"triggeringStep\": \"1\", \"triggeringEvent\": \"The user selects the \\\"Book a room\\\" Link\"}]}\n";
+
+    /** Messaggio utente della segmentazione: nome dello use case e passi numerati (etichetta, attore, frase). */
+    public static String userSegment(String ucName, String numberedSteps) {
+        return "Use case \"" + ucName + "\":\n" + numberedSteps + "\n\nAnswer with the JSON object only.";
+    }
+
+    /** Promemoria del secondo tentativo della segmentazione. */
+    public static final String USER_SEGMENT_STRICT_SUFFIX =
+            "\n\nIMPORTANT: your previous reply could not be parsed. Reply with the JSON object ONLY, starting with '{' and ending with '}', " +
+            "in the form {\"processes\": [{\"triggeringStep\": \"1\", \"triggeringEvent\": \"...\"}]}.";
 
     /**
      * Messaggio utente del Micro-Loop. Ordine voluto: la parte variabile sta in fondo, cosi' il prefisso

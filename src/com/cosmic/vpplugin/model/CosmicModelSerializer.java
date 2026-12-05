@@ -62,8 +62,13 @@ public final class CosmicModelSerializer {
      * v4 (plugin 6.0): i requisiti portano anche "extensionPoints" (voci dichiarate) ed "extendsRefs" (relazioni
      * &lt;&lt;extend&gt;&gt; risolte). SOLO campi aggiuntivi: i file v1-v3 si leggono ancora (campi mancanti = liste vuote) e un
      * lettore v3 ignora i campi nuovi; il modello (use case, aree, {@code extendsList}) ha lo stesso formato della v3.
+     * v5 (plugin 7.0): SISTEMA UNICO ("systemName"/"vpSystemId" sulla radice: l'unico ISystem del software; "vpSystemId" dell'area resta solo
+     * per riconoscere e ripulire i boundary per-area creati dalle versioni precedenti); use case con "abstractUc", "fragment",
+     * "generalizesIds", "inlinedFragmentIds", "entryCondition", "notes"; sotto-processi con "inlinedFrom"; requisiti con "description",
+     * "entryCondition", "generalizesRefs", "abstractUc". SOLO campi aggiuntivi: i file v1-v4 si leggono ancora (campi mancanti = valori di
+     * default) e nessun CFP e' mai scritto (e' sempre ricalcolato), quindi nessun {@code <<CFP:0>>} puo' sopravvivere nel file.
      */
-    public static final int SCHEMA_VERSION = 4;
+    public static final int SCHEMA_VERSION = 5;
 
     private CosmicModelSerializer() { }
 
@@ -85,6 +90,8 @@ public final class CosmicModelSerializer {
         sb.append("{\n");
         field(sb, 1, "schemaVersion", SCHEMA_VERSION).append(",\n");
         field(sb, 1, "projectName", m.projectName).append(",\n");
+        field(sb, 1, "systemName", m.systemName).append(",\n");
+        field(sb, 1, "vpSystemId", m.vpSystemId).append(",\n");
 
         // --- Project -> FunctionalArea[] ---
         List<FunctionalArea> areas = m.functionalAreas();
@@ -160,6 +167,10 @@ public final class CosmicModelSerializer {
             inline(sb, "extensionPoint", r.extensionPoint).append("}");
         }
         sb.append("],\n");
+        field(sb, 3, "description", c.meta.description).append(",\n");
+        field(sb, 3, "entryCondition", c.meta.entryCondition).append(",\n");
+        stringArray(sb, 3, "generalizesRefs", c.meta.generalizesRefs).append(",\n");
+        indent(sb, 3).append("\"abstractUc\": ").append(c.meta.abstractUc).append(",\n");
         stringArray(sb, 3, "scenarioLines", c.scenarioLines).append("\n");
         indent(sb, 2).append("}");
     }
@@ -190,6 +201,12 @@ public final class CosmicModelSerializer {
         field(sb, 5, "diagramId", uc.diagramId).append(",\n");
         field(sb, 5, "violation", uc.violation).append(",\n");
         field(sb, 5, "specFingerprint", uc.specFingerprint).append(",\n");
+        indent(sb, 5).append("\"abstractUc\": ").append(uc.abstractUc).append(",\n");
+        indent(sb, 5).append("\"fragment\": ").append(uc.fragment).append(",\n");
+        stringArray(sb, 5, "generalizesIds", uc.generalizesIds).append(",\n");
+        stringArray(sb, 5, "inlinedFragmentIds", uc.inlinedFragmentIds).append(",\n");
+        field(sb, 5, "entryCondition", uc.entryCondition).append(",\n");
+        stringArray(sb, 5, "notes", uc.notes).append(",\n");
 
         indent(sb, 5).append("\"functionalProcesses\": [");
         for (int i = 0; i < uc.functionalProcesses.size(); i++) {
@@ -211,7 +228,8 @@ public final class CosmicModelSerializer {
                 inline(sb, "dataGroup", sp.dataGroup).append(", ");
                 inline(sb, "objectOfInterest", sp.objectOfInterest).append(", ");
                 inline(sb, "unmeasured", sp.unmeasured).append(", ");
-                inline(sb, "manuallyEdited", sp.manuallyEdited).append("}");
+                inline(sb, "manuallyEdited", sp.manuallyEdited).append(", ");
+                inline(sb, "inlinedFrom", sp.inlinedFrom).append("}");
             }
             sb.append(fp.subProcesses.isEmpty() ? "]\n" : "\n").append(fp.subProcesses.isEmpty() ? "" : "        ]\n");
             indent(sb, 6).append("}");
@@ -229,6 +247,8 @@ public final class CosmicModelSerializer {
         Map<String, Object> root = MiniJsonParser.parseObject(json);
         CosmicJsonModel m = new CosmicJsonModel();
         m.projectName = str(root.get("projectName"), "Progetto COSMIC AI");
+        m.systemName = str(root.get("systemName"), null);          // v5: assente nei file precedenti
+        m.vpSystemId = str(root.get("vpSystemId"), null);
 
         if (root.containsKey("functionalAreas")) {
             readAreas(root, m);
@@ -361,6 +381,12 @@ public final class CosmicModelSerializer {
         uc.diagramId = str(u.get("diagramId"), null);
         uc.violation = str(u.get("violation"), null);
         uc.specFingerprint = str(u.get("specFingerprint"), null);
+        uc.abstractUc = bool(u.get("abstractUc"));                  // v5: assenti nei file precedenti (false / liste vuote)
+        uc.fragment = bool(u.get("fragment"));
+        strings(u.get("generalizesIds"), uc.generalizesIds);
+        strings(u.get("inlinedFragmentIds"), uc.inlinedFragmentIds);
+        uc.entryCondition = str(u.get("entryCondition"), null);
+        strings(u.get("notes"), uc.notes);
 
         for (Object fo : list(u.get("functionalProcesses"))) {
             Map<String, Object> f = map(fo);
@@ -381,6 +407,7 @@ public final class CosmicModelSerializer {
                 sp.objectOfInterest = str(s.get("objectOfInterest"), null);
                 sp.unmeasured = bool(s.get("unmeasured"));
                 sp.manuallyEdited = bool(s.get("manuallyEdited"));
+                sp.inlinedFrom = str(s.get("inlinedFrom"), null);
                 fp.subProcesses.add(sp);
             }
             uc.functionalProcesses.add(fp);
@@ -413,11 +440,15 @@ public final class CosmicModelSerializer {
                 String target = r == null ? null : str(r.get("targetId"), null);
                 if (target != null) refs.add(new UseCaseChunk.ExtendRef(target, str(r.get("extensionPoint"), "")));
             }
+            List<String> generalizes = new ArrayList<>();                    // v7.0 (assenti nei file precedenti)
+            strings(c.get("generalizesRefs"), generalizes);
+            UseCaseChunk.Meta meta = new UseCaseChunk.Meta(str(c.get("description"), null), str(c.get("entryCondition"), null),
+                    generalizes, bool(c.get("abstractUc")));
             try {
                 out.add(UseCaseChunk.restore((int) num(c.get("index"), out.size() + 1), id, str(c.get("name"), ""),
                         str(c.get("reference"), null), str(c.get("subsystem"), null),
                         str(c.get("functionalAreaRef"), null), str(c.get("functionalAreaName"), null),
-                        actors, includes, declared, refs, lines));
+                        actors, includes, declared, refs, lines, meta));
             } catch (RuntimeException ignored) { /* chunk malformato: scartato */ }
         }
         return out;

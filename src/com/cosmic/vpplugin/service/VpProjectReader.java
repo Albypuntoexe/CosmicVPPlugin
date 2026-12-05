@@ -205,10 +205,17 @@ final class VpProjectReader {
             parentId = parent == null ? null : parent.getId();
             IModelElement cur = parent;
             for (int depth = 0; cur != null && depth < 3 && !(cur instanceof IProject); depth++) {
-                String kind = cur instanceof ISystem ? ContainerSnap.SYSTEM
-                        : cur instanceof IPackage ? ContainerSnap.PACKAGE : ContainerSnap.OTHER;
-                chain.add(new ContainerSnap(cur.getId(), cur.getName(), kind));
-                cur = cur.getParent();
+                IModelElement up = cur.getParent();
+                // v7.0 - Il System Boundary alla RADICE del progetto e' il confine dell'intero software (uno solo, vedi
+                // UseCaseDiagramGenerator): non e' mai un'area funzionale. Le aree sono i package; un ISystem per-area (v5.1-v6.x) sta
+                // invece DENTRO un package e continua a valere come contenitore.
+                boolean globalSystem = cur instanceof ISystem && (up == null || up instanceof IProject);
+                if (!globalSystem) {
+                    String kind = cur instanceof ISystem ? ContainerSnap.SYSTEM
+                            : cur instanceof IPackage ? ContainerSnap.PACKAGE : ContainerSnap.OTHER;
+                    chain.add(new ContainerSnap(cur.getId(), cur.getName(), kind));
+                }
+                cur = up;
             }
         } catch (Exception ignored) { /* edizione di VP senza getParent: lo use case finira' nell'area del diagramma attivo */ }
         return new UseCaseSnap(uc.getId(), safe(uc.getName()), desc == null ? "" : desc, parentId, chain);

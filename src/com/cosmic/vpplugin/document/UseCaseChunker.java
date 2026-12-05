@@ -84,6 +84,11 @@ public final class UseCaseChunker {
     private static final Pattern EXTENSION_ENTRY = Pattern.compile(
             "(?i)^step\\s+no\\.?\\s*(\\d+[a-z]?)\\s*[:\\-\\u2013\\u2014]\\s*(.+?)\\s*$");
     private static final Pattern TOC_LINE = Pattern.compile(".*(?:\\.{3,}|\\t)\\s*\\d+\\s*$");
+    /** v7.0 - Righe della tabella dello use case che prima venivano ignorate: descrizione, Entry Condition, Generalization of. */
+    private static final Pattern DESCRIPTION_ROW = Pattern.compile("(?i)^\\s*description\\b[\\s:|]+([^\\t|].*)$");
+    private static final Pattern ENTRY_CONDITION_ROW = Pattern.compile("(?i)^\\s*entry\\s+conditions?\\b[\\s:|]+([^\\t|].*)$");
+    private static final Pattern GENERALIZATION_ROW = Pattern.compile("(?i)^\\s*generali[sz]ation(?:\\s+of)?\\b[\\s:|]*(.*)$");
+    private static final Pattern ABSTRACT_WORD = Pattern.compile("(?i)(?:\\babstract\\b|\\{\\s*abstract\\s*\\})");
 
     private static final int SIZE_FALLBACK_CHARS = 3500;
 
@@ -418,6 +423,9 @@ public final class UseCaseChunker {
             String idFromRow = null;
             String nameFromRow = null;
             String actorRaw = null;
+            String descriptionRaw = null;
+            String entryConditionRaw = null;
+            String generalizationRaw = null;
             List<String> declaredExtensions = new ArrayList<>();
             int headLimit = b.scenarioStart >= 0 ? b.scenarioStart : b.lines.size();
             for (int i = 0; i < headLimit; i++) {
@@ -436,6 +444,21 @@ public final class UseCaseChunker {
                 Matcher am = PRIMARY_ACTOR.matcher(l);
                 if (actorRaw == null && am.matches()) {
                     actorRaw = am.group(1);
+                    continue;
+                }
+                Matcher dsm = DESCRIPTION_ROW.matcher(l);
+                if (descriptionRaw == null && dsm.matches()) {
+                    descriptionRaw = firstCell(dsm.group(1));
+                    continue;
+                }
+                Matcher ecm = ENTRY_CONDITION_ROW.matcher(l);
+                if (entryConditionRaw == null && ecm.matches()) {
+                    entryConditionRaw = firstCell(ecm.group(1));
+                    continue;
+                }
+                Matcher gm = GENERALIZATION_ROW.matcher(l);
+                if (generalizationRaw == null && gm.matches()) {
+                    generalizationRaw = firstCell(gm.group(1));
                 }
             }
 
@@ -465,7 +488,7 @@ public final class UseCaseChunker {
                 id = String.format("UC-%03d", n);
             }
 
-            String name = firstNonBlank(nameFromRow, b.nameFromTitle, b.headingTitle);
+            String name = chooseName(nameFromRow, b.nameFromTitle, b.headingTitle, b.areaName, b.subsystem, id, warnings);
             if (name == null) {
                 name = "size-fallback".equals(strategy) ? "Blocco " + n + " (nessun use case riconosciuto)" : "Use Case " + n;
             }
@@ -491,12 +514,98 @@ public final class UseCaseChunker {
             includes.remove(unique);
             includes.remove(id);
 
+            List<String> generalizes = parseGeneralizationRefs(generalizationRaw);
+            boolean declaredAbstract = ABSTRACT_WORD.matcher(name).find()
+                    || (descriptionRaw != null && ABSTRACT_WORD.matcher(descriptionRaw).find());
+            UseCaseChunk.Meta meta = new UseCaseChunk.Meta(descriptionRaw, entryConditionRaw, generalizes, declaredAbstract);
+
             chunks.add(new UseCaseChunk(chunks.size() + 1, unique, name, reference, b.subsystem,
                     b.areaRef, b.areaName,
                     parseActors(actorRaw), new ArrayList<>(includes),
-                    declaredExtensions, Collections.<UseCaseChunk.ExtendRef>emptyList(), scenario));
+                    declaredExtensions, Collections.<UseCaseChunk.ExtendRef>emptyList(), scenario, meta));
         }
-        return resolveExtensions(chunks, warnings);
+        return resolveExtensions(resolveGeneralizations(chunks, warnings), warnings);
+    }
+
+    // ------------------------------------------------------------------ v7.0: nome dello use case, generalizzazione
+
+    /**
+     * v7.0 - Nome dello use case. Si usa il nome della tabella ("ID UC-... | Nome"), tranne quando COINCIDE con il nome dell'area o del
+     * sottosistema che lo contiene (refuso di copia-incolla del documento: "UC-PRE-03.0 | Blocked rooms management" sotto l'area
+     * "F-PRE-03: Blocked rooms management"): uno use case non puo' chiamarsi come il package che lo raggruppa, e il titolo
+     * ("F-PRE-03.0: Blocked rooms check") dice quale funzione e'. In quel caso vince il nome del titolo.
+     */
+    static String chooseName(String nameFromRow, String nameFromTitle, String headingTitle, String areaName, String subsystem,
+                             String id, List<String> warnings) {
+        String fromTitle = firstNonBlank(nameFromTitle, headingTitle);
+        if (nameFromRow != null && !nameFromRow.trim().isEmpty() && fromTitle != null
+                && !nameKey(nameFromRow).equals(nameKey(fromTitle))) {
+            String rowKey = nameKey(nameFromRow);
+            boolean collidesWithContainer = rowKey.equals(nameKey(areaName)) || rowKey.equals(nameKey(subsystem));
+            if (collidesWithContainer) {
+                warnings.add("[" + id + "] il nome nella tabella ('" + nameFromRow + "') coincide con quello dell'area che lo contiene: "
+                        + "uso il nome del titolo ('" + fromTitle + "').");
+                return fromTitle;
+            }
+        }
+        return firstNonBlank(nameFromRow, nameFromTitle, headingTitle);
+    }
+
+    /** Primo "campo" di una riga tabellare (fino al primo TAB o '|'): le celle successive sono colonne vuote/ripetute della tabella. */
+    private static String firstCell(String raw) {
+        if (raw == null) return null;
+        String t = raw;
+        int tab = t.indexOf('\t');
+        if (tab >= 0) t = t.substring(0, tab);
+        t = t.replaceAll("[\\s\\u00a0]+", " ").trim();
+        return t.isEmpty() ? null : t;
+    }
+
+    /** "UC-A, UC-B" / "Pay by card; Pay by cash" / "N/A" -> riferimenti grezzi (id o nomi); N/A e vuoto -> nessuno. */
+    static List<String> parseGeneralizationRefs(String raw) {
+        List<String> out = new ArrayList<>();
+        if (raw == null) return out;
+        String value = raw.trim();
+        if (value.isEmpty() || Arrays.asList("n/a", "na", "none", "-", "tbd").contains(value.toLowerCase())) return out;
+        for (String part : value.split("[,;]|\\band\\b")) {
+            String ref = clean(part);
+            if (ref == null || ref.isEmpty() || Arrays.asList("n/a", "na", "none", "-", "tbd").contains(ref.toLowerCase())) continue;
+            if (!out.contains(ref)) out.add(ref);
+        }
+        return out;
+    }
+
+    /**
+     * v7.0 - Risolve "Generalization of" contro gli use case del documento (per id, poi per nome) e marca come ASTRATTO chi ha almeno un
+     * figlio risolto o lo dichiara ("abstract"). I riferimenti non risolti finiscono nei warning: nessuna generalizzazione inventata.
+     */
+    private static List<UseCaseChunk> resolveGeneralizations(List<UseCaseChunk> chunks, List<String> warnings) {
+        java.util.Map<String, UseCaseChunk> byId = new java.util.HashMap<>();
+        java.util.Map<String, UseCaseChunk> byName = new java.util.HashMap<>();
+        for (UseCaseChunk c : chunks) {
+            byId.put(c.id.toLowerCase(), c);
+            byName.putIfAbsent(nameKey(c.name), c);
+        }
+        List<UseCaseChunk> out = new ArrayList<>(chunks.size());
+        for (UseCaseChunk c : chunks) {
+            if (c.meta.generalizesRefs.isEmpty() && !c.meta.abstractUc) {
+                out.add(c);
+                continue;
+            }
+            List<String> resolved = new ArrayList<>();
+            for (String ref : c.meta.generalizesRefs) {
+                UseCaseChunk child = byId.get(ref.toLowerCase());
+                if (child == null) child = byName.get(nameKey(ref));
+                if (child == null || child == c) {
+                    warnings.add("[" + c.id + "] 'Generalization of' cita '" + ref + "', che non e' uno use case del documento: ignorato.");
+                    continue;
+                }
+                if (!resolved.contains(child.id)) resolved.add(child.id);
+            }
+            out.add(c.withMeta(new UseCaseChunk.Meta(c.meta.description, c.meta.entryCondition, resolved,
+                    c.meta.abstractUc || !resolved.isEmpty())));
+        }
+        return out;
     }
 
     // ------------------------------------------------------------------ v6.0: Extension points -> <<extend>>
@@ -647,76 +756,86 @@ public final class UseCaseChunker {
         return out;
     }
 
+    /**
+     * v7.0 - Sceglie lo use case che ESTENDE il base nella voce "Step No. N - Nome". La ricerca procede per ambito, dal piu' vicino:
+     * <ol>
+     *   <li>stessa area funzionale: nome uguale, "morbido" (articoli, delete~remove, add~insert, plurali) o contenuto nell'altro
+     *       (almeno 8 caratteri, solo se unico);</li>
+     *   <li>stesso sottosistema: nome uguale, "morbido" o ABBREVIATO (le parole della voce compaiono, nell'ordine, nel nome dello use case:
+     *       "Print bill" ~ "Print total bill"; solo se unico);</li>
+     *   <li>in tutto il documento: solo nome uguale o "morbido" (gli use case condivisi fra sottosistemi, es. "Select customer").</li>
+     * </ol>
+     * Il primo ambito che da' un risultato vince: un omonimo esatto in un altro sottosistema NON batte piu' l'abbreviazione corretta nello
+     * stesso sottosistema (prima "Print bill" del Restaurant sostituiva "Print total bill" di Hotel stay e creava un extend fra aree
+     * senza alcun legame). Tra piu' omonimi nello stesso ambito vince il piu' vicino nel documento.
+     */
     private static UseCaseChunk pickExtension(UseCaseChunk base, String key, java.util.Map<String, List<UseCaseChunk>> byName,
                                               List<UseCaseChunk> all) {
         if (key.isEmpty()) {
             return null;
         }
-        List<UseCaseChunk> candidates = new ArrayList<>();
-        List<UseCaseChunk> exact = byName.get(key);
-        if (exact != null) {
-            for (UseCaseChunk c : exact) {
-                if (c != base) {
-                    candidates.add(c);
-                }
-            }
-        }
-        if (candidates.isEmpty()) {
-            // v6.3 - confronto "morbido" (senza articoli a/an/the, delete = remove) SOLO nella stessa area funzionale:
-            // "Insert new room" ~ "Insert a new room", "Delete food" ~ "Remove food".
-            String soft = softNameKey(key);
-            if (!soft.isEmpty()) {
-                for (UseCaseChunk c : all) {
-                    boolean sameArea = base.functionalAreaRef == null || base.functionalAreaRef.equals(c.functionalAreaRef);
-                    if (c != base && sameArea && soft.equals(softNameKey(c.name))) {
-                        candidates.add(c);
-                    }
-                }
-            }
-        }
-        if (candidates.isEmpty() && key.length() >= 8) {
-            // inclusione ("Cancel reservation services" ~ "Cancel reservation"): solo DENTRO la stessa area funzionale
-            // (se il documento ne ha) e solo se univoca; tra aree diverse sarebbe un'associazione inventata
-            // ("Add food" non e' "Add food to meal" di un'altra area).
+        String soft = softNameKey(key);
+        for (int tier = 1; tier <= 3; tier++) {
+            List<UseCaseChunk> scope = new ArrayList<>();
             for (UseCaseChunk c : all) {
-                String ck = nameKey(c.name);
-                boolean sameArea = base.functionalAreaRef == null || base.functionalAreaRef.equals(c.functionalAreaRef);
-                if (c != base && sameArea && ck.length() >= 8 && (ck.contains(key) || key.contains(ck))) {
-                    candidates.add(c);
+                if (c != base && inTier(base, c, tier)) {
+                    scope.add(c);
                 }
             }
-            if (candidates.size() != 1) {
-                return null;
+            List<UseCaseChunk> hit = new ArrayList<>();
+            for (UseCaseChunk c : scope) {                                   // 1) nome uguale
+                if (nameKey(c.name).equals(key)) hit.add(c);
             }
-        }
-        if (candidates.isEmpty()) {
-            return null;
-        }
-        List<UseCaseChunk> narrowed = new ArrayList<>();
-        if (base.functionalAreaRef != null) {
-            for (UseCaseChunk c : candidates) {
-                if (base.functionalAreaRef.equals(c.functionalAreaRef)) {
-                    narrowed.add(c);
+            if (hit.isEmpty() && !soft.isEmpty()) {                          // 2) nome "morbido"
+                for (UseCaseChunk c : scope) {
+                    if (soft.equals(softNameKey(c.name))) hit.add(c);
                 }
             }
-        }
-        if (narrowed.isEmpty() && base.subsystem != null) {
-            for (UseCaseChunk c : candidates) {
-                if (base.subsystem.equals(c.subsystem)) {
-                    narrowed.add(c);
+            if (hit.isEmpty() && tier == 1 && key.length() >= 8) {           // 3) contenimento (stessa area, unico)
+                for (UseCaseChunk c : scope) {
+                    String ck = nameKey(c.name);
+                    if (ck.length() >= 8 && (ck.contains(key) || key.contains(ck))) hit.add(c);
                 }
+                if (hit.size() != 1) hit.clear();
+            }
+            if (hit.isEmpty() && tier == 2) {                                // 4) abbreviazione (stesso sottosistema, unico)
+                for (UseCaseChunk c : scope) {
+                    if (isAbbreviationOf(soft, softNameKey(c.name))) hit.add(c);
+                }
+                if (hit.size() != 1) hit.clear();
+            }
+            if (!hit.isEmpty()) {
+                UseCaseChunk best = hit.get(0);
+                for (UseCaseChunk c : hit) {
+                    if (Math.abs(c.index - base.index) < Math.abs(best.index - base.index)) best = c;
+                }
+                return best;
             }
         }
-        if (!narrowed.isEmpty()) {
-            candidates = narrowed;
+        return null;
+    }
+
+    /** Ambito di ricerca: 1 = stessa area funzionale, 2 = stesso sottosistema, 3 = tutto il documento (cumulativi). */
+    private static boolean inTier(UseCaseChunk base, UseCaseChunk c, int tier) {
+        if (tier >= 3) return true;
+        if (tier == 2) {
+            return base.subsystem != null ? base.subsystem.equals(c.subsystem)
+                    : (c.subsystem == null && java.util.Objects.equals(base.functionalArea, c.functionalArea));
         }
-        UseCaseChunk best = candidates.get(0);
-        for (UseCaseChunk c : candidates) {
-            if (Math.abs(c.index - base.index) < Math.abs(best.index - base.index)) {
-                best = c;
-            }
+        return java.util.Objects.equals(base.functionalArea, c.functionalArea);
+    }
+
+    /** true se le parole di {@code shortKey} (almeno 2) compaiono nell'ordine in {@code fullKey}, che ne ha di piu'. */
+    static boolean isAbbreviationOf(String shortKey, String fullKey) {
+        if (shortKey.isEmpty() || fullKey.isEmpty()) return false;
+        String[] a = shortKey.split(" ");
+        String[] b = fullKey.split(" ");
+        if (a.length < 2 || b.length <= a.length) return false;
+        int j = 0;
+        for (String w : b) {
+            if (j < a.length && w.equals(a[j])) j++;
         }
-        return best;
+        return j == a.length;
     }
 
     private static boolean idRowNotYet(String idFromRow) {

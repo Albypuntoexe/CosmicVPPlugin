@@ -72,12 +72,20 @@ public final class CosmicMicroLoop {
         public final String actorHint;
         /** Ultima intestazione di sezione incontrata (MAIN SCENARIO, Alternative flow no. 1, Exceptions...), "" se nessuna. */
         public final String section;
+        /** v7.0 - Etichetta originale della riga ("3", "5.a1"), null se la riga non era numerata. */
+        public final String label;
 
-        Sentence(int index, String text, String actorHint, String section) {
+        Sentence(int index, String text, String actorHint, String section, String label) {
             this.index = index;
             this.text = text;
             this.actorHint = actorHint;
             this.section = section;
+            this.label = label;
+        }
+
+        /** v7.0 - true se la frase e' un "Include UC-..." (use case incluso: si misura per conto suo, qui nessun data movement). */
+        public boolean isInclude() {
+            return com.cosmic.vpplugin.document.UseCaseChunk.includeTargetOf(text) != null;
         }
     }
 
@@ -91,6 +99,10 @@ public final class CosmicMicroLoop {
         public final List<String> failed = new ArrayList<>();
         /** true se lo Split ha troncato e si sono usate le righe originali. */
         public boolean splitFallback;
+        /** v7.0 - Note di normalizzazione (es. Entry ricostruita) da mostrare nel log e nella descrizione dello use case. */
+        public final List<String> notes = new ArrayList<>();
+        /** v7.0 - Etichetta originale (o null) di ogni sotto-processo, nello stesso ordine di {@code functionalProcess.subProcesses}. */
+        public final List<String> labels = new ArrayList<>();
     }
 
     /** Micro-risultato di una frase. */
@@ -165,6 +177,18 @@ public final class CosmicMicroLoop {
             observer.checkCancelled();
             observer.onSentence(s.index, total, s.text);
 
+            if (s.isInclude()) {
+                // v7.0 - Caso B (use case incluso autonomo): e' un processo funzionale a se', gia' misurato nel suo use case. Qui non
+                // si conta di nuovo: nessuna chiamata LLM e nessun data movement (il caso A, frammento non autonomo, e' invece stato
+                // SOSTITUITO dai suoi passi PRIMA di arrivare qui).
+                SubProcess inc = new SubProcess();
+                inc.step = s.index;
+                inc.description = s.text;
+                result.functionalProcess.subProcesses.add(inc);
+                result.labels.add(s.label);
+                continue;
+            }
+
             String user = CosmicPrompts.userMeasureSentence(fpName, contextFor(contextLines, s.index), s.index, s.text);
             Movement movement = null;
             boolean transportFailure = false;
@@ -215,10 +239,60 @@ public final class CosmicMicroLoop {
                 }
             }
             result.functionalProcess.subProcesses.add(sp);
+            result.labels.add(s.label);
         }
 
         result.functionalProcess.triggeringEvent = triggeringEventOf(sentences.get(0));
+        repairMissingEntry(result, sentences);
         return result;
+    }
+
+    /**
+     * v7.0 - Ogni processo funzionale COSMIC e' avviato da un Entry (l'evento scatenante). Se la misura ha trovato Read/Write/Exit ma
+     * nessun Entry, l'LLM ha trattato come "nessun data movement" il click che avvia il processo (ad esempio "L'utente preme
+     * 'Checkout' per la prenotazione data"): il primo passo di un attore diventa l'Entry scatenante, con il data group e l'oggetto di
+     * interesse del primo movimento successivo (il comando riguarda lo stesso oggetto). Non si inventa nulla se il processo non ha
+     * nessun passo di un attore o nessun altro movimento. La ricostruzione e' dichiarata in {@link Result#notes}.
+     */
+    static void repairMissingEntry(Result result, List<Sentence> sentences) {
+        List<SubProcess> subs = result.functionalProcess.subProcesses;
+        boolean hasEntry = false;
+        SubProcess firstOther = null;
+        for (SubProcess sp : subs) {
+            if (sp.unmeasured) continue;
+            if ("E".equals(sp.dataMovementType)) hasEntry = true;
+            else if (sp.dataMovementType != null && firstOther == null) firstOther = sp;
+        }
+        if (hasEntry || firstOther == null) return;
+        for (int i = 0; i < sentences.size() && i < subs.size(); i++) {
+            Sentence s = sentences.get(i);
+            SubProcess sp = subs.get(i);
+            if (s.isInclude() || sp.unmeasured || sp.dataMovementType != null) continue;
+            if (isSystemSentence(s)) continue;
+            sp.dataMovementType = "E";
+            sp.functionalUser = firstActor(s.actorHint);
+            sp.dataGroup = firstOther.dataGroup;
+            sp.objectOfInterest = firstOther.objectOfInterest;
+            result.notes.add("Entry ricostruita al passo " + s.index + ": il processo non ne aveva uno; l'azione dell'attore che lo avvia "
+                    + "(" + abbreviate(s.text, 70) + ") e' l'Entry scatenante.");
+            return;
+        }
+    }
+
+    private static boolean isSystemSentence(Sentence s) {
+        if (s.actorHint != null) {
+            String a = s.actorHint.trim().toLowerCase();
+            return a.equals("system") || a.equals("the system") || a.startsWith("system ");
+        }
+        String t = s.text.trim().toLowerCase();
+        return t.startsWith("the system") || t.startsWith("system ");
+    }
+
+    /** "Hotel manager, Operator" -> "Hotel manager". */
+    private static String firstActor(String cell) {
+        if (cell == null) return null;
+        String first = cell.split("[,/;]|\\bor\\b")[0].trim();
+        return first.isEmpty() ? null : first;
     }
 
     /** L'evento scatenante e' la prima frase dello scenario (convenzione della ground truth: foglio "Triggering event"). */
@@ -284,7 +358,7 @@ public final class CosmicMicroLoop {
         if (text == null) return Collections.emptyList();
         String cleaned = stripFences(text).replaceFirst("(?is)^\\s*split\\s*:\\s*", "");
 
-        List<String[]> rows = new ArrayList<>();           // {sezione, attore|null, testo}
+        List<String[]> rows = new ArrayList<>();           // {sezione, attore|null, testo, etichetta|null}
         String section = "";
         boolean sawNumbered = false;
         for (String raw : cleaned.split("\\R")) {
@@ -304,7 +378,7 @@ public final class CosmicMicroLoop {
                     String actorCell = rest.substring(0, lastTab).trim();
                     actor = actorCell.isEmpty() ? null : actorCell;
                 }
-                if (!sentence.isEmpty()) rows.add(new String[]{section, actor, sentence});
+                if (!sentence.isEmpty()) rows.add(new String[]{section, actor, sentence, row.group(1)});
                 continue;
             }
             if (SECTION_HEADER.matcher(line).matches()) {
@@ -313,7 +387,7 @@ public final class CosmicMicroLoop {
             }
             Matcher bullet = BULLET_ROW.matcher(line);
             if (bullet.matches()) {
-                rows.add(new String[]{section, null, bullet.group(1).trim()});
+                rows.add(new String[]{section, null, bullet.group(1).trim(), null});
                 continue;
             }
             if (sawNumbered && !rows.isEmpty()) {
@@ -321,13 +395,13 @@ public final class CosmicMicroLoop {
                 String[] last = rows.get(rows.size() - 1);
                 last[2] = last[2] + " " + line.trim();
             } else {
-                rows.add(new String[]{section, null, line.trim()});   // testo senza numerazione: una frase per riga
+                rows.add(new String[]{section, null, line.trim(), null});   // testo senza numerazione: una frase per riga
             }
         }
 
         List<Sentence> out = new ArrayList<>();
         int i = 1;
-        for (String[] r : rows) out.add(new Sentence(i++, r[2], r[1], r[0]));
+        for (String[] r : rows) out.add(new Sentence(i++, r[2], r[1], r[0], r[3]));
         return out;
     }
 

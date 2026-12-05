@@ -64,15 +64,24 @@ public final class UseCaseDescription {
         return sb.toString();
     }
 
-    /** Il blocco generato ("--- COSMIC Functional Processes ..."), "" se lo use case non ha sotto-processi. */
+    /**
+     * Il blocco generato ("--- COSMIC Functional Processes ..."): processi funzionali con i loro data movement e le NOTE di misura
+     * (frammento incluso, passi ereditati, Entry ricostruita, processi fusi). "" se non c'e' nulla da riportare.
+     */
     public static String cosmicBlock(UseCase uc) {
         boolean any = false;
         for (FunctionalProcess fp : uc.functionalProcesses) {
             if (!fp.subProcesses.isEmpty()) any = true;
         }
-        if (!any) return "";
+        boolean nonMeasurable = !uc.isMeasurable();
+        if (!any && !nonMeasurable && uc.notes.isEmpty()) return "";
         StringBuilder sb = new StringBuilder();
-        sb.append(COSMIC_MARKER).append(" (").append(uc.functionalProcesses.size()).append(") ---\n");
+        if (nonMeasurable) {
+            sb.append(COSMIC_MARKER).append(" (nessuno: ")
+              .append(uc.abstractUc ? "use case astratto" : "frammento incluso").append(") ---\n");
+        } else {
+            sb.append(COSMIC_MARKER).append(" (").append(uc.functionalProcesses.size()).append(") ---\n");
+        }
         for (FunctionalProcess fp : uc.functionalProcesses) {
             sb.append("* FP [").append(fp.fpId).append("] ").append(fp.fpName).append("\n");
             sb.append("  Triggering Event: ").append(fp.triggeringEvent).append("\n");
@@ -87,9 +96,13 @@ public final class UseCaseDescription {
                 } else {
                     sb.append(" [No data movement]");
                 }
+                if (sp.inlinedFrom != null) sb.append(" (da ").append(sp.inlinedFrom).append(")");
                 if (sp.manuallyEdited) sb.append(" (modificato a mano)");
                 sb.append("\n");
             }
+        }
+        for (String note : uc.notes) {
+            sb.append("  Nota: ").append(note).append("\n");
         }
         return sb.toString();
     }

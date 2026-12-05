@@ -94,11 +94,21 @@ public final class CosmicCalculator {
                 }
                 UseCaseReport ucReport = new UseCaseReport(uc.id, uc.name);
 
+                // v7.0 - un use case ASTRATTO o un FRAMMENTO incluso non e' misurabile: nessun processo funzionale, nessun CFP, nessuna
+                // violazione (i suoi passi sono contati nei figli concreti / negli use case che lo includono)
+                if (!uc.isMeasurable()) {
+                    ucReport.measurable = false;
+                    ucReport.role = uc.abstractUc ? "abstract" : "fragment";
+                    areaReport.useCases.add(ucReport);
+                    continue;
+                }
                 for (FunctionalProcess fp : uc.functionalProcesses) {
                     FunctionalProcessReport fpReport = computeFunctionalProcess(fp);
                     ucReport.functionalProcesses.add(fpReport);
                     ucReport.totalCfp += fpReport.totalCfp;
                 }
+                // v7.0 - "contenitore": include altri use case e ha solo passi di navigazione (nessun data movement proprio)
+                ucReport.composite = ucReport.totalCfp == 0 && !uc.includesIds.isEmpty() && !hasUnmeasured(uc) && hasAnySubProcess(uc);
 
                 areaReport.useCases.add(ucReport);
                 areaReport.totalCfp += ucReport.totalCfp;
@@ -130,15 +140,29 @@ public final class CosmicCalculator {
         }
         for (UseCase uc : model.allUseCases()) {
             UseCaseReport r = byId.get(uc.id);
-            uc.violation = (r != null) ? buildViolationSummary(r) : null;
+            uc.violation = (r != null && r.measurable && !r.composite) ? buildViolationSummary(uc, r) : null;
         }
     }
 
-    private String buildViolationSummary(UseCaseReport ucReport) {
+    private static boolean hasAnySubProcess(UseCase uc) {
+        for (FunctionalProcess fp : uc.functionalProcesses) if (!fp.subProcesses.isEmpty()) return true;
+        return false;
+    }
+
+    private static boolean hasUnmeasured(UseCase uc) {
+        for (FunctionalProcess fp : uc.functionalProcesses) {
+            for (SubProcess sp : fp.subProcesses) if (sp.unmeasured) return true;
+        }
+        return false;
+    }
+
+    private String buildViolationSummary(UseCase uc, UseCaseReport ucReport) {
         List<String> problems = new ArrayList<>();
+        boolean incomplete = false;
         for (FunctionalProcessReport fp : ucReport.functionalProcesses) {
             if (fp.warning != null) {
                 problems.add("[" + fp.fpId + "] " + fp.warning);
+                incomplete = true;
             }
             if (!fp.unknownMovementTypes.isEmpty()) {
                 problems.add("[" + fp.fpId + "] Data movement non riconosciuti: " + fp.unknownMovementTypes);
@@ -146,6 +170,13 @@ public final class CosmicCalculator {
         }
         if (problems.isEmpty()) {
             return null;
+        }
+        // v7.0 - uno use case che ne include altri AUTONOMI (Caso B) non ricontano le loro funzionalita': i suoi passi propri (menu, form dei
+        // filtri) possono non bastare a formare una transazione. Si spiega, perche' la causa non e' un errore di misura ma di struttura.
+        if (incomplete && !uc.includesIds.isEmpty()) {
+            problems.add("Nota: lo use case include altri use case (" + String.join(", ", uc.includesIds) + ") che sono processi funzionali "
+                    + "autonomi gia' misurati nei loro use case e qui NON si ricontano; i passi propri di questo use case non formano da soli "
+                    + "una transazione completa. Se e' un semplice contenitore/menu verificare se ha davvero un processo funzionale proprio.");
         }
         return String.join(" | ", problems);
     }
@@ -161,9 +192,13 @@ public final class CosmicCalculator {
         boolean hasEntry = fpReport.entryCount > 0;
         boolean hasWriteOrExit = fpReport.writeCount > 0 || fpReport.exitCount > 0;
         if (fpReport.totalCfp < 2 || !hasEntry || !hasWriteOrExit) {
+            List<String> why = new ArrayList<>();
+            if (!hasEntry) why.add("manca l'Entry che avvia il processo");
+            if (!hasWriteOrExit) why.add("manca un Write o un Exit (il processo non produce ne' memorizza nulla)");
+            if (why.isEmpty()) why.add("meno di 2 CFP");
             fpReport.warning = "Il processo funzionale non rispetta la regola minima COSMIC "
-                    + "(>= 2 CFP, con almeno una Entry e una Write/Exit): CFP attuali = "
-                    + fpReport.totalCfp + ". Verificare i requisiti di origine.";
+                    + "(>= 2 CFP, con almeno una Entry e una Write/Exit): " + String.join("; ", why)
+                    + ". CFP attuali = " + fpReport.totalCfp + ". Verificare i requisiti di origine.";
         }
 
         return fpReport;
@@ -190,11 +225,19 @@ public final class CosmicCalculator {
     private int[] countMovements(FunctionalProcess fp, FunctionalProcessReport report) {
         int[] perRow = new int[fp.subProcesses.size()];
         boolean messageExitAlreadyCounted = false;
+        java.util.Set<String> seenMovements = new java.util.HashSet<>();
         for (int i = 0; i < fp.subProcesses.size(); i++) {
             SubProcess sp = fp.subProcesses.get(i);
             String dm = normalize(sp.dataMovementType);
             if (dm == null) {
                 continue; // nessun movimento dati per questo sotto-processo (es. semplice click)
+            }
+            // v7.0 - COSMIC: nello stesso processo funzionale un tipo di movimento sullo STESSO data group e oggetto di interesse vale UN
+            // CFP (es. due Read di "Room details"/"Room"). Solo corrispondenza esatta (DG e OOI entrambi presenti): nessuna fusione "a occhio".
+            String key = movementKey(dm, sp);
+            if (key != null && !seenMovements.add(key)) {
+                if (report != null) report.duplicateMovements++;
+                continue;
             }
             switch (dm) {
                 case ENTRY:
@@ -226,6 +269,17 @@ public final class CosmicCalculator {
             }
         }
         return perRow;
+    }
+
+    private static String movementKey(String dm, SubProcess sp) {
+        String dg = canonical(sp.dataGroup);
+        String ooi = canonical(sp.objectOfInterest);
+        if (dg.isEmpty() || ooi.isEmpty()) return null;
+        return dm + "|" + dg + "|" + ooi;
+    }
+
+    private static String canonical(String s) {
+        return s == null ? "" : s.toLowerCase().replaceAll("[^\\p{L}\\p{N}]+", " ").trim();
     }
 
     private static boolean isMessageMovement(SubProcess sp) {
@@ -326,6 +380,12 @@ public final class CosmicCalculator {
                 }
                 sb.append(" -> ").append(area.totalCfp).append(" CFP, ").append(area.useCases.size()).append(" use case\n");
                 for (UseCaseReport uc : area.useCases) {
+                    if (!uc.measurable) {
+                        sb.append("- Use Case [").append(uc.id).append("] ").append(uc.name)
+                          .append(" -> non misurabile (").append("abstract".equals(uc.role) ? "astratto: misurano i figli concreti"
+                                  : "frammento incluso: contato negli use case che lo includono").append(")\n");
+                        continue;
+                    }
                     sb.append("- Use Case [").append(uc.id).append("] ").append(uc.name)
                       .append(" -> ").append(uc.totalCfp).append(" CFP\n");
                     for (FunctionalProcessReport fp : uc.functionalProcesses) {
@@ -370,6 +430,8 @@ public final class CosmicCalculator {
                     ucMap.put("id", uc.id);
                     ucMap.put("name", uc.name);
                     ucMap.put("totalCfp", uc.totalCfp);
+                    ucMap.put("measurable", uc.measurable);
+                    if (uc.role != null) ucMap.put("role", uc.role);
                     List<Object> fpList = new ArrayList<>();
                     for (FunctionalProcessReport fp : uc.functionalProcesses) {
                         Map<String, Object> fpMap = new LinkedHashMap<>();
@@ -418,6 +480,15 @@ public final class CosmicCalculator {
         public final String name;
         public final List<FunctionalProcessReport> functionalProcesses = new ArrayList<>();
         public int totalCfp;
+        /**
+         * v7.0 - false per gli use case ASTRATTI e i FRAMMENTI inclusi (caso A): non hanno processi funzionali ne' CFP e non ricevono
+         * alcuna etichetta (nemmeno {@code <<CFP:0>>}) ne' violazioni.
+         */
+        public boolean measurable = true;
+        /** v7.0 - "abstract" | "fragment" per gli use case non misurabili, altrimenti null. */
+        public String role;
+        /** v7.0 - Use case "contenitore": include altri use case autonomi e non ha data movement propri (non e' una violazione). */
+        public boolean composite;
 
         public UseCaseReport(String id, String name) {
             this.id = id;
@@ -436,6 +507,8 @@ public final class CosmicCalculator {
         public int totalCfp;
         /** Messaggi di errore/conferma (Exit) oltre il primo, non contati (regola "counted only once"). */
         public int ignoredMessageExits;
+        /** v7.0 - Movimenti identici (stesso tipo, data group e oggetto di interesse) oltre il primo, non contati. */
+        public int duplicateMovements;
         /** Non-null se il FP viola la regola minima COSMIC (>=2 CFP, E + W/X). */
         public String warning;
         public final List<String> unknownMovementTypes = new ArrayList<>();

@@ -33,7 +33,7 @@ public final class VisualFeedbackApplier {
     }
 
     /**
-     * v3.0 - Applica stereotipo {@code <<CFP:N>>} e, se {@code ucDto.violation} e' valorizzato, {@code <<Violation>>}
+     * v3.0 - Applica stereotipo {@code <<CFP:N>>} (v7.0: solo se N &gt; 0 e lo use case e' misurabile) e, se {@code ucDto.violation} e' valorizzato, {@code <<Violation>>}
      * a UN solo use case. E' la variante usata dal rendering incrementale: dopo ogni use case misurato si tocca
      * solo la sua shape, invece di rifare tutti gli use case del diagramma (O(n^2) chiamate all'Open API).
      * Va invocato sul thread grafico (EDT).
@@ -55,16 +55,23 @@ public final class VisualFeedbackApplier {
             return;
         }
         IUseCase ucModel = (IUseCase) element;
+        // v7.0 - l'etichetta <<CFP:N>> e' SOLO per gli elementi misurabili con almeno un CFP. Use case astratti e frammenti inclusi non
+        // hanno una misura (non e' "0 CFP": non c'e' misura) e uno use case senza data movement propri non ha nulla da mostrare:
+        // in tutti questi casi si RIMUOVE qualsiasi <<CFP:..>> presente (anche un vecchio <<CFP:0>> dei file creati dalle versioni
+        // precedenti) e non se ne aggiunge uno nuovo.
+        boolean measurable = ucDto.isMeasurable() && (cfpReport == null || cfpReport.measurable);
         int cfp = (cfpReport != null) ? cfpReport.totalCfp : 0;
-        applyCfpStereotype(ucModel, cfp);
-        applyViolationStereotype(ucModel, ucDto.violation);
+        applyCfpStereotype(ucModel, measurable ? cfp : 0);
+        applyViolationStereotype(ucModel, measurable ? ucDto.violation : null);
         syncDescription(ucModel, ucDto);
     }
 
     private static void applyCfpStereotype(IUseCase ucModel, int cfp) {
         try {
             removeStereotypesWithPrefix(ucModel, CFP_STEREOTYPE_PREFIX);
-            ucModel.addStereotype(CFP_STEREOTYPE_PREFIX + cfp);
+            if (cfp > 0) {
+                ucModel.addStereotype(CFP_STEREOTYPE_PREFIX + cfp);
+            }
         } catch (Exception ex) {
             System.out.println("[COSMIC AI][visual] Impossibile applicare l'etichetta CFP: " + ex);
         }
