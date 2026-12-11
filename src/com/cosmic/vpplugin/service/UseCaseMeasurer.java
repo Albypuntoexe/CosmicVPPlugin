@@ -388,7 +388,11 @@ public final class UseCaseMeasurer {
         }
 
         List<String> mergeNotes = new ArrayList<>();
-        List<FunctionalProcess> normalized = FpNormalizer.mergeIncomplete(fps, mergeNotes, new HashSet<>(o.expanded.inheritedFromIds));
+        Set<String> inherited = new HashSet<>(o.expanded.inheritedFromIds);
+        List<FunctionalProcess> normalized = FpNormalizer.mergeIncomplete(fps, mergeNotes, inherited);
+        // v7.3 - ultima rete di sicurezza, DOPO la fusione: un processo ancora senza Entry riceve l'Entry solo da un passo dell'utente che
+        // innesca un trattamento di dati di dominio (mai da Cancel/Continue o dall'apertura di una form vuota)
+        for (FunctionalProcess fp : normalized) CosmicMicroLoop.repairMissingEntry(fp, inherited, mergeNotes);
         for (String n : mergeNotes) {
             o.notes.add(n);
             hooks.onLog(chunk, n);

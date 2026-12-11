@@ -1,5 +1,6 @@
 package com.cosmic.vpplugin.service;
 
+import com.cosmic.vpplugin.document.ActorCatalog;
 import com.cosmic.vpplugin.model.CosmicJsonModel;
 import com.cosmic.vpplugin.model.CosmicJsonModel.Actor;
 import com.cosmic.vpplugin.model.CosmicJsonModel.FunctionalProcess;
@@ -48,7 +49,7 @@ public final class FunctionalUserResolver {
         if (knownActors != null) {
             for (String a : knownActors) {
                 String c = clean(a);
-                if (c != null && !isGeneric(c) && !isSystem(c)) this.knownActors.add(c);
+                if (c != null && !isGeneric(c) && !isSystem(c)) this.knownActors.add(ActorCatalog.displayName(c));
             }
         }
     }
@@ -140,22 +141,32 @@ public final class FunctionalUserResolver {
      *
      * @param candidate    il FU restituito dall'LLM (puo' essere sporco, generico o null)
      * @param rowActorCell la colonna attore della riga del documento, o null
-     * @param isEntry      true per un Entry: in quel caso il risultato non e' mai null se lo use case ha almeno un attore noto
+     * @param isEntry      true per un Entry o un Exit (v7.3): movimenti che attraversano il confine verso/da un functional user; in quel caso
+     *                     il risultato non e' mai null se lo use case ha almeno un attore noto
+     *
+     * <p>v7.3 - (1) anche un EXIT con FU generico ("the user", null) riceve l'attore primario: in COSMIC un Exit attraversa il confine verso un
+     * functional user, che e' un attore del modello; (2) un nome non riconducibile a un attore noto e' restituito nella grafia canonica del
+     * catalogo (Title Case, {@link ActorCatalog#displayName}): "hotel manager" e "Hotel manager" diventano entrambi "Hotel Manager".</p>
      */
     public String resolve(String candidate, String rowActorCell, boolean isEntry) {
         String c = clean(candidate);
         if (c != null && !isGeneric(c) && !isSystem(c)) {
             String known = matchKnown(c);
-            return known != null ? known : c;
+            return known != null ? known : ActorCatalog.displayName(c);
         }
         if (!isEntry) return null;
         String fromRow = firstOfCell(rowActorCell);
         if (fromRow != null) {
             String known = matchKnown(fromRow);
-            return known != null ? known : fromRow;
+            return known != null ? known : ActorCatalog.displayName(fromRow);
         }
         // "The user" o cella vuota: l'attore primario e' l'unico che il documento autorizza
         return primary();
+    }
+
+    /** v7.3 - Movimenti che attraversano il confine con un functional user (Entry ed Exit): hanno sempre un FU. */
+    public static boolean crossesBoundary(String type) {
+        return "E".equalsIgnoreCase(type) || "X".equalsIgnoreCase(type);
     }
 
     /**
@@ -176,7 +187,7 @@ public final class FunctionalUserResolver {
                 String c = clean(before);
                 after = c == null || isGeneric(c) ? before : c;
             } else {
-                after = resolve(before, null, "E".equals(sp.dataMovementType));
+                after = resolve(before, null, crossesBoundary(sp.dataMovementType));
             }
             if (after == null ? before != null : !after.equals(before)) {
                 sp.functionalUser = after;

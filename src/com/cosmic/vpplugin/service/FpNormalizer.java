@@ -56,6 +56,38 @@ public final class FpNormalizer {
     }
 
     /**
+     * v7.3 - true se il processo e' SPURIO: ha un Entry proprio ma nessun accesso ai dati (nessuna Read, nessuna Write) e i suoi Exit sono
+     * soltanto messaggi (errore/avviso/conferma). Formalmente E + X soddisfa il minimo COSMIC, ma un "processo" che riceve dati e risponde solo
+     * con un messaggio, senza leggere ne' scrivere nulla, e' la parte iniziale (inserimento + validazione) della transazione successiva dello
+     * stesso use case, separata da un confine sbagliato: nel run v7.1 erano i frammenti "Entry + Exit(Messages)" prima del submit principale.
+     * Un processo con frasi non misurate non si giudica.
+     */
+    public static boolean isMessageOnly(FunctionalProcess fp) {
+        boolean entry = false;
+        boolean exit = false;
+        for (SubProcess sp : fp.subProcesses) {
+            if (sp.unmeasured) return false;
+            String t = sp.dataMovementType;
+            if (t == null) continue;
+            if ("R".equals(t) || "W".equals(t)) return false;
+            if ("E".equals(t)) entry = true;
+            if ("X".equals(t)) {
+                if (!isMessage(sp)) return false;
+                exit = true;
+            }
+        }
+        return entry && exit;
+    }
+
+    /** Un Exit di messaggio: data group / oggetto "Messages"/"Message" (o error/warning/confirmation). */
+    static boolean isMessage(SubProcess sp) {
+        String dg = sp.dataGroup == null ? "" : sp.dataGroup.toLowerCase(java.util.Locale.ROOT);
+        String ooi = sp.objectOfInterest == null ? "" : sp.objectOfInterest.toLowerCase(java.util.Locale.ROOT);
+        return dg.matches(".*\\b(?:messages?|error|warning|confirmation|notification)\\b.*")
+                || ooi.matches(".*\\b(?:messages?|error|warning|confirmation|notification)\\b.*");
+    }
+
+    /**
      * Fonde i processi incompleti con il vicino (vedi la descrizione della classe).
      *
      * @param fps   i processi nell'ordine dello scenario (la lista in ingresso non viene modificata)
@@ -80,6 +112,14 @@ public final class FpNormalizer {
             if (!isComplete(fp, inheritedFromIds) && !last) {
                 notes.add("Il processo avviato da \"" + abbreviate(fp.triggeringEvent) + "\" e' incompleto (serve un Entry e almeno un "
                         + "Write o un Exit): lo fondo col processo successivo.");
+                carry = fp;
+                continue;
+            }
+            if (!last && isMessageOnly(fp)) {
+                // v7.3 - Entry + Exit(Messages) senza Read/Write subito prima di un altro processo dello stesso use case: e' l'inserimento
+                // dei dati della transazione successiva (il submit principale), non un processo autonomo
+                notes.add("Il processo avviato da \"" + abbreviate(fp.triggeringEvent) + "\" ha solo Entry e messaggi (nessuna Read/Write): "
+                        + "e' la parte iniziale della transazione successiva, lo fondo col processo successivo.");
                 carry = fp;
                 continue;
             }

@@ -165,6 +165,11 @@ public final class UseCaseChunker {
         final List<RawBlock> sectionBlocks = new ArrayList<>();
         final List<SectionInfo> sections = new ArrayList<>();
         final List<String> actorLines = new ArrayList<>();
+        /**
+         * v7.3 - Testo "introduttivo" in cui possono comparire dichiarazioni esplicite di generalizzazione fra attori: il preambolo del
+         * documento, i blocchi senza scenario (descrizioni di sottosistemi/aree) e la parte prima dello scenario delle sezioni (package).
+         */
+        final List<String> introLines = new ArrayList<>();
     }
 
     public static ChunkingResult chunk(String text) {
@@ -185,11 +190,13 @@ public final class UseCaseChunker {
             blocks = byTitleRegex(lines);
             strategy = "title-regex";
             structure.actorLines.addAll(extractActorsFlat(lines));
+            structure.introLines.addAll(lines);       // v7.3: senza titoli non si distingue l'introduzione (forme forti + attori noti)
         }
         if (blocks.isEmpty()) {
             blocks = byScenarioHeader(lines);
             strategy = "scenario-header";
             structure.actorLines.addAll(extractActorsFlat(lines));
+            structure.introLines.addAll(lines);
             if (!blocks.isEmpty()) {
                 warnings.add("Titoli degli use case non riconosciuti: nome ricavato dalla riga che precede 'MAIN SCENARIO' "
                         + "e ID generati (UC-001, UC-002, ...).");
@@ -233,6 +240,12 @@ public final class UseCaseChunker {
             String raw = actorRawOf(b);
             if (raw != null) {
                 catalog.noteCell(raw);
+                // v7.3 - gli attori dichiarati dalla SEZIONE (package) stessa: decidono quali sottotipi mostrare nel suo diagramma
+                // (registrata sia con il codice/nome del TITOLO, "F-PRE-00" / "Book a room", che e' quello delle aree, sia con quelli
+                // eventualmente letti dalla tabella della sezione, che puo' riportare un id da use case)
+                String[] parsed = parseAreaTitle(b.headingTitle);
+                catalog.declareScopeActors(parsed[0], parsed[1], raw);
+                catalog.declareScopeActors(b.idFromTitle, b.nameFromTitle, raw);
             }
         }
         for (RawBlock b : blocks) {
@@ -241,6 +254,9 @@ public final class UseCaseChunker {
                 catalog.noteCell(raw);
             }
         }
+        // v7.3 - generalizzazioni ESPLICITE nel testo introduttivo o in una tabella degli attori fuori dalla sezione "Actors" (dopo le celle
+        // "Primary actor": le frasi si accettano solo se i sottotipi sono attori gia' noti)
+        catalog.scanDeclarations(structure.introLines);
         // v7.2 - NIENTE deduzione dai suffissi dei nomi: una generalizzazione fra attori esiste solo se il documento la dichiara
         // (colonne/frasi di specializzazione, parentesi). Dedurre "is-a" da due nomi che finiscono con la stessa parola inventava
         // gerarchie UML false e alterava i Functional User della misura COSMIC.
@@ -375,6 +391,13 @@ public final class UseCaseChunker {
 
         // v7.1 - sezione degli attori: titolo "Actors"/"Functional users"/... senza use case sotto; i suoi sotto-titoli sono attori
         structure.actorLines.addAll(extractActorsFlat(preamble));
+        // v7.3 - testo introduttivo (preambolo + blocchi senza scenario): qui possono comparire generalizzazioni esplicite fra attori
+        structure.introLines.addAll(preamble);
+        for (RawBlock b : all) {
+            if (b.scenarioStart < 0) {
+                structure.introLines.addAll(b.lines);
+            }
+        }
         for (int i = 0; i < n; i++) {
             RawBlock b = all.get(i);
             if (b.scenarioStart < 0 && !hasUcBelow[i] && isActorsTitle(b.headingTitle)) {
@@ -403,6 +426,7 @@ public final class UseCaseChunker {
                 // come "Room management": il suo eventuale scenario/tabella (spesso copiato dal documento) non genera uno use case.
                 String[] parsed = parseAreaTitle(b.headingTitle);
                 structure.sectionBlocks.add(b);
+                structure.introLines.addAll(b.lines.subList(0, b.scenarioStart));   // v7.3: descrizione e tabella della sezione
                 structure.sections.add(new SectionInfo(b.headingTitle, b.idFromTitle != null ? b.idFromTitle : parsed[0],
                         b.nameFromTitle != null ? b.nameFromTitle : parsed[1], b.subsystem, b.level, true));
                 warnings.add("'" + b.headingTitle + "' contiene altri use case e non dichiara 'Generalization of': e' una SEZIONE (package), "

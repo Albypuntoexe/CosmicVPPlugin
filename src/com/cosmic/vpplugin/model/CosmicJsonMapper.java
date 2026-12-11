@@ -122,7 +122,9 @@ public final class CosmicJsonMapper {
                     CosmicJsonModel.SubProcess sub = new CosmicJsonModel.SubProcess();
                     sub.step = (int) num(sp.get("step"), 0);
                     sub.description = str(sp.get("description"), "");
-                    sub.functionalUser = str(sp.get("functionalUser"), "");
+                    // v7.3: FU assente = null (mai stringa vuota): lo risolve il FunctionalUserResolver
+                    sub.functionalUser = str(sp.get("functionalUser"), null);
+                    if (sub.functionalUser != null && sub.functionalUser.trim().isEmpty()) sub.functionalUser = null;
                     sub.dataMovementType = str(sp.get("dataMovementType"), null);
                     sub.dataGroup = str(sp.get("dataGroup"), null);
                     sub.objectOfInterest = str(sp.get("objectOfInterest"), null);

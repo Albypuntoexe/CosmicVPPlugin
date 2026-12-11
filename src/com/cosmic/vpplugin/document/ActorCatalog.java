@@ -834,6 +834,183 @@ public final class ActorCatalog {
         return out;
     }
 
+    // ------------------------------------------------------------------ v7.3: dichiarazioni esplicite fuori dalla sezione "Actors"
+
+    /**
+     * v7.3 - Legge le generalizzazioni fra attori dichiarate ESPLICITAMENTE fuori da una sezione intitolata "Actors": nella descrizione
+     * introduttiva del documento e delle sezioni (package), oppure in una tabella degli attori ovunque si trovi. Da chiamare DOPO che tutte le
+     * celle "Primary actor" sono state registrate ({@link #noteCell}), perche' le frasi si accettano solo fra attori noti.
+     *
+     * <p>Regole (nessuna euristica sui nomi):</p>
+     * <ul>
+     *   <li><b>tabella</b>: si considera tabella degli attori solo quella con una riga di intestazione "Actor/Role/Name ..." che contiene una
+     *       colonna di specializzazione ("Specialization of", "Parent", "Generalization of", "Children" ...); le righe successive sono lette
+     *       come in {@link #scanActorsSection};</li>
+     *   <li><b>frasi</b>: solo le forme FORTI ("A and B are specializations of C", "C generalizes A and B", "C is the generalization of A and
+     *       B", "A specializes C", "C has the following specializations: A, B" ...), e solo se TUTTI i sottotipi sono attori gia' noti dal
+     *       documento (il supertipo puo' essere nuovo: e' tipicamente un attore astratto come "Restaurant User" che non compare mai come attore
+     *       primario). Le forme deboli ("A is a C", "A can be B") restano confinate alla sezione degli attori.</li>
+     * </ul>
+     *
+     * @return numero di nuove generalizzazioni registrate
+     */
+    public int scanDeclarations(List<String> lines) {
+        if (lines == null || lines.isEmpty()) {
+            return 0;
+        }
+        int before = edges().size();
+        Role[] roles = null;
+        for (String raw : lines) {
+            if (raw == null) {
+                continue;
+            }
+            String line = raw.trim();
+            if (line.isEmpty()) {
+                continue;
+            }
+            if (raw.indexOf('\t') >= 0) {
+                String[] row = cells(raw);
+                if (isHeaderRow(row)) {
+                    Role[] candidate = classify(row);
+                    roles = hasHierarchyColumn(candidate) ? candidate : null;
+                    continue;
+                }
+                if (roles == null || row.length == 0 || isRowNoise(row[0])) {
+                    continue;
+                }
+                Piece p = parsePiece(row[0]);
+                if (p == null) {
+                    continue;
+                }
+                markKnown(p.name);
+                apply(p);
+                for (int j = 1; j < row.length && j < roles.length; j++) {
+                    String cell = row[j];
+                    if (cell == null || cell.trim().isEmpty()) {
+                        continue;
+                    }
+                    if (roles[j] == Role.PARENT) {
+                        for (String parent : splitNames(cell)) {
+                            addSpecialization(p.name, parent);
+                        }
+                    } else if (roles[j] == Role.CHILD) {
+                        for (String child : splitNames(cell)) {
+                            addSpecialization(child, p.name);
+                        }
+                    }
+                }
+                continue;
+            }
+            roles = null;                                             // una riga di testo chiude la tabella
+            for (String sentence : sentences(line)) {
+                scanStrongSentence(sentence);
+            }
+        }
+        int added = edges().size() - before;
+        if (added > 0) {
+            notes.add("Generalizzazioni fra attori dichiarate nel testo introduttivo/tabella degli attori: " + added + ".");
+        }
+        return added;
+    }
+
+    private static boolean hasHierarchyColumn(Role[] roles) {
+        for (Role r : roles) {
+            if (r == Role.PARENT || r == Role.CHILD) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Solo le forme forti di {@link #scanSentence}, con i sottotipi gia' noti come attori (vedi {@link #scanDeclarations}). */
+    private void scanStrongSentence(String sentence) {
+        String s = sentence.replaceAll("[\\s\\u00a0]+", " ").trim();
+        s = s.replaceAll("\\([^()]*\\)", " ").replaceAll("\\s+", " ").trim();
+        Matcher m;
+        List<String> children = null;
+        List<String> parentList = null;
+        if ((m = S_SPEC_OF.matcher(s)).matches() || (m = S_SPECIALIZES.matcher(s)).matches() || (m = S_GENERALIZED_BY.matcher(s)).matches()) {
+            children = splitNames(m.group(1));
+            parentList = splitNames(m.group(2));
+        } else if ((m = S_SPECIALIZED_INTO.matcher(s)).matches() || (m = S_GENERALIZES.matcher(s)).matches()
+                || (m = S_HAS_SPECIALIZATIONS.matcher(s)).matches()) {
+            children = splitNames(m.group(2));
+            parentList = splitNames(m.group(1));
+        }
+        if (children == null || children.isEmpty() || parentList == null || parentList.isEmpty()) {
+            return;
+        }
+        for (String c : children) {
+            if (!isKnown(c)) {
+                return;                                               // un sottotipo che non e' un attore del documento: non e' una gerarchia di attori
+            }
+        }
+        for (String child : children) {
+            for (String parent : parentList) {
+                addSpecialization(child, parent);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ v7.3: attori dichiarati da una sezione (package)
+
+    /** chiave di sezione ("ref:F-PRE-00" / "name:book a room") -> chiavi degli attori che la sezione dichiara (con i figli in parentesi). */
+    private final Map<String, LinkedHashSet<String>> scopeActors = new LinkedHashMap<>();
+
+    private static List<String> scopeKeys(String ref, String name) {
+        List<String> out = new ArrayList<>();
+        if (ref != null && !ref.trim().isEmpty()) {
+            out.add("ref:" + ref.trim().toUpperCase(Locale.ROOT).replaceAll("\\s+", ""));
+        }
+        if (name != null && !name.trim().isEmpty()) {
+            out.add("name:" + key(name));
+        }
+        return out;
+    }
+
+    /**
+     * v7.3 - Registra gli attori che una SEZIONE del documento (un package come "F-PRE-00: Book a room", con la sua tabella) dichiara nella
+     * propria cella "Primary actor", compresi i sottotipi elencati fra parentesi ("Operator (Hotel operator or Agency operator)"). Serve a
+     * decidere se una gerarchia di attori va mostrata nel diagramma di quell'area (vedi {@link #scopeInvolves}).
+     */
+    public void declareScopeActors(String ref, String name, String rawCell) {
+        if (rawCell == null) {
+            return;
+        }
+        LinkedHashSet<String> keys = new LinkedHashSet<>();
+        for (String piece : splitTopLevel(rawCell)) {
+            Piece p = parsePiece(piece);
+            if (p == null) {
+                continue;
+            }
+            keys.add(key(canonical(p.name)));
+            for (String c : p.childNames) {
+                keys.add(key(canonical(c)));
+            }
+            for (String par : p.parentNames) {
+                keys.add(key(canonical(par)));
+            }
+        }
+        if (keys.isEmpty()) {
+            return;
+        }
+        for (String k : scopeKeys(ref, name)) {
+            scopeActors.computeIfAbsent(k, x -> new LinkedHashSet<>()).addAll(keys);
+        }
+    }
+
+    /** v7.3 - true se la sezione (per codice o per nome) dichiara esplicitamente l'attore {@code actorName}. */
+    public boolean scopeInvolves(String ref, String name, String actorName) {
+        String k = key(actorName);
+        for (String sk : scopeKeys(ref, name)) {
+            Set<String> s = scopeActors.get(sk);
+            if (s != null && s.contains(k)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // ------------------------------------------------------------------ ripiego sui nomi composti
 
     /**

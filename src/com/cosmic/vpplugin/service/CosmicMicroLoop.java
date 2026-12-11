@@ -187,6 +187,7 @@ public final class CosmicMicroLoop {
 
         int consecutiveTransportFailures = 0;
         IOException lastTransportError = null;
+        final List<Hint> hints = new ArrayList<>(total);       // v7.3: suggerimento di ogni frase (serve alla verifica dei nomi del dominio)
 
         for (Sentence s : sentences) {
             observer.checkCancelled();
@@ -201,6 +202,7 @@ public final class CosmicMicroLoop {
                 inc.description = s.text;
                 result.functionalProcess.subProcesses.add(inc);
                 result.labels.add(s.label);
+                hints.add(Hint.NONE);
                 continue;
             }
 
@@ -262,9 +264,11 @@ public final class CosmicMicroLoop {
             }
             result.functionalProcess.subProcesses.add(sp);
             result.labels.add(s.label);
+            hints.add(hint);
         }
 
         result.functionalProcess.triggeringEvent = triggeringEventOf(sentences.get(0));
+        sanitizeDomainNames(result, hints, sentences);
         if (IMPLICIT_READ_FOR_PRINT_OR_CALC) addImplicitReads(result, sentences);
         return result;
     }
@@ -382,6 +386,10 @@ public final class CosmicMicroLoop {
                 why = hint.user == StepAnalyzer.UserStep.CLICK_OPENS
                         ? "il click apre soltanto una schermata/form (nessun dato identificativo)"
                         : "e' un passo di controllo (conferma, chiusura, annullamento, pulsante dopo l'inserimento dei dati)";
+            } else if (("E".equals(m.type) || "X".equals(m.type)) && !StepAnalyzer.isSystemStep(s.actorHint, s.text)
+                    && (StepAnalyzer.isControlButton(s.text) || isControlLabel(m.dataGroup) || isControlLabel(m.objectOfInterest))) {
+                // v7.3 - "clicks the 'Continue'/'Cancel' button": il data group proposto e' il nome del pulsante, non un dato del dominio
+                why = "e' un pulsante di puro controllo (Cancel/Continue/Back/Close/OK): nessun dato del dominio attraversa il confine";
             }
             if (why != null) {
                 result.notes.add("Passo " + s.index + " (" + abbreviate(s.text, 60) + "): nessun data movement, " + why
@@ -418,6 +426,246 @@ public final class CosmicMicroLoop {
             observer.onLog("Frase " + s.index + "/" + total + ": seconda domanda non riuscita (" + e.getMessage() + "), tengo la prima risposta.");
         }
         return m;      // l'LLM insiste: nessuna Entry forzata
+    }
+
+    // ======================================================================
+    // v7.3 - Data group e oggetti di interesse del DOMINIO (mai widget dell'interfaccia)
+    // ======================================================================
+
+    /**
+     * Elementi dell'interfaccia: non sono mai un data group ne' un oggetto di interesse COSMIC. Solo termini NON ambigui: "menu", "tab" e
+     * "key" restano fuori perche' in molti domini sono oggetti di interesse veri (nel caso di studio "Menu category" del ristorante, la
+     * chiave di una camera); un menu dell'interfaccia e' riconosciuto solo come "menu item/option/entry".
+     */
+    private static final Pattern UI_WORD = Pattern.compile(
+            "(?i)\\b(?:buttons?|links?|sub-?options?|menu\\s+(?:items?|options?|entr(?:y|ies))|icons?|check-?\\s?box(?:es)?|"
+                    + "radio\\s+buttons?|drop-?\\s?down(?:\\s+lists?)?s?|combo-?\\s?box(?:es)?|toolbars?|hyperlinks?)\\b");
+    /** Etichette di pulsanti di controllo/invio usate da sole come nome ("Continue", "Cancel", "Save"). */
+    private static final Pattern CONTROL_LABEL = Pattern.compile(
+            "(?i)^\\s*[\"'\u201c\u201d\u2018\u2019]?\\s*(?:continue|back|go\\s+back|close|cancel|ok|okay|yes|no|done|exit|return|abort|"
+                    + "confirm|save|submit|send|apply|proceed)\\s*[\"'\u201c\u201d\u2018\u2019]?\\s*(?:button|link|key)?\\s*$");
+    private static final Pattern GENERIC_TAIL = Pattern.compile(
+            "(?i)\\s+(?:details?|data|information|info|records?|files?|lists?|ids?|identifiers?|codes?|headers?|requests?|"
+                    + "search\\s+criteria|criteria|filters?|entries|entry)$");
+    private static final Pattern SEARCH_CUE = Pattern.compile("(?i)\\b(?:search\\w*|find\\w*|filter\\w*|availab\\w*|look\\s+up|query)\\b");
+
+    /** true se il nome designa un elemento dell'interfaccia ("Search Availability button", "Cancel", "Rooms sub-option"). */
+    static boolean isUiName(String name) {
+        return name != null && (UI_WORD.matcher(name).find() || CONTROL_LABEL.matcher(name).matches());
+    }
+
+    static boolean isControlLabel(String name) {
+        return name != null && CONTROL_LABEL.matcher(name).matches();
+    }
+
+    private static boolean blank(String s) {
+        return s == null || s.trim().isEmpty() || s.trim().equalsIgnoreCase("null");
+    }
+
+    private static boolean isMessageMovement(SubProcess sp) {
+        return FpNormalizer.isMessage(sp);
+    }
+
+    /** "Room details" -&gt; "Room"; "Booked Room File" -&gt; "Booked Room"; null se non resta nulla di utilizzabile. */
+    static String ooiFromDataGroup(String dg) {
+        if (blank(dg)) return null;
+        String t = UI_WORD.matcher(dg).replaceAll(" ").replaceAll("[\"'\u201c\u201d\u2018\u2019]", " ").replaceAll("\\s+", " ").trim();
+        String prev;
+        do {
+            prev = t;
+            t = GENERIC_TAIL.matcher(t).replaceFirst("").trim();
+        } while (!t.equals(prev) && !t.isEmpty());
+        if (t.isEmpty() || isControlLabel(t)) return null;
+        if (t.toLowerCase(java.util.Locale.ROOT).endsWith("ies") && t.length() > 4) t = t.substring(0, t.length() - 3) + "y";
+        else if (t.endsWith("s") && !t.endsWith("ss") && t.length() > 3) t = t.substring(0, t.length() - 1);
+        return Character.toUpperCase(t.charAt(0)) + t.substring(1);
+    }
+
+    /** Complemento che IDENTIFICA l'elemento su cui il click lavora: "for the given reservation ID", "regarding the given reservation". */
+    private static final Pattern ITEM_COMPLEMENT = Pattern.compile(
+            "(?i)\\b(?:for|regarding|relating\\s+to|related\\s+to|concerning|about)\\s+(?:the\\s+|a\\s+|an\\s+)?"
+                    + "(?:given\\s+|selected\\s+|chosen\\s+|current\\s+|desired\\s+)?([a-z][a-z'\u2019-]*(?:\\s+[a-z][a-z'\u2019-]*)?)");
+    private static final java.util.Set<String> COMPLEMENT_STOP = new java.util.HashSet<>(java.util.Arrays.asList(
+            "of", "his", "her", "their", "its", "interest", "and", "or", "to", "in", "on", "with", "the", "button", "link"));
+
+    /**
+     * v7.3 - Oggetto di interesse nominato dal complemento che identifica l'elemento ("clicks 'Cancel' for the given reservation ID" -&gt;
+     * "Reservation"); null se la frase non ne ha uno. Ha la precedenza sul contesto: e' la frase stessa a dire su QUALE oggetto si lavora.
+     */
+    static String identifiedObject(String sentence) {
+        if (sentence == null) return null;
+        String unquoted = sentence.replaceAll("[\"\u201c\u201d][^\"\u201c\u201d]*[\"\u201c\u201d]", " ");
+        Matcher m = ITEM_COMPLEMENT.matcher(unquoted);
+        if (!m.find()) return null;
+        StringBuilder sb = new StringBuilder();
+        for (String w : m.group(1).split("\\s+")) {
+            if (COMPLEMENT_STOP.contains(w.toLowerCase(java.util.Locale.ROOT))) break;
+            sb.append(sb.length() == 0 ? "" : " ").append(w);
+        }
+        return sb.length() == 0 ? null : ooiFromDataGroup(sb.toString());
+    }
+
+    /** OOI del dominio piu' vicino nel processo: prima i movimenti di sistema SUCCESSIVI (R/W/X non messaggi), poi quelli precedenti. */
+    static String contextObject(List<SubProcess> subs, int index) {
+        for (int pass = 0; pass < 2; pass++) {
+            int from = pass == 0 ? index + 1 : index - 1;
+            int step = pass == 0 ? 1 : -1;
+            for (int j = from; j >= 0 && j < subs.size(); j += step) {
+                SubProcess o = subs.get(j);
+                if (o.unmeasured || o.dataMovementType == null || isMessageMovement(o)) continue;
+                if (pass == 0 && "E".equals(o.dataMovementType)) continue;
+                String c = !blank(o.objectOfInterest) && !isUiName(o.objectOfInterest) ? o.objectOfInterest.trim()
+                        : ooiFromDataGroup(isUiName(o.dataGroup) ? null : o.dataGroup);
+                if (c != null) return c;
+            }
+        }
+        return null;
+    }
+
+    /** Il data group di dominio di un movimento a partire dal suo oggetto di interesse e dal tipo di passo. */
+    static String domainDataGroup(String type, StepAnalyzer.UserStep kind, String sentence, String ooi) {
+        if ("E".equals(type)) {
+            if (kind == StepAnalyzer.UserStep.CLICK_IDENTIFIES) return ooi + " ID";
+            if (kind == StepAnalyzer.UserStep.CLICK_REQUESTS || SEARCH_CUE.matcher(sentence == null ? "" : sentence).find()) {
+                return SEARCH_CUE.matcher(sentence == null ? "" : sentence).find() ? ooi + " search criteria" : ooi + " request";
+            }
+        }
+        return ooi + " details";
+    }
+
+    /**
+     * v7.3 - Verifica che ogni data movement abbia un data group e un oggetto di interesse del DOMINIO.
+     * <ul>
+     *   <li>un Entry/Exit su un pulsante di controllo il cui nome e' l'unico "dato" ("Cancel button", "Continue") viene declassato;</li>
+     *   <li>un data group che e' il nome di un widget ("Search Availability button") viene sostituito da un nome di dominio costruito
+     *       sull'oggetto di interesse ("Room search criteria"), preso dal movimento stesso o, se manca o e' anch'esso un widget, dal movimento
+     *       di sistema piu' vicino (la Read/Write/Exit che il click innesca);</li>
+     *   <li>un oggetto di interesse mancante si ricava dal data group ("Room details" -&gt; "Room") o dal contesto; un data group mancante
+     *       dall'oggetto ("Room" -&gt; "Room details"); i messaggi diventano sempre "Messages"/"Message".</li>
+     * </ul>
+     * Ogni correzione e' annotata nelle note del risultato.
+     */
+    static void sanitizeDomainNames(Result result, List<Hint> hints, List<Sentence> sentences) {
+        List<SubProcess> subs = result.functionalProcess.subProcesses;
+        for (int i = 0; i < subs.size(); i++) {
+            SubProcess sp = subs.get(i);
+            if (sp.unmeasured || sp.dataMovementType == null || sp.manuallyEdited) continue;
+            String type = sp.dataMovementType;
+            Hint h = i < hints.size() ? hints.get(i) : Hint.NONE;
+            String text = sp.description == null ? "" : sp.description;
+            if ("X".equals(type) && isMessageMovement(sp)) {
+                if (blank(sp.dataGroup) || blank(sp.objectOfInterest)) {
+                    sp.dataGroup = "Messages";
+                    sp.objectOfInterest = "Message";
+                }
+                continue;
+            }
+            boolean uiDg = isUiName(sp.dataGroup);
+            boolean uiOoi = isUiName(sp.objectOfInterest);
+            if (("E".equals(type) || "X".equals(type)) && (uiDg || uiOoi)
+                    && (isControlLabel(sp.dataGroup) || isControlLabel(sp.objectOfInterest) || StepAnalyzer.isControlButton(text)
+                        || (h.user != null && h.user.forbidsEntry()))) {
+                result.notes.add("Passo " + sp.step + " (" + abbreviate(text, 60) + "): nessun data movement, il \"dato\" proposto ("
+                        + sp.dataGroup + ") e' un elemento dell'interfaccia di controllo, non un data group del dominio.");
+                sp.dataMovementType = null;
+                sp.dataGroup = null;
+                sp.objectOfInterest = null;
+                sp.functionalUser = null;
+                continue;
+            }
+            String before = sp.dataGroup + " / " + sp.objectOfInterest;
+            String ooi = !blank(sp.objectOfInterest) && !uiOoi ? sp.objectOfInterest.trim() : null;
+            if (ooi == null && "E".equals(type) && uiDg) ooi = identifiedObject(text);
+            if (ooi == null && !uiDg) ooi = ooiFromDataGroup(sp.dataGroup);
+            if (ooi == null) ooi = contextObject(subs, i);
+            if (ooi == null && uiDg) ooi = ooiFromDataGroup(sp.dataGroup);
+            String dg = sp.dataGroup;
+            if ((uiDg || blank(dg)) && ooi != null) {
+                StepAnalyzer.UserStep kind = h.user;
+                if ("E".equals(type) && identifiedObject(text) != null && kind != StepAnalyzer.UserStep.DATA_ENTRY) {
+                    kind = StepAnalyzer.UserStep.CLICK_IDENTIFIES;          // "... for the given reservation ID": dato = identificativo
+                }
+                dg = domainDataGroup(type, kind, text, ooi);
+            }
+            if (ooi != null) sp.objectOfInterest = ooi;
+            if (!blank(dg)) sp.dataGroup = dg.trim();
+            String after = sp.dataGroup + " / " + sp.objectOfInterest;
+            if (!after.equals(before)) {
+                result.notes.add("Passo " + sp.step + " (" + abbreviate(text, 60) + "): data group / oggetto di interesse ricondotti al dominio ("
+                        + before + " -> " + after + ").");
+            }
+        }
+    }
+
+    // ======================================================================
+    // v7.3 - Entry mancante: promozione SOLO con prove (dopo la fusione dei processi)
+    // ======================================================================
+
+    /**
+     * v7.3 - Ultima rete di sicurezza per un processo funzionale che, DOPO la segmentazione e la fusione dei processi incompleti
+     * ({@link FpNormalizer#mergeIncomplete}), non ha ancora un Entry proprio. ISO/IEC 19761 richiede che ogni processo funzionale abbia almeno
+     * l'Entry che trasporta l'evento scatenante; qui un passo dell'utente diventa Entry solo se TUTTE queste condizioni sono vere:
+     * <ol>
+     *   <li>il passo e' dell'utente, non e' un pulsante di controllo (Cancel, Continue, Back, Close, OK...), non e' un passo di sola conferma
+     *       o chiusura e non apre soltanto una form vuota senza parametri ({@link StepAnalyzer.UserStep#expectsEntry()}: inserisce dati,
+     *       identifica l'elemento su cui lavorare o chiede dati al sistema);</li>
+     *   <li>DOPO di esso, nello stesso processo, c'e' almeno un movimento di DOMINIO (Read, Write o Exit che non sia un messaggio statico di
+     *       errore/conferma): il passo innesca davvero un trattamento di dati.</li>
+     * </ol>
+     * Il data group e l'oggetto di interesse sono presi da quel movimento di dominio (mai dal nome del pulsante); il Functional User e'
+     * risolto dopo ({@link FunctionalUserResolver}). Senza un candidato con queste prove il processo resta senza Entry (violazione visibile).
+     *
+     * @return true se un passo e' stato promosso a Entry
+     */
+    public static boolean repairMissingEntry(FunctionalProcess fp, java.util.Set<String> inheritedFromIds, List<String> notes) {
+        List<SubProcess> subs = fp.subProcesses;
+        for (SubProcess sp : subs) {
+            if (sp.unmeasured) return false;                              // misura incompleta: non si giudica
+            if ("E".equals(sp.dataMovementType) && (sp.inlinedFrom == null || inheritedFromIds.contains(sp.inlinedFrom))) return false;
+        }
+        List<StepAnalyzer.Row> rows = new ArrayList<>(subs.size());
+        for (final SubProcess sp : subs) {
+            final String text = sp.description == null ? "" : sp.description;
+            final boolean implicit = text.startsWith(IMPLICIT_READ_PREFIX);
+            rows.add(new StepAnalyzer.Row() {
+                @Override public String actor() { return implicit ? "System" : null; }
+                @Override public String text() { return text; }
+                @Override public boolean main() { return true; }
+                @Override public boolean include() { return com.cosmic.vpplugin.document.UseCaseChunk.includeTargetOf(text) != null; }
+            });
+        }
+        for (int i = 0; i < subs.size(); i++) {
+            SubProcess sp = subs.get(i);
+            String text = sp.description == null ? "" : sp.description;
+            if (sp.manuallyEdited || sp.dataMovementType != null || text.isEmpty()) continue;
+            if (sp.inlinedFrom != null && !inheritedFromIds.contains(sp.inlinedFrom)) continue;   // passo di un frammento incluso
+            if (rows.get(i).include() || StepAnalyzer.isSystemStep(rows.get(i).actor(), text)) continue;
+            if (StepAnalyzer.isControlButton(text) || StepAnalyzer.isControlStep(text)) continue;
+            StepAnalyzer.UserStep kind = StepAnalyzer.classifyInContext(rows, i);
+            if (kind == null || !kind.expectsEntry()) continue;
+            SubProcess domain = null;
+            for (int j = i + 1; j < subs.size() && domain == null; j++) {
+                SubProcess o = subs.get(j);
+                String t = o.dataMovementType;
+                if (!o.unmeasured && ("R".equals(t) || "W".equals(t) || ("X".equals(t) && !isMessageMovement(o)))) domain = o;
+            }
+            if (domain == null) return false;                             // nessun trattamento di dati dopo: niente Entry
+            String ooi = identifiedObject(text);
+            if (ooi == null) {
+                ooi = !blank(domain.objectOfInterest) && !isUiName(domain.objectOfInterest) ? domain.objectOfInterest.trim()
+                        : ooiFromDataGroup(domain.dataGroup);
+            }
+            if (ooi == null) return false;
+            sp.dataMovementType = "E";
+            sp.objectOfInterest = ooi;
+            sp.dataGroup = domainDataGroup("E", kind, text, ooi);
+            sp.functionalUser = null;                                     // risolto dal FunctionalUserResolver (attore dello use case)
+            notes.add("Entry mancante nel processo \"" + abbreviate(fp.triggeringEvent == null ? "" : fp.triggeringEvent, 60) + "\": il passo "
+                    + sp.step + " (" + abbreviate(text, 60) + ") e' stato promosso a Entry (" + sp.dataGroup + " / " + ooi
+                    + ") perche' innesca il trattamento di dati del passo " + domain.step + " (" + domain.dataMovementType + ").");
+            return true;
+        }
+        return false;
     }
 
     /**

@@ -82,8 +82,10 @@ public final class FpSegmenter {
         List<Integer> candidates = new ArrayList<>();
         int firstMain = firstMainIndex(rows);
         for (int i = firstMain + 1; i < rows.size() && firstMain >= 0; i++) {
-            // v7.2 - un candidato deve anche (a) non essere un passo di solo controllo e (b) seguire un risultato gia' consegnato
-            if (isTriggerCandidate(rows.get(i)) && !isControlOnly(rows.get(i)) && deliveredBetween(rows, firstMain, i)) candidates.add(i);
+            // v7.2 - un candidato deve anche (a) non essere un passo di solo controllo e (b) seguire un risultato gia' consegnato;
+            // v7.3 - (c) non essere la scelta di un elemento dall'elenco appena mostrato (continua la stessa transazione)
+            if (isTriggerCandidate(rows.get(i)) && !isControlOnly(rows.get(i)) && deliveredBetween(rows, firstMain, i)
+                    && !selectsFromJustShownList(rows, firstMain, i)) candidates.add(i);
         }
         if (firstMain < 0 || candidates.isEmpty()) {
             return single(rows);                       // nessun passo puo' essere un secondo evento scatenante: niente chiamata LLM
@@ -189,6 +191,7 @@ public final class FpSegmenter {
             // v7.2 - regole del triggering event (prompt.py / regole 2-4 del prompt di segmentazione) verificate in Java:
             if (isControlOnly(rows.get(idx))) continue;            // conferma, chiusura, sfoglia i risultati: mai un nuovo evento
             if (!deliveredBetween(rows, out.get(out.size() - 1), idx)) continue;   // il processo precedente non ha ancora consegnato un risultato
+            if (selectsFromJustShownList(rows, out.get(out.size() - 1), idx)) continue;   // v7.3: scelta dall'elenco appena mostrato
             out.add(idx);
         }
         return out;
@@ -212,6 +215,32 @@ public final class FpSegmenter {
             if (!r.main || StepAnalyzer.isInlinedLabel(r.label)) continue;
             if (UseCaseChunk.includeTargetOf(r.text) != null || ScenarioExpander.executesTargetOf(r.text) != null) return true;
             if (StepAnalyzer.deliversResult(r.actor, r.text)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * v7.3 - true se il passo {@code to} SCEGLIE un elemento ("selects a new room code", "presses 'Reservation' relating to ...") dalla
+     * risposta che il sistema ha appena dato: l'ultimo risultato consegnato fra {@code from} e {@code to} e' un ELENCO/una visualizzazione di
+     * dati archiviati (o il risultato di un processo incluso/richiamato), senza altri passi dell'utente in mezzo.
+     *
+     * <p>Definizione rigorosa di Triggering Event (ISO/IEC 19761, regole di prompt.py e FP1(2).xlsx): un nuovo processo funzionale inizia
+     * solo quando l'utente funzionale invia al software un NUOVO insieme di dati o una NUOVA richiesta indipendente. Scegliere un elemento
+     * dalla lista appena ricevuta dipende da quella risposta e prosegue la stessa transazione: nella v7.2 gli esempi del prompt insegnavano
+     * il contrario ("Reserve rooms" e "Room change" in tre FP ciascuno) e il run v7.1 ha prodotto 77 FP su 66 use case.</p>
+     */
+    static boolean selectsFromJustShownList(List<StepRow> rows, int from, int to) {
+        if (to <= 0 || to >= rows.size() || !StepAnalyzer.isSelection(rows.get(to).text)) return false;
+        for (int i = to - 1; i > from && i >= 0; i--) {
+            StepRow p = rows.get(i);
+            if (!p.main || StepAnalyzer.isInlinedLabel(p.label)) continue;
+            if (UseCaseChunk.includeTargetOf(p.text) != null || ScenarioExpander.executesTargetOf(p.text) != null) return true;
+            if (StepAnalyzer.isSystemStep(p.actor, p.text)) {
+                if (StepAnalyzer.deliversList(p.actor, p.text)) return true;
+                if (StepAnalyzer.deliversResult(p.actor, p.text)) return false;      // ha memorizzato / mostrato un messaggio: transazione chiusa
+                continue;
+            }
+            return false;                                                         // un altro passo dell'utente in mezzo
         }
         return false;
     }

@@ -168,9 +168,22 @@ public final class UseCaseDiagramGenerator {
     private static final int ACTOR_COL_STEP = 190;
     /** Altezza di uno "slot" di attore: omino + nome sotto + respiro. */
     private static final int ACTOR_SLOT = ACTOR_H + 60;
-    /** Spazio libero fra due ovali (orizzontale / verticale): ci passa l'etichetta &lt;&lt;include&gt;&gt;/&lt;&lt;extend&gt;&gt;. */
-    private static final int UC_GAP_X = 100;
-    private static final int UC_GAP_Y = 70;
+    /**
+     * Spazio libero fra due ovali (orizzontale / verticale): ci passa l'etichetta &lt;&lt;include&gt;&gt;/&lt;&lt;extend&gt;&gt;. v7.3: 100/70 -&gt; 130/95,
+     * perche' con le colonne sfalsate le linee di associazione degli attori devono passare NEGLI SPAZI fra gli ovali.
+     */
+    private static final int UC_GAP_X = 130;
+    private static final int UC_GAP_Y = 95;
+    /**
+     * v7.3 - Sfalsamento verticale delle colonne di use case ("a gradini"): la colonna {@code c} scende di {@code c * UC_STAGGER_Y}. Con le
+     * colonne allineate le associazioni dall'attore (a sinistra) agli ovali della 2a e 3a colonna attraversavano orizzontalmente gli ovali
+     * della 1a. Lo sfalsamento alternato {@code (c % 2) * 55} riallineerebbe la 3a colonna con la 1a (stesso problema per la 3a): con i
+     * gradini nessuna coppia di colonne e' allineata e, per ovali di altezza standard, il centro della colonna c cade nello spazio libero
+     * fra due ovali di ogni colonna precedente.
+     */
+    private static final int UC_STAGGER_Y = 55;
+    /** v7.3 - Margine minimo a sinistra degli attori: il nome sotto l'omino e' piu' largo della figura (60 px) e non deve essere tagliato. */
+    private static final int MIN_MARGIN_X = 60;
 
     /**
      * v7.1 - Orientamento di {@code IGeneralization} nel MODEL di VP. {@code true}: {@code from} = PADRE (supertipo), {@code to} = FIGLIO,
@@ -1692,6 +1705,18 @@ public final class UseCaseDiagramGenerator {
         if (connector == null) {
             logSink.accept("<<extend>> " + rel.fromUcId + " -> " + rel.toUcId + ": connettore non creato da VP.");
         }
+        // v7.3 - VP puo' aver creato da solo un extension point "ExtensionPoint" alla nascita dell'IExtend/del connettore: si verifica che
+        // l'extend punti ancora a quello col nome reale e si eliminano SUBITO i segnaposto dei due use case (la passata finale su tutto il
+        // modello resta in reconcileExtensionPoints).
+        IExtensionPoint attached = extensionPointOf(extendModel);
+        if (attached == null || !Objects.equals(attached.getId(), point.getId())) {
+            try {
+                extendModel.setExtensionPoint(point);
+            } catch (RuntimeException e) {
+                logSink.accept("<<extend>> " + rel.fromUcId + " -> " + rel.toUcId + ": extension point non riagganciato (" + e + ").");
+            }
+        }
+        purgePlaceholderExtensionPoints(Arrays.asList(baseModel, extensionModel));
     }
 
     /**
@@ -1840,25 +1865,45 @@ public final class UseCaseDiagramGenerator {
         } catch (RuntimeException ignored) { /* resta il nome precedente */ }
     }
 
-    /** Gli extension point attualmente agganciati allo use case (lista vuota se l'API non risponde). */
+    /**
+     * Gli extension point attualmente agganciati allo use case (lista vuota se l'API non risponde).
+     *
+     * <p>v7.3 - CAUSA REALE del segnaposto "ExtensionPoint" rimasto negli ovali: nell'Open API di VP 17.3 ({@code openapi.jar}) l'interfaccia
+     * {@code IUseCase} NON espone {@code toExtensionPointArray}/{@code extensionPointIterator}/{@code addExtensionPoint}; gli extension point
+     * sono semplici FIGLI del model dello use case. La lettura via reflection restituiva quindi sempre una lista vuota: la riconciliazione
+     * finale non trovava nulla da cancellare e {@link #findExtensionPoint} non riconosceva gli extension point gia' presenti. La sorgente
+     * primaria e' ora {@code toChildArray(MODEL_TYPE_EXTENSION_POINT)} (API pubblica e stabile di {@code IModelElement}); la reflection resta
+     * solo come ripiego per edizioni diverse.</p>
+     */
     private static List<IExtensionPoint> listExtensionPoints(IUseCase base) {
+        List<IExtensionPoint> out = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
         List<Object> candidates = new ArrayList<>();
-        Object array = invokeValue(base, "toExtensionPointArray");
+        try {
+            IModelElement[] children = base.toChildArray(IModelElementFactory.MODEL_TYPE_EXTENSION_POINT);
+            if (children != null) {
+                candidates.addAll(Arrays.asList(children));
+            }
+        } catch (RuntimeException ignored) { /* edizione senza filtro per tipo: si prova sotto */ }
+        if (candidates.isEmpty()) {
+            try {
+                IModelElement[] all = base.toChildArray();
+                if (all != null) {
+                    candidates.addAll(Arrays.asList(all));
+                }
+            } catch (RuntimeException ignored) { /* nessun figlio leggibile */ }
+        }
+        Object array = invokeValue(base, "toExtensionPointArray");           // ripiego: edizioni che lo espongono
         if (array instanceof Object[]) {
             candidates.addAll(Arrays.asList((Object[]) array));
-        } else {
-            Object it = invokeValue(base, "extensionPointIterator");
-            if (it instanceof Iterator) {
-                Iterator<?> iterator = (Iterator<?>) it;
-                while (iterator.hasNext()) {
-                    candidates.add(iterator.next());
-                }
-            }
         }
-        List<IExtensionPoint> out = new ArrayList<>();
         for (Object o : candidates) {
             if (o instanceof IExtensionPoint) {
-                out.add((IExtensionPoint) o);
+                IExtensionPoint p = (IExtensionPoint) o;
+                String id = p.getId();
+                if (id == null || seen.add(id)) {
+                    out.add(p);
+                }
             }
         }
         return out;
@@ -1887,14 +1932,20 @@ public final class UseCaseDiagramGenerator {
      * "ExtensionPoint" (quelli che VP inventa quando l'extend non ne ha uno): non restano nel modello ne' dentro l'ovale.
      */
     private void reconcileExtensionPoints() {
-        if (extendRecords.isEmpty()) {
-            return;
+        if (!extendRecords.isEmpty()) {
+            reconcileKnownExtends();
         }
-        Map<String, IUseCase> bases = new LinkedHashMap<>();
+        // v7.3 - passata finale su TUTTI gli IUseCase del modello (non solo i base dei record di questa sessione): i segnaposto possono stare
+        // anche sullo use case ESTENDENTE (screenshot F-SOG-04: "Calculate total bill" con la riga "ExtensionPoint") o essere rimasti da una
+        // generazione precedente.
+        purgePlaceholderExtensionPoints(null);
+    }
+
+    /** v7.1 - Riconciliazione degli {@code <<extend>>} noti: ogni {@code IExtend} punta all'extension point col nome reale dell'estensione. */
+    private void reconcileKnownExtends() {
         for (ExtendRecord record : extendRecords) {
             String wanted = extensionPointNameOf(record.extension, record.extension == null ? "?" : String.valueOf(record.extension.getId()));
             registerExtensionPointName(record.base, wanted);
-            bases.putIfAbsent(record.base.getId(), record.base);
             if (!(record.extendModel instanceof IExtend)) {
                 extensionPointOn(record.base, wanted, null);       // niente IExtend da riparare: almeno l'extension point col nome giusto c'e'
                 continue;
@@ -1922,19 +1973,118 @@ public final class UseCaseDiagramGenerator {
                 }
             }
         }
-        for (IUseCase base : bases.values()) {
-            for (IExtensionPoint point : listExtensionPoints(base)) {
-                if (!isPlaceholderPoint(point)) {
+    }
+
+    /** "Step No. 6 - ..." / "Step 6: ...": nome di extension point delle generazioni v5.x-v6.x (numero di passo, non il nome dell'estensione). */
+    private static boolean isLegacyStepPoint(IExtensionPoint point) {
+        String n = point == null ? null : point.getName();
+        return n != null && STEP_PREFIX.matcher(n.trim()).find();
+    }
+
+    /**
+     * v7.3 - Elimina dal MODELLO gli extension point che non rappresentano un'estensione reale: il segnaposto {@code "ExtensionPoint"} (o con
+     * nome vuoto) che VP crea da solo quando un {@code IExtend} nasce/si collega senza extension point, e i vecchi {@code "Step No. N - ..."}
+     * non piu' referenziati da alcun {@code IExtend}. Prima di cancellare un segnaposto ancora referenziato, l'{@code IExtend} viene
+     * riagganciato all'extension point col nome REALE dello use case estendente (creato se manca), cosi' nessuna relazione resta senza punto.
+     *
+     * @param scope use case da ripulire; {@code null} = tutti gli {@code IUseCase} del progetto (piu' quelli di questa sessione)
+     */
+    private void purgePlaceholderExtensionPoints(List<IUseCase> scope) {
+        List<IUseCase> useCases = new ArrayList<>();
+        Set<String> seenUc = new HashSet<>();
+        List<Object> pool = new ArrayList<>();
+        if (scope != null) {
+            pool.addAll(scope);
+        } else {
+            pool.addAll(useCaseElements.values());
+            pool.addAll(VpModelLookup.elementsOfType(IModelElementFactory.MODEL_TYPE_USE_CASE));
+        }
+        for (Object o : pool) {
+            if (o instanceof IUseCase && seenUc.add(String.valueOf(((IUseCase) o).getId()))) {
+                useCases.add((IUseCase) o);
+            }
+        }
+        // tutti gli IExtend: quelli di questa sessione + quelli gia' nel progetto (anche disegnati a mano)
+        List<IExtend> extendsInModel = new ArrayList<>();
+        Set<String> seenExt = new HashSet<>();
+        for (ExtendRecord record : extendRecords) {
+            if (record.extendModel instanceof IExtend && seenExt.add(String.valueOf(record.extendModel.getId()))) {
+                extendsInModel.add((IExtend) record.extendModel);
+            }
+        }
+        for (Object o : VpModelLookup.elementsOfType(IModelElementFactory.MODEL_TYPE_EXTEND)) {
+            if (o instanceof IExtend && seenExt.add(String.valueOf(((IExtend) o).getId()))) {
+                extendsInModel.add((IExtend) o);
+            }
+        }
+        // (1) un IExtend che punta a un segnaposto: riagganciato all'extension point col nome reale dell'estensione, sul suo use case
+        for (IExtend extend : extendsInModel) {
+            IExtensionPoint current = extensionPointOf(extend);
+            if (current != null && !isPlaceholderPoint(current)) {
+                continue;
+            }
+            IUseCase[] ends = extendEnds(extend, current);
+            if (ends == null) {
+                continue;
+            }
+            String wanted = extensionPointNameOf(ends[1], String.valueOf(ends[1].getId()));
+            IExtensionPoint target = extensionPointOn(ends[0], wanted, null);
+            try {
+                extend.setExtensionPoint(target);
+                registerExtensionPointName(ends[0], wanted);
+            } catch (RuntimeException e) {
+                logSink.accept("<<extend>> " + ends[1].getName() + " -> " + ends[0].getName() + ": extension point non riagganciato (" + e + ").");
+            }
+        }
+        Set<String> referenced = new HashSet<>();
+        for (IExtend extend : extendsInModel) {
+            IExtensionPoint p = extensionPointOf(extend);
+            if (p != null && p.getId() != null) {
+                referenced.add(p.getId());
+            }
+        }
+        // (2) cancellazione: segnaposto non referenziati (dopo il riaggancio nessuno lo e' piu') e "Step No. ..." orfani
+        for (IUseCase uc : useCases) {
+            for (IExtensionPoint point : listExtensionPoints(uc)) {
+                boolean placeholder = isPlaceholderPoint(point);
+                boolean orphanLegacy = isLegacyStepPoint(point) && !referenced.contains(point.getId());
+                if (!(placeholder || orphanLegacy) || (placeholder && referenced.contains(point.getId()))) {
                     continue;
                 }
                 try {
                     point.delete();
                     placeholderPointsFixed++;
+                    forgetExtensionPoint(point);
                 } catch (RuntimeException e) {
-                    logSink.accept("Extension point segnaposto di '" + base.getName() + "' non eliminabile (" + e + "): eliminalo a mano.");
+                    logSink.accept("Extension point '" + point.getName() + "' di '" + uc.getName() + "' non eliminabile (" + e + "): eliminalo a mano.");
                 }
             }
         }
+    }
+
+    /** Toglie dalla cache della sessione un extension point appena cancellato (mai riusare un elemento eliminato). */
+    private void forgetExtensionPoint(IExtensionPoint point) {
+        extensionPoints.values().removeIf(p -> p == point || (p.getId() != null && p.getId().equals(point.getId())));
+    }
+
+    /**
+     * v7.3 - {base, estensione} di un {@code IExtend}. Il base e' lo use case che possiede l'extension point corrente (se c'e'); altrimenti
+     * {@code from} (convenzione verificata su VP reale, vedi {@link #drawExtend}). Null se gli estremi non sono use case.
+     */
+    private static IUseCase[] extendEnds(IExtend extend, IExtensionPoint current) {
+        Object from = VpModelLookup.endOf(extend, "getFrom");
+        Object to = VpModelLookup.endOf(extend, "getTo");
+        if (!(from instanceof IUseCase) || !(to instanceof IUseCase)) {
+            return null;
+        }
+        IUseCase base = (IUseCase) from;
+        IUseCase extension = (IUseCase) to;
+        IModelElement owner = current == null ? null : current.getParent();
+        if (owner != null && Objects.equals(owner.getId(), extension.getId())) {     // extend v5.x/v6.0 con la direzione invertita
+            base = (IUseCase) to;
+            extension = (IUseCase) from;
+        }
+        return new IUseCase[]{base, extension};
     }
 
     /** L'extension point attualmente collegato all'{@code IExtend} (per reflection: la lettura non e' in tutte le edizioni); null se non c'e'. */
@@ -2058,7 +2208,8 @@ public final class UseCaseDiagramGenerator {
             maxDepth = Math.max(maxDepth, d);
         }
         int actorCols = st.actorViews.isEmpty() ? 0 : maxDepth + 1;
-        int boundaryX = NORMALIZE_MARGIN + (actorCols == 0 ? 0 : (actorCols - 1) * ACTOR_COL_STEP + ACTOR_W + OUTSIDE_GAP);
+        int actorLeft = actorMarginX(st);                         // v7.3: >= MIN_MARGIN_X, piu' largo se un nome sotto l'omino lo richiede
+        int boundaryX = (actorCols == 0 ? NORMALIZE_MARGIN : actorLeft + (actorCols - 1) * ACTOR_COL_STEP + ACTOR_W + OUTSIDE_GAP);
         int boundaryY = NORMALIZE_MARGIN;
 
         // ---- griglia degli use case ----
@@ -2088,14 +2239,15 @@ public final class UseCaseDiagramGenerator {
             y += rowH[r] + UC_GAP_Y;
         }
         int gridRight = colX[cols - 1] + colW[cols - 1];
-        int gridBottom = rowY[rows - 1] + rowH[rows - 1];
+        // v7.3 - colonne a gradini (vedi UC_STAGGER_Y): l'ultima colonna scende di (cols-1) gradini, la griglia e il boundary crescono di tanto
+        int gridBottom = rowY[rows - 1] + rowH[rows - 1] + staggerOf(cols - 1, cols);
         List<Plan> ucPlans = new ArrayList<>();
         for (int i = 0; i < n; i++) {
             IUseCaseUIModel v = views.get(i);
             int w = Math.max(UC_W, v.getWidth());
             int h = Math.max(UC_H, v.getHeight());
             int cx = colX[i % cols] + (colW[i % cols] - w) / 2;          // ovale centrato nella sua cella
-            int cy = rowY[i / cols] + (rowH[i / cols] - h) / 2;
+            int cy = rowY[i / cols] + (rowH[i / cols] - h) / 2 + staggerOf(i % cols, cols);
             ucPlans.add(new Plan(cx, cy, w, h));
         }
 
@@ -2111,7 +2263,7 @@ public final class UseCaseDiagramGenerator {
                 }
             }
             column.sort((a, b) -> Double.compare(desired.get(a), desired.get(b)));   // sort stabile: a parita' resta l'ordine di inserimento
-            int ax = NORMALIZE_MARGIN + (maxDepth - level) * ACTOR_COL_STEP;
+            int ax = actorLeft + (maxDepth - level) * ACTOR_COL_STEP;
             int minY = boundaryY + 10;
             for (String key : column) {
                 int ay = Math.max(minY, (int) Math.round(desired.get(key) - ACTOR_H / 2.0));
@@ -2140,6 +2292,34 @@ public final class UseCaseDiagramGenerator {
                 break;
             }
         }
+    }
+
+    /** v7.3 - Discesa verticale della colonna {@code col} (0 per la prima o con una sola colonna). */
+    static int staggerOf(int col, int cols) {
+        return cols <= 1 ? 0 : col * UC_STAGGER_Y;
+    }
+
+    /** v7.3 - Larghezza stimata (px) del nome sotto l'omino di un attore. */
+    private static int actorCaptionWidth(IActorUIModel a) {
+        String name = null;
+        try {
+            IModelElement m = a.getModelElement();
+            name = m == null ? null : m.getName();
+        } catch (RuntimeException ignored) { /* nome non leggibile: si usa la larghezza dell'omino */ }
+        return name == null ? ACTOR_W : (int) Math.ceil(name.length() * CHAR_PX) + 8;
+    }
+
+    /**
+     * v7.3 - x minima della colonna di attori piu' a sinistra: almeno {@link #MIN_MARGIN_X} e comunque abbastanza perche' il nome centrato
+     * sotto l'omino (piu' largo della figura) non esca dal bordo sinistro dell'immagine ("Hotel Manager" tagliato in Menu management).
+     */
+    private static int actorMarginX(AreaState st) {
+        int margin = MIN_MARGIN_X;
+        for (IActorUIModel a : st.actorViews.values()) {
+            int overflow = Math.max(0, (actorCaptionWidth(a) - ACTOR_W) / 2);
+            margin = Math.max(margin, overflow + 20);
+        }
+        return margin;
     }
 
     /** Applica il piano a una forma; true se la forma NON era gia' li' (quindi una verifica di lettura ulteriore e' utile). */
@@ -2320,11 +2500,16 @@ public final class UseCaseDiagramGenerator {
             minX = Math.min(minX, v.getX());
             minY = Math.min(minY, v.getY());
         }
+        int minActorX = Integer.MAX_VALUE;
         for (IActorUIModel a : st.actorViews.values()) {
-            minX = Math.min(minX, a.getX());
+            minActorX = Math.min(minActorX, a.getX());
             minY = Math.min(minY, a.getY());
         }
         int dx = minX < NORMALIZE_MARGIN ? NORMALIZE_MARGIN - minX : 0;
+        if (minActorX != Integer.MAX_VALUE) {
+            // v7.3 - gli attori hanno un margine sinistro piu' ampio (MIN_MARGIN_X, o di piu' per un nome lungo sotto l'omino)
+            dx = Math.max(dx, actorMarginX(st) - minActorX);
+        }
         int dy = minY < NORMALIZE_MARGIN ? NORMALIZE_MARGIN - minY : 0;
         if (dx == 0 && dy == 0) {
             return;
@@ -2606,18 +2791,31 @@ public final class UseCaseDiagramGenerator {
     }
 
     /**
-     * Sposta le etichette dei connettori (&lt;&lt;include&gt;&gt;, &lt;&lt;extend&gt;&gt;) che coprono un ovale: la caption nasce a meta' del
-     * segmento fra i due centri e, con ovali larghi o vicini, finiva sopra il nome di uno use case. Per ogni caption che si sovrappone
-     * a un ovale si cerca, attorno al punto medio, la posizione libera piu' vicina.
+     * v7.3 - Posiziona OGNI etichetta dei connettori (&lt;&lt;include&gt;&gt;, &lt;&lt;extend&gt;&gt;) in modo deterministico, non solo quelle che
+     * coprono un ovale.
      *
-     * <p>Best-effort e protetto: le coordinate della caption si usano solo se la lettura e' plausibile (vicina al connettore) e si
-     * verifica che lo spostamento sia stato applicato; se l'edizione di VP non espone l'API si lascia la posizione di VP.
+     * <p><b>Perche'</b>: negli screenshot della v7.1 alcune etichette finivano fuori dal rettangolo blu (Customers management, System
+     * configuration, Blocked rooms management) o sopra il nome di un ovale (Edit room details, Print bill...). Le cause erano due: (1) la
+     * caption resta alle coordinate in cui VP l'ha creata (prima del layout finale) e la v7.0 la spostava solo se si sovrapponeva a un ovale
+     * e solo se era a meno di 600 px dal connettore (le etichette "rimaste indietro" venivano saltate); (2) il punto di riferimento era il
+     * punto medio fra i CENTRI dei due ovali, che con ovali di altezza diversa (extension point) cade dentro l'ovale piu' grande.</p>
+     *
+     * <p><b>Regola</b>: il riferimento e' il punto medio del segmento fra i BORDI delle due ellissi (intersezione del segmento fra i centri
+     * con ciascuna ellisse), la caption si scosta perpendicolarmente al connettore di meta' della propria altezza piu' un margine; i candidati
+     * (prima i due lati, poi scorrendo lungo il segmento, poi una ricerca a spirale) sono accettati solo se non intersecano alcuna ellisse,
+     * nessun attore, nessuna caption gia' collocata e stanno dentro il System Boundary. Alla fine il boundary viene allargato, se serve, in
+     * modo da contenere TUTTE le caption (gli ovali non si spostano).</p>
      */
     private void separateCaptionsFromUseCases(AreaState st) {
         if (st.connectorLinks.isEmpty()) {
             return;
         }
         List<IUseCaseUIModel> ovals = insideViews(st);
+        List<int[]> obstacles = new ArrayList<>();                  // attori (con il nome sotto l'omino): mai coperti da un'etichetta
+        for (IActorUIModel a : st.actorViews.values()) {
+            int cw = actorCaptionWidth(a);
+            obstacles.add(new int[]{a.getX() + ACTOR_W / 2 - cw / 2, a.getY(), Math.max(ACTOR_W, cw), a.getHeight() + 22});
+        }
         List<int[]> taken = new ArrayList<>();                      // caption gia' collocate (x, y, w, h)
         for (ConnectorLink link : st.connectorLinks) {
             Object caption = invokeValue(link.connector, "getCaptionUIModel");
@@ -2630,28 +2828,12 @@ public final class UseCaseDiagramGenerator {
                 }
                 continue;
             }
-            int midX = (link.from.getX() + link.from.getWidth() / 2 + link.to.getX() + link.to.getWidth() / 2) / 2;
-            int midY = (link.from.getY() + link.from.getHeight() / 2 + link.to.getY() + link.to.getHeight() / 2) / 2;
-            int distance = Math.abs(box[0] + box[2] / 2 - midX) + Math.abs(box[1] + box[3] / 2 - midY);
-            if (distance > 600) {
-                continue;                                           // coordinate relative o fuori scala: non si interpretano
-            }
-            if (!collides(box, ovals, taken)) {
+            int[] free = placeCaption(link.from, link.to, box[2], box[3], ovals, obstacles, taken, innerBoundary(st));
+            if (free == null) {
                 taken.add(box);
                 continue;
             }
-            int[] free = null;
-            outer:
-            for (int radius = 14; radius <= 180; radius += 14) {
-                for (int[] dir : new int[][]{{0, -1}, {0, 1}, {1, 0}, {-1, 0}, {1, -1}, {-1, -1}, {1, 1}, {-1, 1}}) {
-                    int[] cand = {midX - box[2] / 2 + dir[0] * radius, midY - box[3] / 2 + dir[1] * radius, box[2], box[3]};
-                    if (!collides(cand, ovals, taken)) {
-                        free = cand;
-                        break outer;
-                    }
-                }
-            }
-            if (free == null) {
+            if (free[0] == box[0] && free[1] == box[1]) {
                 taken.add(box);
                 continue;
             }
@@ -2667,21 +2849,190 @@ public final class UseCaseDiagramGenerator {
                 }
             }
         }
+        fitBoundaryToCaptions(st, taken);
     }
 
-    private static boolean collides(int[] box, List<IUseCaseUIModel> ovals, List<int[]> taken) {
-        for (IUseCaseUIModel o : ovals) {
-            if (box[0] < o.getX() + o.getWidth() && box[0] + box[2] > o.getX()
-                    && box[1] < o.getY() + o.getHeight() && box[1] + box[3] > o.getY()) {
-                return true;
+    /** Il rettangolo interno del boundary in cui un'etichetta puo' stare (sotto la fascia del titolo, con un piccolo margine). */
+    private static int[] innerBoundary(AreaState st) {
+        int m = 6;
+        return new int[]{st.boundary.getX() + m, st.boundary.getY() + BOUNDARY_TITLE / 2,
+                st.boundary.getWidth() - 2 * m, st.boundary.getHeight() - BOUNDARY_TITLE / 2 - m};
+    }
+
+    /**
+     * v7.3 - Punto del BORDO dell'ellisse inscritta in (x, y, w, h) nella direzione (dx, dy) dal suo centro. Formula: per l'ellisse di
+     * semiassi a, b il punto c + t·d con t = 1 / sqrt((dx/a)^2 + (dy/b)^2).
+     */
+    static double[] ellipseBorder(double x, double y, double w, double h, double dx, double dy) {
+        double a = Math.max(1, w / 2.0);
+        double b = Math.max(1, h / 2.0);
+        double cx = x + a;
+        double cy = y + b;
+        double norm = Math.sqrt((dx / a) * (dx / a) + (dy / b) * (dy / b));
+        if (norm < 1e-9) {
+            return new double[]{cx, cy};
+        }
+        return new double[]{cx + dx / norm, cy + dy / norm};
+    }
+
+    /**
+     * v7.3 - Calcolo PURO (testabile senza VP) della posizione di un'etichetta di connettore fra le forme {@code from} e {@code to}.
+     *
+     * @return (x, y, w, h) della posizione scelta; mai null se esiste un candidato libero, altrimenti il candidato al punto medio dei bordi
+     */
+    static int[] placeCaption(IDiagramElement from, IDiagramElement to, int capW, int capH, List<? extends IDiagramElement> ovals,
+                              List<int[]> obstacles, List<int[]> taken, int[] inside) {
+        double[] fromBox = {from.getX(), from.getY(), from.getWidth(), from.getHeight()};
+        double[] toBox = {to.getX(), to.getY(), to.getWidth(), to.getHeight()};
+        List<double[]> ellipses = new ArrayList<>();
+        for (IDiagramElement o : ovals) {
+            ellipses.add(new double[]{o.getX(), o.getY(), o.getWidth(), o.getHeight()});
+        }
+        return placeCaption(fromBox, toBox, capW, capH, ellipses, obstacles, taken, inside);
+    }
+
+    /** Come sopra, su rettangoli {x, y, w, h} (le ellissi sono quelle inscritte negli ovali). */
+    static int[] placeCaption(double[] fromBox, double[] toBox, int capW, int capH, List<double[]> ellipses,
+                              List<int[]> obstacles, List<int[]> taken, int[] inside) {
+        double c1x = fromBox[0] + fromBox[2] / 2.0;
+        double c1y = fromBox[1] + fromBox[3] / 2.0;
+        double c2x = toBox[0] + toBox[2] / 2.0;
+        double c2y = toBox[1] + toBox[3] / 2.0;
+        double dx = c2x - c1x;
+        double dy = c2y - c1y;
+        double[] p1 = ellipseBorder(fromBox[0], fromBox[1], fromBox[2], fromBox[3], dx, dy);
+        double[] p2 = ellipseBorder(toBox[0], toBox[1], toBox[2], toBox[3], -dx, -dy);
+        double sx = p2[0] - p1[0];
+        double sy = p2[1] - p1[1];
+        // ovali sovrapposti o tangenti: il segmento fra i bordi e' degenere, si ripiega sui centri
+        if (sx * dx + sy * dy <= 0) {
+            p1 = new double[]{c1x, c1y};
+            p2 = new double[]{c2x, c2y};
+            sx = dx;
+            sy = dy;
+        }
+        double len = Math.sqrt(sx * sx + sy * sy);
+        double ux = len < 1e-9 ? 1 : sx / len;
+        double uy = len < 1e-9 ? 0 : sy / len;
+        double nx = -uy;                                              // normale al connettore
+        double ny = ux;
+        // scostamento: meta' dell'ingombro della caption lungo la normale + 6 px di aria dalla linea
+        double half = Math.abs(nx) * capW / 2.0 + Math.abs(ny) * capH / 2.0 + 6;
+        List<int[]> candidates = new ArrayList<>();
+        for (double t : new double[]{0.5, 0.4, 0.6, 0.3, 0.7, 0.2, 0.8}) {
+            double px = p1[0] + sx * t;
+            double py = p1[1] + sy * t;
+            for (double k : new double[]{1.0, 1.8, 2.8}) {
+                for (int side : new int[]{1, -1}) {
+                    double cx = px + nx * side * half * k;
+                    double cy = py + ny * side * half * k;
+                    candidates.add(new int[]{(int) Math.round(cx - capW / 2.0), (int) Math.round(cy - capH / 2.0), capW, capH});
+                }
             }
         }
-        for (int[] t : taken) {
-            if (box[0] < t[0] + t[2] && box[0] + box[2] > t[0] && box[1] < t[1] + t[3] && box[1] + box[3] > t[1]) {
-                return true;
+        double mx = p1[0] + sx * 0.5;
+        double my = p1[1] + sy * 0.5;
+        for (int radius = 16; radius <= 240; radius += 16) {           // ripiego: spirale attorno al punto medio dei bordi
+            for (int[] dir : new int[][]{{0, -1}, {0, 1}, {1, 0}, {-1, 0}, {1, -1}, {-1, -1}, {1, 1}, {-1, 1}}) {
+                candidates.add(new int[]{(int) Math.round(mx - capW / 2.0 + dir[0] * radius),
+                        (int) Math.round(my - capH / 2.0 + dir[1] * radius), capW, capH});
             }
         }
-        return false;
+        for (int[] cand : candidates) {
+            if (isFree(cand, ellipses, obstacles, taken, inside)) {
+                return cand;
+            }
+        }
+        for (int[] cand : candidates) {                              // nessun posto dentro il boundary: almeno senza collisioni (il boundary si allarga)
+            if (isFree(cand, ellipses, obstacles, taken, null)) {
+                return cand;
+            }
+        }
+        return candidates.get(0);
+    }
+
+    /** true se il rettangolo non tocca nessuna ellisse, ostacolo o caption e (se {@code inside} non e' null) sta dentro {@code inside}. */
+    static boolean isFree(int[] box, List<double[]> ellipses, List<int[]> obstacles, List<int[]> taken, int[] inside) {
+        if (inside != null && (box[0] < inside[0] || box[1] < inside[1]
+                || box[0] + box[2] > inside[0] + inside[2] || box[1] + box[3] > inside[1] + inside[3])) {
+            return false;
+        }
+        for (double[] e : ellipses) {
+            if (rectHitsEllipse(box, e, 4)) {
+                return false;
+            }
+        }
+        for (List<int[]> list : Arrays.asList(obstacles, taken)) {
+            for (int[] t : list) {
+                if (box[0] < t[0] + t[2] && box[0] + box[2] > t[0] && box[1] < t[1] + t[3] && box[1] + box[3] > t[1]) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /**
+     * true se il rettangolo interseca l'ellisse inscritta in {@code e} (allargata di {@code pad} px). Il punto del rettangolo piu' vicino al
+     * centro dell'ellisse e' dentro l'ellisse se e solo se il rettangolo la interseca (test esatto per rettangoli allineati agli assi).
+     */
+    static boolean rectHitsEllipse(int[] box, double[] e, double pad) {
+        double a = e[2] / 2.0 + pad;
+        double b = e[3] / 2.0 + pad;
+        double cx = e[0] + e[2] / 2.0;
+        double cy = e[1] + e[3] / 2.0;
+        double qx = Math.max(box[0], Math.min(cx, box[0] + box[2]));
+        double qy = Math.max(box[1], Math.min(cy, box[1] + box[3]));
+        double ex = (qx - cx) / a;
+        double ey = (qy - cy) / b;
+        return ex * ex + ey * ey < 1.0;
+    }
+
+    /**
+     * v7.3 - Il System Boundary deve contenere anche le etichette dei connettori: se una caption sporge, il rettangolo blu si allarga del
+     * necessario (i figli vengono riportati alle loro coordinate assolute, come in {@link #refitBoundary}).
+     */
+    private void fitBoundaryToCaptions(AreaState st, List<int[]> captions) {
+        if (captions.isEmpty()) {
+            return;
+        }
+        int bx = st.boundary.getX();
+        int by = st.boundary.getY();
+        int right = bx + st.boundary.getWidth();
+        int bottom = by + st.boundary.getHeight();
+        int nx = bx;
+        int ny = by;
+        int nr = right;
+        int nb = bottom;
+        int pad = 8;
+        for (int[] c : captions) {
+            nx = Math.min(nx, c[0] - pad);
+            ny = Math.min(ny, c[1] - BOUNDARY_TITLE / 2);
+            nr = Math.max(nr, c[0] + c[2] + pad);
+            nb = Math.max(nb, c[1] + c[3] + pad);
+        }
+        int leftLimit = Integer.MIN_VALUE;                            // mai sopra gli attori: il boundary non scavalca la loro colonna
+        for (IActorUIModel a : st.actorViews.values()) {
+            leftLimit = Math.max(leftLimit, a.getX() + Math.max(ACTOR_W, actorCaptionWidth(a)) / 2 + ACTOR_W / 2 + 10);
+        }
+        nx = Math.max(nx, Math.min(bx, leftLimit));
+        ny = Math.max(ny, NORMALIZE_MARGIN / 2);
+        if (nx == bx && ny == by && nr == right && nb == bottom) {
+            return;
+        }
+        List<IUseCaseUIModel> inside = insideViews(st);
+        int[][] pos = new int[inside.size()][];
+        for (int i = 0; i < inside.size(); i++) {
+            pos[i] = new int[]{inside.get(i).getX(), inside.get(i).getY()};
+        }
+        st.boundary.setBounds(nx, ny, nr - nx, nb - ny);
+        for (int i = 0; i < inside.size(); i++) {
+            IUseCaseUIModel v = inside.get(i);
+            if (v.getX() != pos[i][0] || v.getY() != pos[i][1]) {
+                v.setBounds(pos[i][0], pos[i][1], v.getWidth(), v.getHeight());
+            }
+        }
+        logSink.accept("Diagramma '" + st.area.label() + "': System Boundary allargato per contenere le etichette dei connettori.");
     }
 
     /** (x, y, w, h) di una caption per reflection; null se non leggibile o priva di dimensioni. */
@@ -2698,7 +3049,14 @@ public final class UseCaseDiagramGenerator {
         }
         int width = ((Number) w).intValue();
         int height = ((Number) h).intValue();
-        return width <= 0 || height <= 0 ? null : new int[]{((Number) x).intValue(), ((Number) y).intValue(), width, height};
+        // v7.3 - caption appena creata e non ancora dimensionata da VP: ingombro stimato di "<<Include>>"/"<<Extend>>"
+        if (width <= 0) {
+            width = 72;
+        }
+        if (height <= 0) {
+            height = 16;
+        }
+        return new int[]{((Number) x).intValue(), ((Number) y).intValue(), width, height};
     }
 
     /** Sposta la caption e verifica che la nuova posizione sia stata davvero applicata. */

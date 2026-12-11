@@ -125,7 +125,7 @@ public final class CosmicCsvExporter {
                 int[] cfp = calculator.cfpPerSubProcess(fp);
                 for (int i = 0; i < fp.subProcesses.size(); i++) {
                     SubProcess sp = fp.subProcesses.get(i);
-                    String fu = sp.dataMovementType == null ? "" : fur.resolve(sp.functionalUser, null, "E".equalsIgnoreCase(sp.dataMovementType));
+                    String fu = sp.dataMovementType == null ? "" : fur.resolve(sp.functionalUser, null, FunctionalUserResolver.crossesBoundary(sp.dataMovementType));
                     row(sb, uc.id, uc.name, fp.fpId, String.valueOf(sp.step), sp.description,
                             fu == null ? "" : fu,
                             sp.dataGroup == null ? "" : sp.dataGroup,

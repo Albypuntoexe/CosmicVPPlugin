@@ -662,10 +662,12 @@ public final class CosmicPrompts {
             "- WRITE (W): the software stores, creates, inserts, updates, saves, records, changes or deletes data in persistent storage.\n" +
             "Data group (DG) = the set of attributes that is moved (e.g. \"Customer details\", \"Room code\"). Object of interest (OOI) = the thing the data is about (e.g. \"Customer\", \"Room\"). Use the same names for the same thing everywhere in the process.\n" +
             "ONE data group per object of interest and per sentence: never one data group per attribute (not \"Surname\", \"Name\", \"Address\" one by one, but \"Customer details\"); an identifier or a command is its own small data group (\"Reservation ID\", \"Room code\"). Reuse the same data-group and object names that the other sentences of the process already use.\n" +
+            "NAMES: the data group and the object of interest are ALWAYS things of the business domain (Room, Reservation, Customer, Bill...), NEVER an element of the user interface: not \"Search Availability button\", \"Cancel button\", \"Rooms sub-option\", \"Continue\". If the only candidate name is a widget, the movement is either null (rules 2 and 8) or its data group is named after the domain object it concerns (\"Room search criteria\", \"Reservation ID\").\n" +
+            "FUNCTIONAL USER: write the name of the actor as it appears in the actor column (\"Hotel manager\", \"Operator\", \"System timer\"), never \"user\", \"the user\" or \"the actor\". For an Exit write the actor who receives the data.\n" +
             "\n" +
             "DECISION PROCEDURE - read the target sentence and apply the FIRST rule that fits:\n" +
             "1. The sentence only says \"Include UC-...\" (another use case is included) -> null. That use case is measured on its own.\n" +
-            "2. Flow control and navigation -> null: \"The flow of events ends / resumes at step ...\", the user closes, cancels, undoes, does not confirm, chooses \"no\", browses or scrolls the results, or presses a button that carries no new data (Save, Search, Confirm, Continue, Close, Cancel) after the data was already entered.\n" +
+            "2. Flow control and navigation -> null: \"The flow of events ends / resumes at step ...\", the user closes, cancels, undoes, does not confirm, chooses \"no\", browses or scrolls the results, or presses a button that carries no new data (Save, Search, Confirm, Continue, Close, Cancel) after the data was already entered. Pressing Cancel, Continue, Back, Close, OK, Yes or No is ALWAYS null, also in alternative flows and exceptions: these buttons move through the dialogue and carry no data of the domain.\n" +
             "3. The system only CHECKS or VALIDATES data the user has already entered (format, length, range, mandatory fields, \"is valid\", \"is correct\") -> null. If the check looks something up in storage (\"checks that the fiscal code does not already exist in persistent storage\", \"checks if the room is occupied\") -> Read.\n" +
             "4. Error, warning or confirmation message shown by the system (\"The system shows a confirmation message\", \"an error message stating ...\", \"a system error message\") -> X with dataGroup \"Messages\" and objectOfInterest \"Message\". (The application counts the messages of a process only once.)\n" +
             "5. The system asks the user to confirm, or shows a message asking for confirmation -> null.\n" +
@@ -807,9 +809,10 @@ public final class CosmicPrompts {
             "2. A later step starts a NEW FP only if ALL these conditions hold:\n" +
             "   (a) the step is performed by a functional user, NEVER by \"System\" (the user presses, clicks, selects, submits, confirms; a timer or an external system sends something);\n" +
             "   (b) the previous FP is already COMPLETE: before this step the system has ALREADY delivered a RESULT to the user (it displayed or listed data coming from storage, or showed a confirmation/error message) or it has stored data;\n" +
-            "   (c) the step asks the system for NEW work.\n" +
+            "   (c) the step sends a NEW, INDEPENDENT set of data or request: the user ENTERS a new data set (types/fills in new values) or asks for something that does NOT depend on the result just shown.\n" +
             "3. These are NOT results, so they do not complete an FP: an empty or blank form, a form with editable fields or filters to fill in, static drop-down lists, a message that asks the user to confirm, a screen layout. After a step that only opens a form there is NO new FP until a result has been delivered.\n" +
             "4. These steps NEVER start a new FP: filling in or correcting the fields of the form just shown, choosing options of that same form, pressing Save/Search/Confirm after filling in the form, closing, cancelling, undoing, browsing the results, \"the flow of events resumes/ends\", and every step of an alternative flow or exception.\n" +
+            "4b. SELECTING an item from the list or details the system has JUST shown (\"selects a room code\", \"presses 'Reservation' relating to the reservation of his interest\", \"clicks the row of the customer\") does NOT start a new FP: the choice depends on that answer and continues the SAME transaction. The same holds for the item chosen from the result of an included use case, and for the FINAL confirmation of the data already entered (\"confirms\", \"presses Save\", \"clicks Continue\").\n" +
             "5. A step \"Include UC-...\" is NOT a triggering event: the included use case is a separate process measured elsewhere. A user step that comes AFTER an include starts a new FP only if rules 2-4 allow it.\n" +
             "6. When in doubt, DO NOT split: one FP is the default.\n" +
             "\n" +
@@ -843,7 +846,7 @@ public final class CosmicPrompts {
             "Answer: {\"processes\": [{\"triggeringStep\": \"1\", \"triggeringEvent\": \"The user clicks the \\\"Cancel\\\" button for the given reservation ID\"}]}\n" +
             "(Step 3 only answers the confirmation request of step 2: no result had been delivered yet.)\n" +
             "\n" +
-            "Example 3 - use case \"Reserve rooms\" (three FPs)\n" +
+            "Example 3 - use case \"Reserve rooms\" (two FPs)\n" +
             "1\tOperator\tThe actor clicks the \"Reserve rooms\" relating to the rooms of his interest.\n" +
             "2\tSystem\tThe system reads from persistent storage the room details and searches for the requestable room services for the selected rooms.\n" +
             "3\tSystem\tThe system lists the selected rooms. For each room, the system lists the requestable services.\n" +
@@ -853,10 +856,10 @@ public final class CosmicPrompts {
             "7\tOperator\tThe user optionally enters the customer's details and fills in the selection for the reservation details.\n" +
             "8\tSystem\tThe system stores the reservation header.\n" +
             "9\tSystem\tThe system shows a confirmation message\n" +
-            "Answer: {\"processes\": [{\"triggeringStep\": \"1\", \"triggeringEvent\": \"The actor clicks the \\\"Reserve rooms\\\" relating to the rooms of his interest\"}, {\"triggeringStep\": \"4\", \"triggeringEvent\": \"The user presses \\\"Reservation\\\" relating to the reservation details of his interest\"}, {\"triggeringStep\": \"7\", \"triggeringEvent\": \"The user enters the customer's details and fills in the selection for the reservation details\"}]}\n" +
-            "(After step 3 the rooms were listed: the first FP is complete, so the press of step 4 is a new triggering event. After step 6 the reservation details were listed: complete again, so step 7 is a new triggering event.)\n" +
+            "Answer: {\"processes\": [{\"triggeringStep\": \"1\", \"triggeringEvent\": \"The actor clicks the \\\"Reserve rooms\\\" relating to the rooms of his interest\"}, {\"triggeringStep\": \"7\", \"triggeringEvent\": \"The user enters the customer's details and fills in the selection for the reservation details\"}]}\n" +
+            "(Step 4 only SELECTS one of the items listed in step 3 (rule 4b): same transaction. Step 7 ENTERS a new data set, the customer's details, after the system answered in step 6: new triggering event.)\n" +
             "\n" +
-            "Example 4 - use case \"Room change\" (three FPs)\n" +
+            "Example 4 - use case \"Room change\" (two FPs)\n" +
             "1\tHotel manager\tThe user clicks the \"Change room\" link for the given customer\n" +
             "2\tSystem\tThe system searches for all rooms of the given type to accommodate the number of guests.\n" +
             "3\tSystem\tFor each room, the system checks if it is in the Commission file or in the Booked Room file in the given date interval.\n" +
@@ -869,10 +872,10 @@ public final class CosmicPrompts {
             "10\tSystem\tThe system shows a confirmation message.\n" +
             "Alternative flow no. 1\n" +
             "5.a1\tHotel manager\tThe user presses the \"Close\" button. The flow of events ends.\n" +
-            "Answer: {\"processes\": [{\"triggeringStep\": \"1\", \"triggeringEvent\": \"The user clicks the \\\"Change room\\\" link for the given customer\"}, {\"triggeringStep\": \"5\", \"triggeringEvent\": \"The user selects a new room code for the customer and clicks the \\\"search services\\\" button\"}, {\"triggeringStep\": \"8\", \"triggeringEvent\": \"The user optionally enters the requestable services for the new room\"}]}\n" +
-            "(Step 4 listed the available rooms and step 7 listed the room details: after each of them the system delivered a result and waits, so steps 5 and 8 are new triggering events. In step 5, selecting the room and pressing \"search services\" is ONE event: the button only submits the data selected in the same step.)\n" +
+            "Answer: {\"processes\": [{\"triggeringStep\": \"1\", \"triggeringEvent\": \"The user clicks the \\\"Change room\\\" link for the given customer\"}, {\"triggeringStep\": \"8\", \"triggeringEvent\": \"The user optionally enters the requestable services for the new room\"}]}\n" +
+            "(Step 5 SELECTS one of the rooms listed in step 4 (rule 4b): it continues the first transaction. Step 8 ENTERS a new data set, the services of the new room, after the answer of step 7: new triggering event.)\n" +
             "\n" +
-            "Example 5 - use case \"Edit reservation\" (three FPs, an include counts as a delivered result)\n" +
+            "Example 5 - use case \"Edit reservation\" (one FP: choices from shown results and confirmations are not new events)\n" +
             "1\tOperator\tThe user selects the \"Edit reservation details\".\n" +
             "2\tSystem\tThe system displays a form containing the reservation filters.\n" +
             "3\tOperator\tThe user fills in the filters.\n" +
@@ -883,8 +886,8 @@ public final class CosmicPrompts {
             "8\tOperator\tThe user presses \"Reservation\" relating to the reservation details of his interest and confirms.\n" +
             "9\tSystem\tThe system updates the customer's details and stores the Reservation header.\n" +
             "10\tSystem\tThe system displays a confirmation message\n" +
-            "Answer: {\"processes\": [{\"triggeringStep\": \"1\", \"triggeringEvent\": \"The user selects the \\\"Edit reservation details\\\"\"}, {\"triggeringStep\": \"5\", \"triggeringEvent\": \"The actor presses \\\"Reserve rooms\\\" relating to the rooms of his interest\"}, {\"triggeringStep\": \"8\", \"triggeringEvent\": \"The user presses \\\"Reservation\\\" relating to the reservation details of his interest\"}]}\n" +
-            "(Step 3 only fills in the form shown in step 2, so it is not a new event. The included use case of step 4 is a separate process that already delivered the available rooms, so step 5 is a new event. Step 7 lists data, so step 8 is a new event.)\n" +
+            "Answer: {\"processes\": [{\"triggeringStep\": \"1\", \"triggeringEvent\": \"The user selects the \\\"Edit reservation details\\\"\"}]}\n" +
+            "(Step 3 only fills in the form shown in step 2. Step 5 selects rooms from the result of the included use case and step 8 selects a listed item and confirms (rule 4b): no step enters a new, independent data set, so there is ONE FP.)\n" +
             "\n" +
             "Example 6 - use case \"Book a room\" (one FP, includes are separate processes)\n" +
             "1\tOperator\tThe user selects the \"Book a room\" Link\n" +

@@ -120,6 +120,15 @@ public final class StepAnalyzer {
             "\\b(?:confirms?|does\\s+not\\s+confirm|doesn't\\s+confirm|cancels?|closes?|undo(?:es)?|browses?|scrolls?|abandons?|aborts?|"
                     + "dismisses?|declines?)\\b|\\bexecutes?\\s+the\\s+search\\b|\\b(?:chooses?|selects?)\\s+['\"]?(?:yes|no)\\b"
                     + "|^the\\s+flow\\s+of\\s+events");
+    /**
+     * v7.3 - Pulsanti di puro CONTROLLO del flusso ("clicks the 'Continue' button", "presses Back", "clicks OK"): non trasportano dati del
+     * dominio in nessun flusso (principale o alternativo). Nel CSV della v7.1 "The hotel manager clicks the 'Continue' button" (UC-GES-01.3,
+     * flusso alternativo) era un Entry con OOI vuoto perche' nei flussi alternativi solo i verbi di CONTROL_VERB erano riconosciuti.
+     */
+    private static final Pattern CONTROL_BUTTON = Pattern.compile(
+            "\\b(?:clicks?|presses|press|taps?|selects?|chooses?|hits?|pushes)\\s+(?:on\\s+)?(?:the\\s+)?[\"']?\\s*"
+                    + "(?:continue|back|go\\s+back|close|cancel|ok|okay|yes|no|done|exit|return|abort|dismiss)\\s*[\"']?"
+                    + "(?:\\s+(?:button|link|key|icon|option))?(?:\\s*[.,;]|\\s+(?:to|and|again)\\b|\\s*$)");
     private static final Pattern CLAUSE_SPLIT = Pattern.compile("\\band\\b|\\bthen\\b|[,;:]");
 
     /**
@@ -160,7 +169,25 @@ public final class StepAnalyzer {
     /** true se la frase ha solo valore di controllo del flusso (conferma, chiusura, annullamento, scorrimento dei risultati...). */
     public static boolean isControl(String text) {
         String t = norm(text);
-        return !t.isEmpty() && !isDataEntry(t) && CONTROL_VERB.matcher(t).find();
+        return !t.isEmpty() && !isDataEntry(t) && (CONTROL_VERB.matcher(t).find() || CONTROL_BUTTON.matcher(t).find());
+    }
+
+    /** v7.3 - true se il passo preme un pulsante di puro controllo (Cancel, Continue, Back, Close, OK, Yes/No...). */
+    public static boolean isControlButton(String text) {
+        String t = norm(text);
+        return !t.isEmpty() && CONTROL_BUTTON.matcher(t).find() && !hasItemComplement(t);
+    }
+
+    /**
+     * v7.3 - true se il passo SCEGLIE un elemento (da un elenco): "selects a new room code", "presses 'Reservation' relating to the
+     * reservation of his interest". Non e' una selezione un passo in cui l'utente DIGITA nuovi valori (fills in, enters, modifies...).
+     */
+    public static boolean isSelection(String text) {
+        String t = norm(text);
+        if (t.isEmpty()) return false;
+        String unquoted = t.replaceAll("\"[^\"]*\"|(?<![\\w])'[^']*'(?![\\w])", " ");
+        if (DATA_VERB.matcher(unquoted).find()) return false;
+        return SELECT_VERB.matcher(unquoted).find() || (isClickOnly(t) && hasItemComplement(t));
     }
 
     /**
@@ -277,6 +304,19 @@ public final class StepAnalyzer {
     /** true se il sistema stampa/calcola/totalizza (la fonte dei dati e' l'archivio: serve una Read a monte). */
     public static boolean isPrintOrCalc(String text) {
         return PRINT_CALC.matcher(norm(text)).find();
+    }
+
+    private static final Pattern MESSAGE_CUE = Pattern.compile("\\b(?:message|error|warning|notification|alert)\\b");
+
+    /**
+     * v7.3 - true se il passo di sistema MOSTRA o ELENCA dati archiviati all'utente (un elenco di risultati, i dettagli di un elemento): non
+     * una form vuota, non una richiesta di conferma, non un messaggio. E' la risposta da cui l'utente puo' poi SCEGLIERE un elemento.
+     */
+    public static boolean deliversList(String actorCell, String text) {
+        if (!isSystemStep(actorCell, text)) return false;
+        String t = norm(text);
+        if (isBlankForm(t) || asksConfirmation(t) || MESSAGE_CUE.matcher(t).find()) return false;
+        return DELIVER_VERB.matcher(t).find();
     }
 
     /** true se il passo di sistema recupera o mostra dati archiviati (search/read/list/display) e non e' una form vuota o una richiesta di conferma. */

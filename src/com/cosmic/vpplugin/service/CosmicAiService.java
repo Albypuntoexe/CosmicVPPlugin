@@ -783,8 +783,14 @@ public final class CosmicAiService {
      * v6.2 - Versione del plugin e riepilogo dei comportamenti attesi, scritti nel log di ogni Analizza / Rimisura e nel
      * messaggio di caricamento: e' l'unico modo di sapere QUALE jar sta girando su VP (se manca, e' una build precedente).
      */
-    public static final String PLUGIN_VERSION = "7.2";
-    public static final String BUILD_FEATURES = "v7.2 = misura COSMIC: nessuna Entry forzata (un click che apre solo una schermata/form non e' un data movement; "
+    public static final String PLUGIN_VERSION = "7.3";
+    public static final String BUILD_FEATURES = "v7.3 = extension point segnaposto 'ExtensionPoint' eliminati dal modello (letti come figli dello "
+            + "use case), gerarchie di attori solo da dichiarazioni esplicite anche nel testo introduttivo e sottotipi mostrati solo nelle aree che "
+            + "li coinvolgono, colonne di use case a gradini, etichette <<include>>/<<extend>> fra i bordi degli ovali e dentro il boundary, "
+            + "margine sinistro degli attori; COSMIC: pulsanti di controllo (Continue/Cancel/Back...) mai Entry, nuovo FP solo per un nuovo "
+            + "insieme di dati o una richiesta indipendente (non per la scelta dall'elenco appena mostrato), fusione degli FP Entry+Messaggi, "
+            + "Entry mancante ricostruito solo con prove, data group/OOI del dominio (mai widget), FU canonico anche sugli Exit; "
+            + "v7.2 = misura COSMIC: nessuna Entry forzata (un click che apre solo una schermata/form non e' un data movement; "
             + "l'Entry e' l'invio dei dati o il click che porta un identificativo/richiesta), regole di prompt.py applicate anche in Java (suggerimenti + "
             + "controlli che correggono senza inventare), processi funzionali multipli solo dopo un risultato consegnato, include Caso A/B ed extend "
             + "separati, deduplicazione rigorosa per (tipo, data group, oggetto), Read implicita per stampa/calcolo, Functional User risolto sugli attori "
@@ -1015,7 +1021,10 @@ public final class CosmicAiService {
         }
         // gerarchia: per ogni attore dello use case (anche quelli non associati perche' ridondanti) si garantiscono nell'area i genitori
         // e i figli dichiarati, collegati da parentActorIds/childActorIds; il generatore li disegna con le IGeneralization
-        for (String name : canonicalNames) ensureActorHierarchy(currentModel, area, catalog, name, new HashSet<>());
+        // v7.3 - ...ma SOLO fra attori COINVOLTI nell'area (associati a un suo use case o dichiarati dalla sua sezione): niente sovra-propagazione
+        for (String name : canonicalNames) {
+            ensureActorHierarchy(currentModel, area, catalog, name, new HashSet<>(), chunk.functionalAreaRef, chunk.functionalAreaName);
+        }
         // v7.2 - Functional User ripulito e risolto sugli attori REALI dello use case (mai "5.1 User", mai celle vuote su un Entry, mai "user")
         int fuFixed = FunctionalUserResolver.normalizeUseCase(currentModel, uc);
         if (fuFixed > 0) uc.notes.add("Functional User normalizzato su " + fuFixed + " data movement (attori dello use case al posto di valori generici o sporchi).");
@@ -1039,8 +1048,19 @@ public final class CosmicAiService {
      * v7.1 - Crea nell'area (se mancano) i genitori e i figli di {@code name} secondo il catalogo del documento e li collega
      * ({@link FunctionalArea#linkSpecialization}). Senza catalogo (modello caricato da file) si propaga la gerarchia che lo stesso attore ha
      * gia' in un'altra area: lo stesso nome = lo stesso attore (e lo stesso IActor su VP).
+     *
+     * <p>v7.3 - NIENTE SOVRA-PROPAGAZIONE. Prima ogni attore portava nel diagramma dell'area TUTTA la sua famiglia: in "Reservation Management"
+     * l'Operator trascinava Hotel Operator e Agency Operator anche se nessuno use case dell'area li coinvolge (il riferimento
+     * diagrams_correct mostra solo Operator e Hotel Manager). Ora un parente si aggiunge all'area, e la generalizzazione si disegna, solo se
+     * l'attore e' COINVOLTO nell'area: e' gia' attore di un suo use case, oppure la SEZIONE dell'area lo dichiara esplicitamente nella propria
+     * specifica (F-PRE-00 "Book a room": "Operator (Hotel operator or Agency operator)"). La restrizione vale per i SOTTOTIPI (verso il
+     * basso); i supertipi di un attore coinvolto restano sempre, perche' la generalizzazione spiega da chi l'attore eredita le
+     * associazioni. La gerarchia resta un fatto del catalogo; cambia
+     * solo DOVE viene mostrata: in ogni package compaiono gli attori che vi partecipano. L'ordine di elaborazione non conta: quando il
+     * sottotipo diventa attore di un use case dell'area, il legame con il supertipo gia' presente si crea dal lato del sottotipo.</p>
      */
-    private static void ensureActorHierarchy(CosmicJsonModel model, FunctionalArea area, ActorCatalog catalog, String name, Set<String> visited) {
+    private static void ensureActorHierarchy(CosmicJsonModel model, FunctionalArea area, ActorCatalog catalog, String name, Set<String> visited,
+                                             String areaRef, String areaName) {
         String key = ActorCatalog.key(name);
         if (!visited.add(key)) return;
         Actor actor = findOrCreateActorByName(model, area, name);
@@ -1057,16 +1077,23 @@ public final class CosmicAiService {
             for (Actor p : other.parentsOf(twin)) if (!containsIgnoreCase(parentNames, p.name)) parentNames.add(p.name);
             for (Actor c : other.childrenOf(twin)) if (!containsIgnoreCase(childNames, c.name)) childNames.add(c.name);
         }
-        for (String pn : parentNames) {
+        for (String pn : parentNames) {                 // i supertipi di un attore coinvolto si mostrano sempre (come prima)
             Actor parent = findOrCreateActorByName(model, area, pn);
             area.linkSpecialization(actor, parent);
-            ensureActorHierarchy(model, area, catalog, pn, visited);
+            ensureActorHierarchy(model, area, catalog, pn, visited, areaRef, areaName);
         }
-        for (String cn : childNames) {
+        for (String cn : childNames) {                  // v7.3: i sottotipi solo se coinvolti nell'area
+            if (!involvedInArea(area, catalog, cn, areaRef, areaName)) continue;
             Actor child = findOrCreateActorByName(model, area, cn);
             area.linkSpecialization(child, actor);
-            ensureActorHierarchy(model, area, catalog, cn, visited);
+            ensureActorHierarchy(model, area, catalog, cn, visited, areaRef, areaName);
         }
+    }
+
+    /** v7.3 - L'attore partecipa all'area: e' gia' fra i suoi attori (associato a un use case) o la sezione dell'area lo dichiara. */
+    static boolean involvedInArea(FunctionalArea area, ActorCatalog catalog, String actorName, String areaRef, String areaName) {
+        if (area.findActorByName(actorName) != null) return true;
+        return catalog != null && catalog.scopeInvolves(areaRef, areaName, actorName);
     }
 
     /** v7.0 - Use case che dichiarano "Generalization of" verso {@code childId} (i suoi padri astratti), dal documento. */
