@@ -66,7 +66,7 @@ public final class UseCaseDescription {
 
     /**
      * Il blocco generato ("--- COSMIC Functional Processes ..."): processi funzionali con i loro data movement e le NOTE di misura
-     * (frammento incluso, passi ereditati, Entry ricostruita, processi fusi). "" se non c'e' nulla da riportare.
+     * (frammento incluso, passi ereditati, Read implicita, processi fusi). "" se non c'e' nulla da riportare.
      */
     public static String cosmicBlock(UseCase uc) {
         boolean any = false;

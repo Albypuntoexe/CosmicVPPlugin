@@ -224,7 +224,7 @@ public final class UseCaseChunker {
     /**
      * v7.1 - Costruisce il catalogo degli attori: prima la sezione/tabella degli attori (se c'e'), poi le celle "Primary actor" di
      * tutti gli use case E delle sezioni (una sezione come "Book a room" non e' uno use case, ma la sua cella attore e' pur sempre una
-     * dichiarazione valida), infine il ripiego sui nomi composti. Le note del catalogo finiscono nei warning del risultato.
+     * dichiarazione valida), (dalla v7.2 senza il ripiego sui nomi composti). Le note del catalogo finiscono nei warning del risultato.
      */
     private static ActorCatalog buildActorCatalog(List<RawBlock> blocks, Structure structure, List<String> warnings) {
         ActorCatalog catalog = new ActorCatalog();
@@ -241,7 +241,9 @@ public final class UseCaseChunker {
                 catalog.noteCell(raw);
             }
         }
-        catalog.inferFromNames();
+        // v7.2 - NIENTE deduzione dai suffissi dei nomi: una generalizzazione fra attori esiste solo se il documento la dichiara
+        // (colonne/frasi di specializzazione, parentesi). Dedurre "is-a" da due nomi che finiscono con la stessa parola inventava
+        // gerarchie UML false e alterava i Functional User della misura COSMIC.
         warnings.addAll(catalog.notes());
         return catalog;
     }

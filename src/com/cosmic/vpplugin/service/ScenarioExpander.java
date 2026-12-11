@@ -181,6 +181,63 @@ public final class ScenarioExpander {
     }
 
     // ======================================================================
+    // v7.2 - Riferimenti "executes the main scenario of UC-X" dentro una frase
+    // ======================================================================
+
+    /** "... and executes the main scenario of UC-GES-03.2": richiamo di un altro use case dentro la frase di un passo. */
+    private static final Pattern EXEC_REF = Pattern.compile(
+            "(?i)\\b(?:executes?|executing|performs?|performing|runs?|running)\\s+(?:the\\s+)?(?:main\\s+scenario\\s+of\\s+)?(?:use\\s+case\\s+)?"
+                    + "(UC[-_]?[A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)*)");
+    private static final Pattern EXEC_CLAUSE = Pattern.compile(
+            "(?i)\\s*(?:[,;]\\s*|\\band\\s+(?:then\\s+)?)?\\b(?:executes?|executing|performs?|performing|runs?|running)\\s+(?:the\\s+)?"
+                    + "(?:main\\s+scenario\\s+of\\s+)?(?:use\\s+case\\s+)?UC[-_]?[A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)*(?:\\s*\\([^)]*\\))?");
+
+    /** Id dello use case richiamato con "executes (the main scenario of) UC-X", altrimenti null. Le righe "Include UC-..." non contano. */
+    public static String executesTargetOf(String sentence) {
+        if (sentence == null || UseCaseChunk.includeTargetOf(sentence) != null) return null;
+        Matcher m = EXEC_REF.matcher(sentence);
+        if (!m.find()) return null;
+        return m.group(1).replaceAll("[.\\-_]+$", "");
+    }
+
+    /**
+     * v7.2 - Una frase come "The user fills in the fiscal code field and executes the main scenario of UC-GES-03.2" (UC-PRE-02, passo 6)
+     * contiene DUE cose: l'inserimento dei dati (che appartiene a questo processo) e il richiamo di un altro use case, che e' un processo
+     * autonomo gia' misurato nel suo use case (Caso B): non va contato anche qui. La clausola del richiamo viene tolta dal testo da misurare
+     * (resta l'inserimento dei dati). Se dopo averla tolta non resta una frase di senso compiuto ("The user executes the main scenario of
+     * UC-X"), la riga diventa una riga di include "Include UC-X (...)": nessun data movement, come per gli altri include autonomi.
+     *
+     * @param e scenario da modificare sul posto (le righe sostituite mantengono etichetta, attore e sezione)
+     * @return una nota per ogni riga riscritta
+     */
+    public static List<String> rewriteExecuteReferences(Expanded e) {
+        List<String> notes = new ArrayList<>();
+        for (int i = 0; i < e.rows.size(); i++) {
+            StepRow r = e.rows.get(i);
+            String target = executesTargetOf(r.text);
+            if (target == null) continue;
+            String stripped = EXEC_CLAUSE.matcher(r.text).replaceFirst("").replaceAll("\\s+", " ").trim();
+            boolean hadDot = r.text.trim().endsWith(".");
+            stripped = stripped.replaceAll("[\\s,;.]+$", "").replaceAll("(?i)\\s+(?:and|then)$", "").trim();
+            if (stripped.split("\\s+").length >= 4) {
+                String text = stripped + (hadDot ? "." : "");
+                e.rows.set(i, new StepRow(r.label, r.actor, text, r.section, r.main));
+                notes.add("Passo " + r.label + ": il richiamo di [" + target + "] (\"" + abbreviateText(r.text, 70) + "\") e' un processo autonomo misurato "
+                        + "nel proprio use case (Caso B): qui si misura solo la parte che precede il richiamo.");
+            } else {
+                e.rows.set(i, new StepRow(r.label, r.actor, "Include " + target + " (" + r.text.trim().replaceAll("[.]+$", "") + ")", r.section, r.main));
+                notes.add("Passo " + r.label + ": richiamo di [" + target + "] trattato come include autonomo (Caso B): misurato nel proprio use case, non qui.");
+            }
+        }
+        return notes;
+    }
+
+    private static String abbreviateText(String s, int max) {
+        String t = s.replaceAll("\\s+", " ").trim();
+        return t.length() <= max ? t : t.substring(0, max) + "...";
+    }
+
+    // ======================================================================
     // Generalizzazione: i figli ereditano i passi del padre astratto
     // ======================================================================
 

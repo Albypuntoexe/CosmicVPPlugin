@@ -37,16 +37,22 @@ import java.util.regex.Pattern;
  *       riga) o "Generalization of / Specializations / Children" (il valore sono i figli della riga);</li>
  *   <li>frasi: "A and B are specializations of C", "A is a kind of C", "C is generalized into A and B", "C generalizes A and B",
  *       "A specializes C", "A is generalized by C", "C can be either A or B", "A e B sono specializzazioni di C", ...</li>
- *   <li>(ripiego, segnalato nei warning) nomi composti: "Hotel operator" e "Operator" compaiono entrambi come attori e il secondo
- *       e' la parte finale del primo, che non ha altro genitore dichiarato.</li>
+ *   <li>(DISATTIVATO dalla v7.2) nomi composti: "Hotel operator" e "Operator" compaiono entrambi come attori e il secondo e' la parte
+ *       finale del primo. Non e' piu' una prova di specializzazione: serve una dichiarazione esplicita nel documento.</li>
  * </ul>
  * Le forme deboli ("is a", "can be", "extends") si accettano solo fra nomi GIA' noti come attori, cosi' una frase come
  * "The operator is a person who ..." non crea attori fasulli.
  */
 public final class ActorCatalog {
 
-    /** Interruttore del ripiego sui nomi composti (vedi javadoc di classe). */
-    static boolean INFER_FROM_NAMES = true;
+    /**
+     * v7.2 - Interruttore del ripiego sui nomi composti (vedi javadoc di classe). SPENTO: due attori che condividono solo l'ultima parola
+     * del nome ("Hotel manager" e "Manager") non sono per questo in relazione {@code is-a}; dedurlo inventerebbe gerarchie UML che il
+     * documento non dichiara e altererebbe i Functional User della misura COSMIC. Le generalizzazioni fra attori nascono SOLO da quelle
+     * dichiarate esplicitamente nel documento dei requisiti. Il metodo {@link #inferFromNames()} resta per compatibilita' ma, a
+     * interruttore spento, non fa nulla (e {@code UseCaseChunker} non lo chiama piu').
+     */
+    static boolean INFER_FROM_NAMES = false;
 
     private static final List<String> NA = Arrays.asList("n/a", "na", "none", "-", "tbd", "nessuno", "nessun attore");
     private static final Set<String> STOP_WORDS = new LinkedHashSet<>(Arrays.asList(

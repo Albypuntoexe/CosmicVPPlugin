@@ -4,7 +4,9 @@ import com.cosmic.vpplugin.model.CosmicJsonModel.FunctionalProcess;
 import com.cosmic.vpplugin.model.CosmicJsonModel.SubProcess;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 
 /**
  * v7.0 - Controllo COSMIC sui processi funzionali ottenuti dalla segmentazione, PRIMA di salvarli nel modello.
@@ -29,12 +31,26 @@ public final class FpNormalizer {
 
     /** Entry + (Write o Exit): la struttura minima di un processo funzionale. Un processo con frasi non misurate conta come completo. */
     public static boolean isComplete(FunctionalProcess fp) {
+        return isComplete(fp, Collections.<String>emptySet());
+    }
+
+    /**
+     * v7.2 - Come {@link #isComplete(FunctionalProcess)}, ma l'Entry deve essere PROPRIO del processo: un Entry che arriva dai passi di un
+     * frammento incluso non autonomo (Caso A, {@code inlinedFrom} valorizzato) non e' l'evento scatenante di questo processo. Senza questa
+     * regola un processo fatto solo da "click Add guest" + passi del frammento "Select customer" risultava completo grazie all'Entry del
+     * frammento e restava un falso FP separato. I passi ereditati da un genitore astratto ({@code inheritedFromIds}) invece sono a tutti gli
+     * effetti passi del figlio concreto e contano come propri.
+     */
+    public static boolean isComplete(FunctionalProcess fp, Set<String> inheritedFromIds) {
         boolean entry = false;
         boolean writeOrExit = false;
         for (SubProcess sp : fp.subProcesses) {
             if (sp.unmeasured) return true;               // dato mancante: non si giudica
-            if ("E".equals(sp.dataMovementType)) entry = true;
-            else if ("X".equals(sp.dataMovementType) || "W".equals(sp.dataMovementType)) writeOrExit = true;
+            if ("E".equals(sp.dataMovementType)) {
+                if (sp.inlinedFrom == null || inheritedFromIds.contains(sp.inlinedFrom)) entry = true;
+            } else if ("X".equals(sp.dataMovementType) || "W".equals(sp.dataMovementType)) {
+                writeOrExit = true;
+            }
         }
         return entry && writeOrExit;
     }
@@ -47,6 +63,11 @@ public final class FpNormalizer {
      * @return i processi finali, rinumerati; mai vuota se {@code fps} non e' vuota
      */
     public static List<FunctionalProcess> mergeIncomplete(List<FunctionalProcess> fps, List<String> notes) {
+        return mergeIncomplete(fps, notes, Collections.<String>emptySet());
+    }
+
+    /** v7.2 - Come {@link #mergeIncomplete(List, List)} con l'elenco dei genitori astratti i cui passi contano come propri. */
+    public static List<FunctionalProcess> mergeIncomplete(List<FunctionalProcess> fps, List<String> notes, Set<String> inheritedFromIds) {
         List<FunctionalProcess> merged = new ArrayList<>();
         FunctionalProcess carry = null;
         for (int i = 0; i < fps.size(); i++) {
@@ -56,13 +77,13 @@ public final class FpNormalizer {
                 fp = concat(carry, fp);
                 carry = null;
             }
-            if (!isComplete(fp) && !last) {
+            if (!isComplete(fp, inheritedFromIds) && !last) {
                 notes.add("Il processo avviato da \"" + abbreviate(fp.triggeringEvent) + "\" e' incompleto (serve un Entry e almeno un "
                         + "Write o un Exit): lo fondo col processo successivo.");
                 carry = fp;
                 continue;
             }
-            if (!isComplete(fp) && last && !merged.isEmpty()) {
+            if (!isComplete(fp, inheritedFromIds) && last && !merged.isEmpty()) {
                 FunctionalProcess previous = merged.remove(merged.size() - 1);
                 notes.add("L'ultimo processo, avviato da \"" + abbreviate(fp.triggeringEvent) + "\", e' incompleto: lo fondo col precedente.");
                 fp = concat(previous, fp);

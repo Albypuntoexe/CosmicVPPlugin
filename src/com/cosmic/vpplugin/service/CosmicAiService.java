@@ -783,8 +783,13 @@ public final class CosmicAiService {
      * v6.2 - Versione del plugin e riepilogo dei comportamenti attesi, scritti nel log di ogni Analizza / Rimisura e nel
      * messaggio di caricamento: e' l'unico modo di sapere QUALE jar sta girando su VP (se manca, e' una build precedente).
      */
-    public static final String PLUGIN_VERSION = "7.1";
-    public static final String BUILD_FEATURES = "v7.1 = UML/rendering: sezioni del documento (es. 'Book a room') come package e non come use case, "
+    public static final String PLUGIN_VERSION = "7.2";
+    public static final String BUILD_FEATURES = "v7.2 = misura COSMIC: nessuna Entry forzata (un click che apre solo una schermata/form non e' un data movement; "
+            + "l'Entry e' l'invio dei dati o il click che porta un identificativo/richiesta), regole di prompt.py applicate anche in Java (suggerimenti + "
+            + "controlli che correggono senza inventare), processi funzionali multipli solo dopo un risultato consegnato, include Caso A/B ed extend "
+            + "separati, deduplicazione rigorosa per (tipo, data group, oggetto), Read implicita per stampa/calcolo, Functional User risolto sugli attori "
+            + "reali, CSV senza righe vuote ne' CFP:0, catalogo attori senza inferenza dai nomi; "
+            + "v7.1 = UML/rendering: sezioni del documento (es. 'Book a room') come package e non come use case, "
             + "generalizzazione di attori (IGeneralization) end-to-end con nomi attore normalizzati, ogni <<extend>> con entrambi i capi sul "
             + "diagramma e extension point col nome vero dello use case che estende, generalizzazioni fra use case con IGeneralization diretto, "
             + "ISystem unico col nome pulito, nessun diagramma tagliato (normalizzazione delle coordinate dopo il layout); "
@@ -878,6 +883,14 @@ public final class CosmicAiService {
                 + (previous != null ? " Gli elementi gia' presenti su VP vengono riusati, non duplicati." : ""));
     }
 
+    /** v7.2 - "N CFP" solo per cio' che e' stato misurato; mai "0 CFP" per astratti, frammenti, contenitori o misure fallite. */
+    static String cfpText(UseCaseReport r) {
+        if (r == null) return "non misurato";
+        if (!r.measurable) return "abstract".equals(r.role) ? "astratto (non misurato)" : "frammento (misurato nei chiamanti)";
+        if (r.composite) return "contenitore (misurato negli use case inclusi)";
+        return r.totalCfp > 0 ? r.totalCfp + " CFP" : "non misurato";
+    }
+
     /** Misura -> modello -> diagramma -> CFP -> UI, per UN use case (EDT). */
     private void commitUseCase(UseCaseChunk chunk, UseCaseMeasurer.Outcome measured, int processed, int total, CosmicAnalysisListener ui) {
         CosmicJsonModel model = currentModel;
@@ -908,7 +921,7 @@ public final class CosmicAiService {
             publishCurrentScope();
             ui.onUseCaseProcessed(uc, ucReport, lastReport, processed, total);
             ui.onProgress(processed, total, "UC " + processed + "/" + total + " completato: [" + uc.id + "] " + uc.name
-                    + " -> " + (ucReport == null ? 0 : ucReport.totalCfp) + " CFP");
+                    + " -> " + cfpText(ucReport));
         } finally {
             suppressSync.decrementAndGet();
         }
@@ -975,7 +988,7 @@ public final class CosmicAiService {
             }
         }
         if (actorNames.isEmpty() && !uc.functionalProcesses.isEmpty()) {
-            String fu = firstEntryUser(uc.functionalProcesses.get(0));
+            String fu = firstEntryUser(uc.functionalProcesses.get(0));       // v7.2: gia' ripulito (mai "5.1 User", mai "user")
             if (fu != null) actorNames.add(fu);
         }
         // v7.1 - nomi canonici (stessa grafia ovunque) e niente associazioni RIDONDANTI: se fra gli attori dello use case c'e' un antenato
@@ -1003,6 +1016,9 @@ public final class CosmicAiService {
         // gerarchia: per ogni attore dello use case (anche quelli non associati perche' ridondanti) si garantiscono nell'area i genitori
         // e i figli dichiarati, collegati da parentActorIds/childActorIds; il generatore li disegna con le IGeneralization
         for (String name : canonicalNames) ensureActorHierarchy(currentModel, area, catalog, name, new HashSet<>());
+        // v7.2 - Functional User ripulito e risolto sugli attori REALI dello use case (mai "5.1 User", mai celle vuote su un Entry, mai "user")
+        int fuFixed = FunctionalUserResolver.normalizeUseCase(currentModel, uc);
+        if (fuFixed > 0) uc.notes.add("Functional User normalizzato su " + fuFixed + " data movement (attori dello use case al posto di valori generici o sporchi).");
         return uc;
     }
 
@@ -1065,9 +1081,8 @@ public final class CosmicAiService {
     static String firstEntryUser(FunctionalProcess fp) {
         String fallback = null;
         for (SubProcess sp : fp.subProcesses) {
-            if (sp.functionalUser == null) continue;
-            String u = sp.functionalUser.trim();
-            if (u.isEmpty() || u.equalsIgnoreCase("system") || u.equalsIgnoreCase("the system")) continue;
+            String u = FunctionalUserResolver.cleanActor(sp.functionalUser);       // v7.2: via numerazione, articoli, "user" generico e "System"
+            if (u == null) continue;
             if ("E".equals(sp.dataMovementType)) return u;
             if (fallback == null) fallback = u;
         }
@@ -1174,86 +1189,18 @@ public final class CosmicAiService {
         });
     }
 
+    // v7.2 - i tre CSV sono costruiti da CosmicCsvExporter (classe pura): niente righe per astratti/frammenti/contenitori, niente "0" al posto di
+    // "non misurato", Functional User ripulito.
     private static String buildSummaryCsv(CosmicJsonModel model, CosmicReport report) {
-        Map<String, UseCase> byId = new LinkedHashMap<>();
-        for (UseCase uc : model.allUseCases()) byId.put(uc.id, uc);
-        StringBuilder sb = new StringBuilder();
-        sb.append("Use Case ID;Use Case Name;FP ID;FP Name;Entry;Exit;Read;Write;Total CFP;Warning;Triggering Event;Functional User;Subsystem;Functional Area\n");
-        for (AreaReport area : report.areas) {
-            for (UseCaseReport uc : area.useCases) {
-                UseCase dto = byId.get(uc.id);
-                String subsystem = dto == null || dto.subsystem == null ? "" : dto.subsystem;
-                if (!uc.measurable) {
-                    // v7.0 - astratti e frammenti non sono processi funzionali: nessun "0" (sembrerebbe una misura), solo la spiegazione.
-                    String why = "abstract".equals(uc.role)
-                            ? "Use case astratto: non misurato (si misurano i figli concreti, che ne ereditano i requisiti)"
-                            : "Frammento incluso non autonomo: misurato dentro gli use case che lo includono";
-                    row(sb, uc.id, uc.name, "", "", "", "", "", "", "", why, "", "", subsystem, area.label);
-                    continue;
-                }
-                if (uc.functionalProcesses.isEmpty()) {
-                    String why = uc.composite
-                            ? "Use case composito: coordina use case inclusi gia' misurati (nessun data movement proprio)"
-                            : "Nessun Functional Process misurato";
-                    row(sb, uc.id, uc.name, "", "", "0", "0", "0", "0", "0", why, "", "", subsystem, area.label);
-                    continue;
-                }
-                // v7.0 - un use case puo' avere PIU' Functional Process (uno per ogni triggering event): una riga ciascuno, abbinati per id
-                Map<String, FunctionalProcess> fpById = new LinkedHashMap<>();
-                if (dto != null) {
-                    for (FunctionalProcess f : dto.functionalProcesses) fpById.put(f.fpId, f);
-                }
-                for (FunctionalProcessReport fp : uc.functionalProcesses) {
-                    FunctionalProcess fpDto = fpById.get(fp.fpId);
-                    String fu = fpDto == null ? "" : String.valueOf(firstEntryUser(fpDto) == null ? "" : firstEntryUser(fpDto));
-                    row(sb, uc.id, uc.name, fp.fpId, fp.fpName,
-                            String.valueOf(fp.entryCount), String.valueOf(fp.exitCount), String.valueOf(fp.readCount),
-                            String.valueOf(fp.writeCount), String.valueOf(fp.totalCfp),
-                            fp.warning == null ? "" : fp.warning,
-                            fp.triggeringEvent == null ? "" : fp.triggeringEvent, fu, subsystem, area.label);
-                }
-            }
-        }
-        return sb.toString();
+        return CosmicCsvExporter.summary(model, report);
     }
 
-    /** v5.0 - Totali CFP per area funzionale (+ riga TOTALE di progetto, somma dei totali di area). v7.0: anche il numero di FP. */
     private static String buildAreaCsv(CosmicReport report) {
-        StringBuilder sb = new StringBuilder();
-        sb.append("Area ID;Area Name;Subsystem;Use Cases;Total CFP;Functional Processes\n");
-        int ucs = 0;
-        int fps = 0;
-        for (AreaReport a : report.areas) {
-            int areaFps = 0;
-            for (UseCaseReport u : a.useCases) areaFps += u.functionalProcesses.size();
-            row(sb, a.id, a.name == null ? "" : a.name, a.subsystem == null ? "" : a.subsystem,
-                    String.valueOf(a.useCases.size()), String.valueOf(a.totalCfp), String.valueOf(areaFps));
-            ucs += a.useCases.size();
-            fps += areaFps;
-        }
-        row(sb, "TOTALE", "", "", String.valueOf(ucs), String.valueOf(report.totalCfp), String.valueOf(fps));
-        return sb.toString();
+        return CosmicCsvExporter.areas(report);
     }
 
     private static String buildDetailCsv(CosmicJsonModel model) {
-        CosmicCalculator calculator = new CosmicCalculator();
-        StringBuilder sb = new StringBuilder();
-        sb.append("Use Case ID;Use Case Name;FP ID;Step;Sub-process;FU;DG;OOI;DM;CFP;Inlined From\n");
-        for (UseCase uc : model.allUseCases()) {
-            for (FunctionalProcess fp : uc.functionalProcesses) {
-                int[] cfp = calculator.cfpPerSubProcess(fp);
-                for (int i = 0; i < fp.subProcesses.size(); i++) {
-                    SubProcess sp = fp.subProcesses.get(i);
-                    row(sb, uc.id, uc.name, fp.fpId, String.valueOf(sp.step), sp.description,
-                            sp.functionalUser == null ? "" : sp.functionalUser,
-                            sp.dataGroup == null ? "" : sp.dataGroup,
-                            sp.objectOfInterest == null ? "" : sp.objectOfInterest,
-                            movementWord(sp.dataMovementType), String.valueOf(cfp[i]),
-                            sp.inlinedFrom == null ? "" : sp.inlinedFrom);        // v7.0: use case da cui il passo e' stato incorporato (caso A / ereditarieta')
-                }
-            }
-        }
-        return sb.toString();
+        return CosmicCsvExporter.detail(model);
     }
 
     private static String movementWord(String dm) {
@@ -1265,22 +1212,6 @@ public final class CosmicAiService {
             case "W": return "Write";
             default: return dm;
         }
-    }
-
-    private static void row(StringBuilder sb, String... cells) {
-        for (int i = 0; i < cells.length; i++) {
-            if (i > 0) sb.append(';');
-            sb.append(csv(cells[i]));
-        }
-        sb.append('\n');
-    }
-
-    private static String csv(String s) {
-        if (s == null) return "";
-        if (s.indexOf(';') >= 0 || s.indexOf('"') >= 0 || s.indexOf('\n') >= 0 || s.indexOf('\r') >= 0) {
-            return "\"" + s.replace("\"", "\"\"") + "\"";
-        }
-        return s;
     }
 
     // ======================================================================
@@ -1508,7 +1439,7 @@ public final class CosmicAiService {
             if (sb.length() > CONTEXT_MAX_CHARS) { sb.append("(elenco troncato)\n"); break; }
             UseCaseReport ur = byId.get(uc.id);
             sb.append("- [").append(uc.id).append("] ").append(uc.name).append(" | ")
-              .append(ur == null ? 0 : ur.totalCfp).append(" CFP");
+              .append(cfpText(ur));
             if (uc.areaId != null) sb.append(" | area ").append(uc.areaId);
             if (uc.violation != null) sb.append(" | VIOLAZIONE");
             if (!uc.extendsList.isEmpty()) {
@@ -2672,10 +2603,11 @@ public final class CosmicAiService {
                 uc.notes.clear();
                 uc.notes.addAll(measured.notes);
                 uc.specFingerprint = item.fingerprint;
-                if (uc.primaryActorId == null) {
+                if (uc.primaryActorId == null && !uc.functionalProcesses.isEmpty()) {
                     String fu = firstEntryUser(uc.functionalProcesses.get(0));
                     if (fu != null) uc.primaryActorId = findOrCreateActorByName(model, model.areaOf(uc), fu).id;
                 }
+                FunctionalUserResolver.normalizeUseCase(model, uc);        // v7.2: stesso trattamento della prima misura
             }
 
             CosmicCalculator calculator = new CosmicCalculator();
@@ -2691,7 +2623,7 @@ public final class CosmicAiService {
             publishCurrentScope();
             ui.onUseCaseProcessed(uc, ucReport, lastReport, done, total);
             ui.onProgress(done, total, "UC " + done + "/" + total + " rimisurato: [" + uc.id + "] " + uc.name
-                    + " -> " + (ucReport == null ? 0 : ucReport.totalCfp) + " CFP");
+                    + " -> " + cfpText(ucReport));
         } finally {
             suppressSync.decrementAndGet();
         }

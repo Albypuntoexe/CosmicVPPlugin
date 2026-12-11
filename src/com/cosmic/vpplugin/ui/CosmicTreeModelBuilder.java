@@ -167,7 +167,10 @@ public final class CosmicTreeModelBuilder {
         StringBuilder ucLabel = new StringBuilder();
         ucLabel.append("Use Case [").append(uc.id).append("] ").append(uc.name);
         if (measurable) {
-            ucLabel.append(" -> ").append(ucCfp).append(" CFP");
+            // v7.2 - mai "0 CFP": un contenitore non ha misura propria e una misura fallita e' "non misurato"
+            if (ucReport != null && ucReport.composite) ucLabel.append(" -> contenitore (misurato negli use case inclusi)");
+            else if (ucCfp > 0) ucLabel.append(" -> ").append(ucCfp).append(" CFP");
+            else ucLabel.append(" -> non misurato");
         } else {
             // v7.0 - niente "0 CFP" per cio' che non e' un processo funzionale: si dice COSA e' e DOVE viene misurato.
             ucLabel.append(" -> ").append(uc.abstractUc
@@ -217,7 +220,7 @@ public final class CosmicTreeModelBuilder {
             FunctionalProcessReport fpReport = fpReportById.get(fp.fpId);
             int fpCfp = (fpReport != null) ? fpReport.totalCfp : 0;
 
-            String fpLabel = "FP [" + fp.fpId + "] " + fp.fpName + " -> " + fpCfp + " CFP"
+            String fpLabel = "FP [" + fp.fpId + "] " + fp.fpName + " -> " + (fpCfp > 0 ? fpCfp + " CFP" : "non misurato")
                     + ((fpReport != null && fpReport.warning != null) ? "  \u26A0" : "");
             DefaultMutableTreeNode fpNode = node(NodeData.Kind.FUNCTIONAL_PROCESS, uc.id, fp.fpId, fpLabel);
             ucNode.add(fpNode);

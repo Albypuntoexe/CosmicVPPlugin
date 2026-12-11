@@ -83,6 +83,17 @@ public final class CosmicMicroLoop {
             this.label = label;
         }
 
+        /**
+         * v7.2 - true se la frase appartiene al flusso principale: sezione vuota o "Main/Basic/Normal scenario/flow" (e nessuna etichetta
+         * di flusso alternativo "5.a1"). Le sezioni "Alternative flow..." ed "Exceptions" non sono flusso principale.
+         */
+        public boolean isMainFlow() {
+            if (section != null && !section.trim().isEmpty()) {
+                return MAIN_SECTION.matcher(section.trim()).find();
+            }
+            return label == null || !ALT_LABEL.matcher(label.trim()).matches();
+        }
+
         /** v7.0 - true se la frase e' un "Include UC-..." (use case incluso: si misura per conto suo, qui nessun data movement). */
         public boolean isInclude() {
             return com.cosmic.vpplugin.document.UseCaseChunk.includeTargetOf(text) != null;
@@ -99,7 +110,7 @@ public final class CosmicMicroLoop {
         public final List<String> failed = new ArrayList<>();
         /** true se lo Split ha troncato e si sono usate le righe originali. */
         public boolean splitFallback;
-        /** v7.0 - Note di normalizzazione (es. Entry ricostruita) da mostrare nel log e nella descrizione dello use case. */
+        /** v7.0 - Note di normalizzazione (es. Entry scartata perche' il click apre solo una form, Read implicita) da mostrare nel log e nella descrizione dello use case. */
         public final List<String> notes = new ArrayList<>();
         /** v7.0 - Etichetta originale (o null) di ogni sotto-processo, nello stesso ordine di {@code functionalProcess.subProcesses}. */
         public final List<String> labels = new ArrayList<>();
@@ -120,6 +131,9 @@ public final class CosmicMicroLoop {
             this.objectOfInterest = objectOfInterest;
         }
     }
+
+    private static final Pattern MAIN_SECTION = Pattern.compile("(?i)^(?:main|basic|normal)\\b");
+    private static final Pattern ALT_LABEL = Pattern.compile("(?i)^\\d+(?:\\.\\d+)*\\.?[a-h]\\d*$");
 
     /** Frasi consecutive con errore di trasporto dopo le quali si abbandona lo use case. */
     static final int MAX_CONSECUTIVE_TRANSPORT_FAILURES = 3;
@@ -169,6 +183,7 @@ public final class CosmicMicroLoop {
         final int total = sentences.size();
         result.sentences = total;
         final String[] contextLines = renderContextLines(sentences);
+        final List<StepAnalyzer.Row> rows = toRows(sentences);
 
         int consecutiveTransportFailures = 0;
         IOException lastTransportError = null;
@@ -189,7 +204,10 @@ public final class CosmicMicroLoop {
                 continue;
             }
 
-            String user = CosmicPrompts.userMeasureSentence(fpName, contextFor(contextLines, s.index), s.index, s.text);
+            // v7.2 - Suggerimento deterministico (StepAnalyzer) per questa frase, in base alle frasi che la circondano.
+            final Hint hint = hintFor(rows, s.index - 1);
+            final String user = CosmicPrompts.userMeasureSentence(fpName, contextFor(contextLines, s.index), s.index, s.text, hint.text);
+
             Movement movement = null;
             boolean transportFailure = false;
 
@@ -213,6 +231,10 @@ public final class CosmicMicroLoop {
                 }
             }
 
+            if (movement != null) {
+                movement = enforceRules(s, hint, movement, user, total, result);
+            }
+
             SubProcess sp = new SubProcess();
             sp.step = s.index;
             sp.description = s.text;
@@ -223,7 +245,7 @@ public final class CosmicMicroLoop {
                 sp.objectOfInterest = movement.objectOfInterest;
                 sp.functionalUser = movement.functionalUser;
                 if (sp.functionalUser == null && "E".equals(movement.type)) {
-                    sp.functionalUser = nullIfBlank(s.actorHint);     // l'Entry arriva dall'attore della riga
+                    sp.functionalUser = firstActor(s.actorHint);     // l'Entry arriva dall'attore della riga
                 }
             } else {
                 sp.unmeasured = true;
@@ -243,49 +265,216 @@ public final class CosmicMicroLoop {
         }
 
         result.functionalProcess.triggeringEvent = triggeringEventOf(sentences.get(0));
-        repairMissingEntry(result, sentences);
+        if (IMPLICIT_READ_FOR_PRINT_OR_CALC) addImplicitReads(result, sentences);
         return result;
     }
 
+    // ======================================================================
+    // v7.2 - Regole deterministiche (da prompt.py) applicate alla risposta dell'LLM
+    // ======================================================================
+
     /**
-     * v7.0 - Ogni processo funzionale COSMIC e' avviato da un Entry (l'evento scatenante). Se la misura ha trovato Read/Write/Exit ma
-     * nessun Entry, l'LLM ha trattato come "nessun data movement" il click che avvia il processo (ad esempio "L'utente preme
-     * 'Checkout' per la prenotazione data"): il primo passo di un attore diventa l'Entry scatenante, con il data group e l'oggetto di
-     * interesse del primo movimento successivo (il comando riguarda lo stesso oggetto). Non si inventa nulla se il processo non ha
-     * nessun passo di un attore o nessun altro movimento. La ricostruzione e' dichiarata in {@link Result#notes}.
+     * v7.2 - Per le frasi che STAMPANO o CALCOLANO (UC "Print total bill") la sorgente dei dati e' l'archivio: se nel processo non c'e'
+     * gia' una Read dello stesso oggetto, si inserisce una Read IMPLICITA prima dell'Exit. Disattivabile: e' una scelta di misura
+     * (la frase dice "usando le informazioni gia' presenti sullo schermo"), dichiarata nel sotto-processo e nelle note del risultato.
      */
-    static void repairMissingEntry(Result result, List<Sentence> sentences) {
-        List<SubProcess> subs = result.functionalProcess.subProcesses;
-        boolean hasEntry = false;
-        SubProcess firstOther = null;
-        for (SubProcess sp : subs) {
-            if (sp.unmeasured) continue;
-            if ("E".equals(sp.dataMovementType)) hasEntry = true;
-            else if (sp.dataMovementType != null && firstOther == null) firstOther = sp;
-        }
-        if (hasEntry || firstOther == null) return;
-        for (int i = 0; i < sentences.size() && i < subs.size(); i++) {
-            Sentence s = sentences.get(i);
-            SubProcess sp = subs.get(i);
-            if (s.isInclude() || sp.unmeasured || sp.dataMovementType != null) continue;
-            if (isSystemSentence(s)) continue;
-            sp.dataMovementType = "E";
-            sp.functionalUser = firstActor(s.actorHint);
-            sp.dataGroup = firstOther.dataGroup;
-            sp.objectOfInterest = firstOther.objectOfInterest;
-            result.notes.add("Entry ricostruita al passo " + s.index + ": il processo non ne aveva uno; l'azione dell'attore che lo avvia "
-                    + "(" + abbreviate(s.text, 70) + ") e' l'Entry scatenante.");
-            return;
+    static final boolean IMPLICIT_READ_FOR_PRINT_OR_CALC = true;
+    /** Prefisso della descrizione dei sotto-processi creati dal programma e non da una frase dello scenario. */
+    public static final String IMPLICIT_READ_PREFIX = "[Read implicita] ";
+
+    /** Che cosa il programma ha riconosciuto in una frase (vedi {@link StepAnalyzer}). */
+    private enum SystemKind { NONE, BLANK_FORM, ASKS_CONFIRMATION, FORMAT_VALIDATION }
+
+    private static final class Hint {
+        static final Hint NONE = new Hint(null, SystemKind.NONE, null);
+        final StepAnalyzer.UserStep user;      // null per i passi del sistema
+        final SystemKind system;
+        final String text;                     // suggerimento per il prompt, null se nessuno
+
+        Hint(StepAnalyzer.UserStep user, SystemKind system, String text) {
+            this.user = user;
+            this.system = system;
+            this.text = text;
         }
     }
 
-    private static boolean isSystemSentence(Sentence s) {
-        if (s.actorHint != null) {
-            String a = s.actorHint.trim().toLowerCase();
-            return a.equals("system") || a.equals("the system") || a.startsWith("system ");
+    /** Adattatore {@link Sentence} -> {@link StepAnalyzer.Row}. */
+    private static final class SentenceRow implements StepAnalyzer.Row {
+        private final Sentence s;
+
+        SentenceRow(Sentence s) { this.s = s; }
+
+        @Override public String actor() { return s.actorHint; }
+        @Override public String text() { return s.text; }
+        @Override public boolean include() { return s.isInclude(); }
+        @Override public String label() { return s.label; }
+        @Override public boolean main() { return s.isMainFlow(); }
+    }
+
+    private static List<StepAnalyzer.Row> toRows(List<Sentence> sentences) {
+        List<StepAnalyzer.Row> rows = new ArrayList<>(sentences.size());
+        for (Sentence s : sentences) rows.add(new SentenceRow(s));
+        return rows;
+    }
+
+    private static Hint hintFor(List<StepAnalyzer.Row> rows, int index) {
+        StepAnalyzer.Row r = rows.get(index);
+        if (StepAnalyzer.isSystemStep(r.actor(), r.text())) {
+            if (StepAnalyzer.isBlankForm(r.text())) {
+                return new Hint(null, SystemKind.BLANK_FORM,
+                        "this step shows an EMPTY form or screen (fields to fill in, filters, static lists) with no data from storage: no data movement (null).");
+            }
+            if (StepAnalyzer.asksConfirmation(r.text())) {
+                return new Hint(null, SystemKind.ASKS_CONFIRMATION, "the system only asks the user to confirm: no data movement (null).");
+            }
+            if (StepAnalyzer.isFormatValidationOnly(r.text())) {
+                return new Hint(null, SystemKind.FORMAT_VALIDATION,
+                        "the system only validates the format of data already entered, without looking anything up in storage: no data movement (null).");
+            }
+            return Hint.NONE;
         }
-        String t = s.text.trim().toLowerCase();
-        return t.startsWith("the system") || t.startsWith("system ");
+        StepAnalyzer.UserStep u = StepAnalyzer.classifyInContext(rows, index);
+        if (u == null) return Hint.NONE;
+        switch (u) {
+            case DATA_ENTRY:
+                return new Hint(u, SystemKind.NONE, "the user SUPPLIES data values in this step: Entry (E).");
+            case CLICK_IDENTIFIES:
+                return new Hint(u, SystemKind.NONE,
+                        "this click says WHICH item the process works on: Entry (E), data group = the identifier of the item, object of interest = the item.");
+            case CLICK_REQUESTS:
+                return new Hint(u, SystemKind.NONE,
+                        "this click asks the system to retrieve or process something and no form is shown first: Entry (E), data group = what is requested.");
+            case CLICK_OPENS:
+                return new Hint(u, SystemKind.NONE,
+                        "this click only opens a screen, menu or form where data is entered in a later step: no data movement (null).");
+            case CONTROL:
+                return new Hint(u, SystemKind.NONE,
+                        "this step only confirms, cancels, closes, browses, or presses a button after the data was already entered: no data movement (null).");
+            default:
+                return Hint.NONE;
+        }
+    }
+
+    private static Movement noMovement() {
+        return new Movement(null, null, null, null);
+    }
+
+    /**
+     * Verifica la risposta dell'LLM con le regole deterministiche. Principio: l'LLM propone, Java decide, ma Java non inventa mai un
+     * data movement. Due soli interventi:
+     * <ol>
+     *   <li><b>declassa</b> a "nessun data movement" un movimento che la regola esclude con certezza (Entry su un click che apre solo una form
+     *       o su un passo di controllo; Exit/Read/Write su una form vuota; una richiesta di conferma; una verifica solo di formato);</li>
+     *   <li><b>richiede UNA volta</b> all'LLM, con una domanda mirata, un Entry che la regola prevede (l'utente fornisce dati; il click che
+     *       identifica l'elemento o chiede un elenco) quando la risposta e' "nessun data movement". Se la seconda risposta non e' un Entry
+     *       si tiene la prima: nessuna Entry viene mai forzata.</li>
+     * </ol>
+     */
+    private Movement enforceRules(Sentence s, Hint hint, Movement m, String firstPrompt, int total, Result result)
+            throws InterruptedException {
+        // 1) declassamenti
+        if (m.type != null) {
+            String why = null;
+            if (hint.system == SystemKind.BLANK_FORM && !"E".equals(m.type)) why = "mostra una form vuota (nessun dato dall'archivio)";
+            else if (hint.system == SystemKind.ASKS_CONFIRMATION) why = "e' solo una richiesta di conferma";
+            else if (hint.system == SystemKind.FORMAT_VALIDATION && !"E".equals(m.type)) why = "verifica solo il formato di dati gia' inseriti";
+            else if (hint.user != null && hint.user.forbidsEntry() && "E".equals(m.type)) {
+                why = hint.user == StepAnalyzer.UserStep.CLICK_OPENS
+                        ? "il click apre soltanto una schermata/form (nessun dato identificativo)"
+                        : "e' un passo di controllo (conferma, chiusura, annullamento, pulsante dopo l'inserimento dei dati)";
+            }
+            if (why != null) {
+                result.notes.add("Passo " + s.index + " (" + abbreviate(s.text, 60) + "): nessun data movement, " + why
+                        + ". La risposta dell'LLM (" + m.type + ") e' stata scartata dalla regola.");
+                observer.onLog("Frase " + s.index + "/" + total + ": " + m.type + " scartato, " + why + ".");
+                return noMovement();
+            }
+            return m;
+        }
+
+        // 2) Entry attesa e non restituita: una sola domanda mirata
+        if (hint.user == null || !hint.user.expectsEntry() || m.type != null) return m;
+        String reason;
+        switch (hint.user) {
+            case DATA_ENTRY:
+                reason = "In this sentence the functional user SUPPLIES data values (rule 7): that is an Entry (E). Give the data group that holds the values entered and the object of interest.";
+                break;
+            case CLICK_IDENTIFIES:
+                reason = "This click names the item the process works on (\"relating to ...\", \"for the given ...\"): by rule 8 it is an Entry (E) whose data group is the identifier of the item (e.g. \"Reservation ID\") and whose object of interest is the item.";
+                break;
+            default:
+                reason = "This click asks the system to retrieve or process something and no form is shown first for entering data: by rule 8 the click is the Entry (E) of the process; its data group is what is requested.";
+                break;
+        }
+        observer.checkCancelled();
+        try {
+            String raw = llm.call(systemPrompt, CosmicPrompts.userReaskExpectedEntry(firstPrompt, reason));
+            Movement second = parseMovement(raw);
+            if (second != null && "E".equals(second.type)) {
+                observer.onLog("Frase " + s.index + "/" + total + ": Entry confermata alla seconda domanda mirata.");
+                return second;
+            }
+        } catch (IOException e) {
+            observer.onLog("Frase " + s.index + "/" + total + ": seconda domanda non riuscita (" + e.getMessage() + "), tengo la prima risposta.");
+        }
+        return m;      // l'LLM insiste: nessuna Entry forzata
+    }
+
+    /**
+     * Inserisce la Read implicita prima di un Exit che stampa/calcola quando il processo non ha gia' letto lo stesso oggetto.
+     * I sotto-processi creati portano il prefisso {@link #IMPLICIT_READ_PREFIX} e la stessa etichetta della frase da cui derivano.
+     */
+    static void addImplicitReads(Result result, List<Sentence> sentences) {
+        List<SubProcess> subs = result.functionalProcess.subProcesses;
+        List<SubProcess> out = new ArrayList<>(subs.size() + 1);
+        List<String> outLabels = new ArrayList<>(subs.size() + 1);
+        boolean inserted = false;
+        for (int i = 0; i < subs.size(); i++) {
+            SubProcess sp = subs.get(i);
+            Sentence s = i < sentences.size() ? sentences.get(i) : null;
+            String label = i < result.labels.size() ? result.labels.get(i) : null;
+            if (s != null && !sp.unmeasured && "X".equals(sp.dataMovementType) && !s.isInclude()
+                    && StepAnalyzer.isSystemStep(s.actorHint, s.text) && StepAnalyzer.isPrintOrCalc(s.text)
+                    && sp.objectOfInterest != null && !"Message".equalsIgnoreCase(sp.objectOfInterest.trim())
+                    && !alreadyRead(out, sp.objectOfInterest)) {
+                SubProcess read = new SubProcess();
+                read.description = IMPLICIT_READ_PREFIX + "il sistema legge dall'archivio i dati che poi stampa/calcola (" + abbreviate(s.text, 70) + ")";
+                read.dataMovementType = "R";
+                read.dataGroup = sp.dataGroup;
+                read.objectOfInterest = sp.objectOfInterest;
+                out.add(read);
+                outLabels.add(label);
+                inserted = true;
+                result.notes.add("Passo " + s.index + " (" + abbreviate(s.text, 60) + "): aggiunta una Read implicita di '" + sp.objectOfInterest
+                        + "' perche' il processo stampa/calcola dati e non li ha ancora letti dall'archivio.");
+            }
+            out.add(sp);
+            outLabels.add(label);
+        }
+        if (!inserted) return;
+        subs.clear();
+        subs.addAll(out);
+        result.labels.clear();
+        result.labels.addAll(outLabels);
+        int n = 1;
+        for (SubProcess sp : subs) sp.step = n++;
+    }
+
+    private static boolean alreadyRead(List<SubProcess> before, String ooi) {
+        String key = canonicalName(ooi);
+        for (SubProcess sp : before) {
+            if (!sp.unmeasured && "R".equals(sp.dataMovementType) && key.equals(canonicalName(sp.objectOfInterest))) return true;
+        }
+        return false;
+    }
+
+    /** Minuscolo, solo lettere/cifre, plurale semplice rimosso: "Rooms" e "room" coincidono. */
+    static String canonicalName(String s) {
+        if (s == null) return "";
+        String t = s.toLowerCase(java.util.Locale.ROOT).replaceAll("[^\\p{L}\\p{N}]+", " ").trim();
+        if (t.endsWith("ies") && t.length() > 4) t = t.substring(0, t.length() - 3) + "y";
+        else if (t.endsWith("s") && !t.endsWith("ss") && t.length() > 3) t = t.substring(0, t.length() - 1);
+        return t;
     }
 
     /** "Hotel manager, Operator" -> "Hotel manager". */
@@ -342,8 +531,8 @@ public final class CosmicMicroLoop {
     // Parsing dell'output dello Step 1
     // ======================================================================
 
-    /** Riga numerata: "1. frase", "2.a1. frase", "3)", "1<TAB>Doctor<TAB>frase". */
-    private static final Pattern STEP_ROW = Pattern.compile("^\\s*(\\d+(?:\\.?[A-Za-z]\\d*)?)[.)]?[\\t ]+(.+)$");
+    /** Riga numerata: "1. frase", "2.a1. frase", "5.1 frase", "3)", "1<TAB>Doctor<TAB>frase". v7.2: accetta anche le etichette puntate "5.1". */
+    private static final Pattern STEP_ROW = Pattern.compile("^\\s*(\\d+(?:\\.\\d+)*(?:\\.?[A-Za-z]\\d*)?)[.)]?[\\t ]+(.+)$");
     private static final Pattern BULLET_ROW = Pattern.compile("^\\s*[-*•]\\s+(.+)$");
     private static final Pattern SECTION_HEADER = Pattern.compile(
             "(?i)^\\s*(?:main\\s+(?:success\\s+)?scenario|basic\\s+flow|main\\s+flow|normal\\s+(?:flow|scenario)"

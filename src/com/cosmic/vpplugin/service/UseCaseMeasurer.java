@@ -74,7 +74,7 @@ public final class UseCaseMeasurer {
         public final List<FunctionalProcess> functionalProcesses = new ArrayList<>();
         /** Scenario effettivamente misurato (frammenti sostituiti, passi ereditati). */
         public ScenarioExpander.Expanded expanded;
-        /** Note per l'utente (Entry ricostruita, processi fusi, motivo della classificazione...). */
+        /** Note per l'utente (Read implicita, processi fusi, motivo della classificazione...). */
         public final List<String> notes = new ArrayList<>();
         public String error;
         /** true se NESSUNA frase e' stata misurata (formato di risposta mai rispettato). */
@@ -103,6 +103,8 @@ public final class UseCaseMeasurer {
     private final Map<String, List<String>> includersOf = new HashMap<>();
     /** id del figlio -> id dei padri (use case che dichiarano "Generalization of" verso di lui). */
     private final Map<String, List<String>> parentsOf = new HashMap<>();
+    /** v7.2 - id dello use case BASE -> {id dell'estensione, punto di estensione} (<<extend>>: ogni estensione e' un FP distinto). */
+    private final Map<String, List<String[]>> extendersOf = new HashMap<>();
     private final Map<String, Outcome> outcomes = new HashMap<>();
     private final Set<String> visiting = new HashSet<>();
 
@@ -120,6 +122,15 @@ public final class UseCaseMeasurer {
             for (String ref : c.includedIds) {
                 UseCaseChunk target = resolve(ref);
                 if (target != null && !target.id.equals(c.id)) addOnce(includersOf, target.id, c.id);
+            }
+            for (UseCaseChunk.ExtendRef er : c.extendsRefs) {
+                UseCaseChunk base = resolve(er.targetId);
+                if (base != null && !base.id.equals(c.id)) {
+                    List<String[]> list = extendersOf.computeIfAbsent(base.id, k -> new ArrayList<>());
+                    boolean dup = false;
+                    for (String[] x : list) if (x[0].equals(c.id)) dup = true;
+                    if (!dup) list.add(new String[]{c.id, er.extensionPoint});
+                }
             }
             for (String childRef : c.meta.generalizesRefs) {
                 UseCaseChunk child = resolve(childRef);
@@ -218,6 +229,8 @@ public final class UseCaseMeasurer {
                     exp = ScenarioExpander.inheritFrom(po.expanded, parentId, exp);
                 }
             }
+            // 2b) v7.2 - "executes the main scenario of UC-X" dentro una frase: richiamo di un processo autonomo, non si misura qui
+            o.notes.addAll(ScenarioExpander.rewriteExecuteReferences(exp));
             o.expanded = exp;
             for (String f : exp.inlinedFragmentIds) {
                 UseCaseChunk fc = byId.get(f);
@@ -248,6 +261,21 @@ public final class UseCaseMeasurer {
                 return o;
             }
 
+            // 3b) v7.2 - <<extend>>: ogni estensione (con il suo punto di estensione) e' un processo funzionale DISTINTO, misurato nel proprio
+            //     use case e mai sommato a quello base. Le note rendono esplicita questa scelta nelle due direzioni.
+            for (String[] ext : extendersOf.getOrDefault(id, new ArrayList<String[]>())) {
+                UseCaseChunk ec = byId.get(ext[0]);
+                o.notes.add("Estensione <<extend>>: [" + ext[0] + "]" + (ec == null ? "" : " " + ec.name)
+                        + (ext[1].isEmpty() ? "" : " (punto di estensione: " + ext[1] + ")")
+                        + " e' un processo funzionale distinto, misurato a parte: i suoi CFP non sono contati in questo use case.");
+            }
+            for (UseCaseChunk.ExtendRef er : chunk.extendsRefs) {
+                UseCaseChunk base = resolve(er.targetId);
+                o.notes.add("Estensione <<extend>> di [" + er.targetId + "]" + (base == null ? "" : " " + base.name)
+                        + (er.extensionPoint.isEmpty() ? "" : " al punto di estensione '" + er.extensionPoint + "'")
+                        + ": e' un processo funzionale distinto, misurato qui e non nello use case base.");
+            }
+
             // 4) misura
             try {
                 measureConcrete(o);
@@ -257,7 +285,18 @@ public final class UseCaseMeasurer {
             }
 
             // 5) Caso A "per misura": incluso da altri e, misurato da solo, non e' una transazione valida
-            if (!includers.isEmpty() && !o.failed() && !o.functionalProcesses.isEmpty() && !allComplete(o.functionalProcesses)) {
+            boolean incompleteAlone = !includers.isEmpty() && chunk.extendsRefs.isEmpty() && !o.failed() && !o.functionalProcesses.isEmpty()
+                    && !allComplete(o.functionalProcesses, new HashSet<>(o.expanded.inheritedFromIds));
+            if (incompleteAlone && StepAnalyzer.looksLikeTransaction(toRows(o.expanded.rows))) {
+                // v7.2 - il TESTO descrive una transazione (l'utente fornisce dati / chiede qualcosa, il sistema consegna o memorizza un risultato): e' uno use
+                // case AUTONOMO (caso B, misurato nel proprio package e non ricontato negli use case che lo includono). Che la misura sia incompleta e' un
+                // errore di misura da correggere (violazione visibile), non un motivo per farlo sparire dal conteggio.
+                o.notes.add("Use case autonomo (caso B): il testo contiene un passo dell'utente con dati e un risultato del sistema, ma la misura e' incompleta "
+                        + "(serve un Entry e almeno un Write o un Exit): resta misurato qui e va verificato a mano.");
+                hooks.onLog(chunk, "misura incompleta ma il testo e' una transazione: resta autonomo (caso B), verificare.");
+                incompleteAlone = false;
+            }
+            if (incompleteAlone) {
                 o.role = Role.FRAGMENT;
                 o.functionalProcesses.clear();
                 o.notes.add("Frammento incluso (Caso A): misurato da solo non e' un processo funzionale valido (serve un Entry e almeno un Write o "
@@ -271,8 +310,23 @@ public final class UseCaseMeasurer {
         }
     }
 
-    private static boolean allComplete(List<FunctionalProcess> fps) {
-        for (FunctionalProcess fp : fps) if (!FpNormalizer.isComplete(fp)) return false;
+    /** Righe dello scenario nel formato di {@link StepAnalyzer}. */
+    static List<StepAnalyzer.Row> toRows(List<StepRow> rows) {
+        List<StepAnalyzer.Row> out = new ArrayList<>(rows.size());
+        for (final StepRow r : rows) {
+            out.add(new StepAnalyzer.Row() {
+                @Override public String actor() { return r.actor; }
+                @Override public String text() { return r.text; }
+                @Override public boolean main() { return r.main; }
+                @Override public boolean include() { return com.cosmic.vpplugin.document.UseCaseChunk.includeTargetOf(r.text) != null; }
+                @Override public String label() { return r.label; }
+            });
+        }
+        return out;
+    }
+
+    private static boolean allComplete(List<FunctionalProcess> fps, Set<String> inheritedFromIds) {
+        for (FunctionalProcess fp : fps) if (!FpNormalizer.isComplete(fp, inheritedFromIds)) return false;
         return true;
     }
 
@@ -334,7 +388,7 @@ public final class UseCaseMeasurer {
         }
 
         List<String> mergeNotes = new ArrayList<>();
-        List<FunctionalProcess> normalized = FpNormalizer.mergeIncomplete(fps, mergeNotes);
+        List<FunctionalProcess> normalized = FpNormalizer.mergeIncomplete(fps, mergeNotes, new HashSet<>(o.expanded.inheritedFromIds));
         for (String n : mergeNotes) {
             o.notes.add(n);
             hooks.onLog(chunk, n);

@@ -661,6 +661,7 @@ public final class CosmicPrompts {
             "- READ (R): the software retrieves data from persistent storage: it searches, reads, looks up, or checks whether something already exists / is available / is occupied in a file or table.\n" +
             "- WRITE (W): the software stores, creates, inserts, updates, saves, records, changes or deletes data in persistent storage.\n" +
             "Data group (DG) = the set of attributes that is moved (e.g. \"Customer details\", \"Room code\"). Object of interest (OOI) = the thing the data is about (e.g. \"Customer\", \"Room\"). Use the same names for the same thing everywhere in the process.\n" +
+            "ONE data group per object of interest and per sentence: never one data group per attribute (not \"Surname\", \"Name\", \"Address\" one by one, but \"Customer details\"); an identifier or a command is its own small data group (\"Reservation ID\", \"Room code\"). Reuse the same data-group and object names that the other sentences of the process already use.\n" +
             "\n" +
             "DECISION PROCEDURE - read the target sentence and apply the FIRST rule that fits:\n" +
             "1. The sentence only says \"Include UC-...\" (another use case is included) -> null. That use case is measured on its own.\n" +
@@ -670,10 +671,12 @@ public final class CosmicPrompts {
             "5. The system asks the user to confirm, or shows a message asking for confirmation -> null.\n" +
             "6. The system shows a form, page or screen WITHOUT data coming from storage -> null. This covers a blank or empty form, a formatted screen to insert data, a form with editable fields or filters to be filled in, static drop-down lists, buttons and labels. Showing a form or page that contains data retrieved from storage (a list, the details of an item, a reservation) -> X.\n" +
             "7. The user supplies data (types, fills in, enters, modifies, selects values) -> E. A timer tick, or a command/signal/reply sent by an external system or device -> E.\n" +
-            "8. The user presses, clicks or selects something:\n" +
-            "   - if it only opens a screen, a menu, a sub-option, a link or a form where data will be entered in a LATER step of the same process (\"selects the sub-option Rooms\", \"clicks the 'New customer' button\", \"selects the 'Book a room' link\", \"clicks 'Edit customer details'\", \"clicks 'Add guest'\") -> null;\n" +
-            "   - if it identifies WHICH item or WHAT command the process must work on and no later step of the process lets the user enter data (\"clicks 'Cancel' for the given reservation ID\", \"presses 'Delete' relating to the Professor of his interest\", \"clicks the 'Checkout' button regarding the given reservation\", \"clicks the 'Search Availability' button\", \"clicks 'View customer details' relating to the customer of his interest\") -> E, with dataGroup = the identifier or the command (e.g. \"Reservation ID\") and objectOfInterest = the item.\n" +
-            "   To decide, look at the LATER numbered steps: if a later step lets the same user fill in, enter, modify or select data values, the click is null; otherwise it is the Entry.\n" +
+            "8. The user presses, clicks or selects an element of the interface (menu, sub-option, link, tab, button):\n" +
+            "   - if it ONLY opens or navigates to a screen, a menu, a sub-option, a link or a form (the form is shown EMPTY or with fields to fill in, and the user enters data in a LATER step) -> null. A click that merely opens a form carries no data (\"selects the sub-option Rooms\", \"clicks the 'New customer' button\", \"selects the 'Book a room' link\", \"clicks 'Edit customer details'\", \"clicks 'Add guest'\");\n" +
+            "   - if it IDENTIFIES WHICH item the process must work on (\"relating to the Professor of his interest\", \"for the given reservation ID\", \"regarding the given reservation\", \"for the given customer\") -> E, with dataGroup = the identifier (e.g. \"Reservation ID\") and objectOfInterest = the item;\n" +
+            "   - if it asks the system to retrieve and show data and NO form is shown first (\"presses the 'view ships' link to list all the ships\") -> E, with dataGroup = what is requested (e.g. \"All ships\") and objectOfInterest = the thing;\n" +
+            "   - if it is a Save, Search, Confirm, Submit, Continue, Execute or OK button pressed AFTER the user already entered the data in a previous step (or in the same sentence) -> null, because it carries no new data.\n" +
+            "   To decide, look at the LATER numbered steps: if a later step lets the same user fill in, enter, modify or select data values BEFORE the system shows any result, the click is null; otherwise it identifies or requests something and is the Entry.\n" +
             "9. The system searches, reads, retrieves, looks up -> R.\n" +
             "10. The system stores, saves, records, creates, updates, changes or deletes -> W.\n" +
             "11. The system displays, lists, shows, prints, sends or returns data -> X.\n" +
@@ -756,7 +759,18 @@ public final class CosmicPrompts {
             "5 -> {\"functionalUser\": null, \"dataMovementType\": null, \"dataGroup\": null, \"objectOfInterest\": null}   (rule 5)\n" +
             "6 -> {\"functionalUser\": null, \"dataMovementType\": null, \"dataGroup\": null, \"objectOfInterest\": null}   (rule 2)\n" +
             "\n" +
-            "Example 6 - FP \"Activate processes\" (functional users that are not people)\n" +
+            "Example 6 - FP \"List the rooms\" (a click that requests a list is the Entry)\n" +
+            "1\tHotel manager\tThe hotel manager presses the \"view rooms\" link to list all the rooms.\n" +
+            "2\tSystem\tThe system searches for all the rooms in persistent storage.\n" +
+            "3\tSystem\tThe system displays the list of the rooms.\n" +
+            "4\tHotel manager\tThe hotel manager clicks \"Close\".\n" +
+            "Answers:\n" +
+            "1 -> {\"functionalUser\": \"Hotel manager\", \"dataMovementType\": \"E\", \"dataGroup\": \"All rooms\", \"objectOfInterest\": \"Room\"}   (rule 8: no form is shown first, the click itself asks for the list)\n" +
+            "2 -> {\"functionalUser\": null, \"dataMovementType\": \"R\", \"dataGroup\": \"Room details\", \"objectOfInterest\": \"Room\"}\n" +
+            "3 -> {\"functionalUser\": null, \"dataMovementType\": \"X\", \"dataGroup\": \"Room details\", \"objectOfInterest\": \"Room\"}\n" +
+            "4 -> {\"functionalUser\": null, \"dataMovementType\": null, \"dataGroup\": null, \"objectOfInterest\": null}   (rule 2)\n" +
+            "\n" +
+            "Example 7 - FP \"Activate processes\" (functional users that are not people)\n" +
             "1\tBG Process\tThe BG process sends the run command to the system.\n" +
             "2\tSystem\tThe system responds sending the \"stop\" command to the OS Process.\n" +
             "Answers:\n" +
@@ -842,7 +856,37 @@ public final class CosmicPrompts {
             "Answer: {\"processes\": [{\"triggeringStep\": \"1\", \"triggeringEvent\": \"The actor clicks the \\\"Reserve rooms\\\" relating to the rooms of his interest\"}, {\"triggeringStep\": \"4\", \"triggeringEvent\": \"The user presses \\\"Reservation\\\" relating to the reservation details of his interest\"}, {\"triggeringStep\": \"7\", \"triggeringEvent\": \"The user enters the customer's details and fills in the selection for the reservation details\"}]}\n" +
             "(After step 3 the rooms were listed: the first FP is complete, so the press of step 4 is a new triggering event. After step 6 the reservation details were listed: complete again, so step 7 is a new triggering event.)\n" +
             "\n" +
-            "Example 4 - use case \"Book a room\" (one FP, includes are separate processes)\n" +
+            "Example 4 - use case \"Room change\" (three FPs)\n" +
+            "1\tHotel manager\tThe user clicks the \"Change room\" link for the given customer\n" +
+            "2\tSystem\tThe system searches for all rooms of the given type to accommodate the number of guests.\n" +
+            "3\tSystem\tFor each room, the system checks if it is in the Commission file or in the Booked Room file in the given date interval.\n" +
+            "4\tSystem\tThe system lists the available rooms.\n" +
+            "5\tHotel manager\tThe user selects a new room code for the customer and clicks the \"search services\" button.\n" +
+            "6\tSystem\tThe system searches for the assigned services of the new room and looks up the requested services for the old customer's room.\n" +
+            "7\tSystem\tThe system shows the selected room details and lists the requested services for the old customer's room.\n" +
+            "8\tHotel manager\tThe user optionally enters the requestable services for the new room\n" +
+            "9\tSystem\tThe system changes the currently occupied room code to the selected room code and updates the booked rooms for the given reservation.\n" +
+            "10\tSystem\tThe system shows a confirmation message.\n" +
+            "Alternative flow no. 1\n" +
+            "5.a1\tHotel manager\tThe user presses the \"Close\" button. The flow of events ends.\n" +
+            "Answer: {\"processes\": [{\"triggeringStep\": \"1\", \"triggeringEvent\": \"The user clicks the \\\"Change room\\\" link for the given customer\"}, {\"triggeringStep\": \"5\", \"triggeringEvent\": \"The user selects a new room code for the customer and clicks the \\\"search services\\\" button\"}, {\"triggeringStep\": \"8\", \"triggeringEvent\": \"The user optionally enters the requestable services for the new room\"}]}\n" +
+            "(Step 4 listed the available rooms and step 7 listed the room details: after each of them the system delivered a result and waits, so steps 5 and 8 are new triggering events. In step 5, selecting the room and pressing \"search services\" is ONE event: the button only submits the data selected in the same step.)\n" +
+            "\n" +
+            "Example 5 - use case \"Edit reservation\" (three FPs, an include counts as a delivered result)\n" +
+            "1\tOperator\tThe user selects the \"Edit reservation details\".\n" +
+            "2\tSystem\tThe system displays a form containing the reservation filters.\n" +
+            "3\tOperator\tThe user fills in the filters.\n" +
+            "4\tOperator\tInclude UC-PRE-01 (Search for available rooms)\n" +
+            "5\tOperator\tThe actor presses \"Reserve rooms\" relating to the rooms of his interest.\n" +
+            "6\tSystem\tThe system reads from persistent storage the room details and searches for the requestable room services for the selected rooms.\n" +
+            "7\tSystem\tThe system lists the selected rooms. For each room, the system lists the requestable services.\n" +
+            "8\tOperator\tThe user presses \"Reservation\" relating to the reservation details of his interest and confirms.\n" +
+            "9\tSystem\tThe system updates the customer's details and stores the Reservation header.\n" +
+            "10\tSystem\tThe system displays a confirmation message\n" +
+            "Answer: {\"processes\": [{\"triggeringStep\": \"1\", \"triggeringEvent\": \"The user selects the \\\"Edit reservation details\\\"\"}, {\"triggeringStep\": \"5\", \"triggeringEvent\": \"The actor presses \\\"Reserve rooms\\\" relating to the rooms of his interest\"}, {\"triggeringStep\": \"8\", \"triggeringEvent\": \"The user presses \\\"Reservation\\\" relating to the reservation details of his interest\"}]}\n" +
+            "(Step 3 only fills in the form shown in step 2, so it is not a new event. The included use case of step 4 is a separate process that already delivered the available rooms, so step 5 is a new event. Step 7 lists data, so step 8 is a new event.)\n" +
+            "\n" +
+            "Example 6 - use case \"Book a room\" (one FP, includes are separate processes)\n" +
             "1\tOperator\tThe user selects the \"Book a room\" Link\n" +
             "2\tSystem\tThe system displays a form containing the room filters.\n" +
             "3\tOperator\tThe user fills in the filters.\n" +
@@ -873,9 +917,31 @@ public final class CosmicPrompts {
      * @param target         testo della frase target
      */
     public static String userMeasureSentence(String ucName, String numberedContext, int targetIndex, String target) {
+        return userMeasureSentence(ucName, numberedContext, targetIndex, target, null);
+    }
+
+    /**
+     * v7.2 - Come {@link #userMeasureSentence(String, String, int, String)} con un SUGGERIMENTO calcolato dal programma
+     * ({@link StepAnalyzer}). Il suggerimento e' un'indicazione, non un ordine: l'LLM sceglie comunque i nomi del data group e
+     * dell'oggetto e puo' dissentire se la frase dice chiaramente altro (le correzioni obbligatorie le fa il codice Java dopo la risposta).
+     *
+     * @param hint suggerimento (una frase in inglese) oppure {@code null}
+     */
+    public static String userMeasureSentence(String ucName, String numberedContext, int targetIndex, String target, String hint) {
         return "FP \"" + ucName + "\":\n" + numberedContext + "\n\n" +
                 "TARGET SENTENCE (line " + targetIndex + "): " + target + "\n\n" +
+                (hint == null ? "" : "PROGRAM HINT (computed from the wording of the target sentence and the rules above): " + hint + "\n\n") +
                 "Measure ONLY the target sentence and return ONLY the JSON object.";
+    }
+
+    /**
+     * v7.2 - Seconda domanda MIRATA, usata una volta sola quando la risposta dell'LLM contraddice la regola 7/8 (un passo in cui l'utente
+     * fornisce dati, o un click che identifica/richiede, restituito come "nessun data movement"). Non impone la risposta: se anche dopo
+     * questa domanda l'LLM risponde senza Entry, il codice mantiene la risposta (nessun movimento viene inventato).
+     */
+    public static String userReaskExpectedEntry(String firstPrompt, String reason) {
+        return firstPrompt + "\n\nCHECK BEFORE ANSWERING: " + reason +
+                " If, after re-reading the sentence, you still believe that it carries no data, answer null. Return ONLY the JSON object.";
     }
 
     /** Promemoria del secondo tentativo (a temperature 0 lo stesso prompt darebbe la stessa risposta). */

@@ -565,7 +565,7 @@ public final class CosmicJsonModel {
 
         /** v7.0 - Entry Condition dichiarata dal documento (serve a riconoscere i frammenti non autonomi). */
         public String entryCondition;
-        /** v7.0 - Note di misura generate dal plugin (Entry ricostruita, processi fusi, frammento incluso, passi ereditati...). */
+        /** v7.0 - Note di misura generate dal plugin (Read implicita, processi fusi, frammento incluso, passi ereditati...). */
         public List<String> notes = new ArrayList<>();
 
         // Mappatura verso i Processi Funzionali COSMIC (1..N per UseCase)

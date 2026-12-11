@@ -104,6 +104,15 @@ public final class CosmicCalculator {
                 }
                 for (FunctionalProcess fp : uc.functionalProcesses) {
                     FunctionalProcessReport fpReport = computeFunctionalProcess(fp);
+                    // v7.2 - Caso B: se lo use case include altri use case AUTONOMI e il processo ha una riga di include, il Write/Exit (o l'Entry)
+                    // mancante sta nel processo incluso, gia' misurato nel proprio use case: non e' una violazione del chiamante. Si dichiara
+                    // nella nota del processo, ma il processo resta contato per quello che ha (nessun CFP inventato).
+                    if (fpReport.warning != null && !uc.includesIds.isEmpty() && hasIncludeRow(fp) && !hasUnmeasuredRow(fp)) {
+                        fpReport.note = "Processo completato dagli use case inclusi (" + String.join(", ", uc.includesIds) + "), misurati a parte e qui non ricontati: "
+                                + fpReport.warning;
+                        fpReport.warning = null;
+                        fpReport.completedByInclude = true;
+                    }
                     ucReport.functionalProcesses.add(fpReport);
                     ucReport.totalCfp += fpReport.totalCfp;
                 }
@@ -143,6 +152,21 @@ public final class CosmicCalculator {
             uc.violation = (r != null && r.measurable && !r.composite) ? buildViolationSummary(uc, r) : null;
         }
     }
+
+    /** Riga "Include UC-..." (use case incluso autonomo, caso B) fra i sotto-processi del processo. */
+    private static boolean hasIncludeRow(FunctionalProcess fp) {
+        for (SubProcess sp : fp.subProcesses) {
+            if (sp.description != null && INCLUDE_ROW.matcher(sp.description).find()) return true;
+        }
+        return false;
+    }
+
+    private static boolean hasUnmeasuredRow(FunctionalProcess fp) {
+        for (SubProcess sp : fp.subProcesses) if (sp.unmeasured) return true;
+        return false;
+    }
+
+    private static final java.util.regex.Pattern INCLUDE_ROW = java.util.regex.Pattern.compile("(?i)^\\s*include[sd]?\\s+(?:the\\s+)?(?:use\\s+case\\s+)?UC[-_]?[A-Za-z0-9]");
 
     private static boolean hasAnySubProcess(UseCase uc) {
         for (FunctionalProcess fp : uc.functionalProcesses) if (!fp.subProcesses.isEmpty()) return true;
@@ -225,17 +249,15 @@ public final class CosmicCalculator {
     private int[] countMovements(FunctionalProcess fp, FunctionalProcessReport report) {
         int[] perRow = new int[fp.subProcesses.size()];
         boolean messageExitAlreadyCounted = false;
-        java.util.Set<String> seenMovements = new java.util.HashSet<>();
+        // v7.2 - deduplicazione rigorosa per (tipo, data group, oggetto di interesse) + Entry consecutive sullo stesso oggetto
+        MovementDeduper deduper = new MovementDeduper();
         for (int i = 0; i < fp.subProcesses.size(); i++) {
             SubProcess sp = fp.subProcesses.get(i);
             String dm = normalize(sp.dataMovementType);
             if (dm == null) {
                 continue; // nessun movimento dati per questo sotto-processo (es. semplice click)
             }
-            // v7.0 - COSMIC: nello stesso processo funzionale un tipo di movimento sullo STESSO data group e oggetto di interesse vale UN
-            // CFP (es. due Read di "Room details"/"Room"). Solo corrispondenza esatta (DG e OOI entrambi presenti): nessuna fusione "a occhio".
-            String key = movementKey(dm, sp);
-            if (key != null && !seenMovements.add(key)) {
+            if ((ENTRY.equals(dm) || EXIT.equals(dm) || READ.equals(dm) || WRITE.equals(dm)) && deduper.isDuplicate(dm, sp)) {
                 if (report != null) report.duplicateMovements++;
                 continue;
             }
@@ -269,17 +291,6 @@ public final class CosmicCalculator {
             }
         }
         return perRow;
-    }
-
-    private static String movementKey(String dm, SubProcess sp) {
-        String dg = canonical(sp.dataGroup);
-        String ooi = canonical(sp.objectOfInterest);
-        if (dg.isEmpty() || ooi.isEmpty()) return null;
-        return dm + "|" + dg + "|" + ooi;
-    }
-
-    private static String canonical(String s) {
-        return s == null ? "" : s.toLowerCase().replaceAll("[^\\p{L}\\p{N}]+", " ").trim();
     }
 
     private static boolean isMessageMovement(SubProcess sp) {
@@ -386,15 +397,24 @@ public final class CosmicCalculator {
                                   : "frammento incluso: contato negli use case che lo includono").append(")\n");
                         continue;
                     }
-                    sb.append("- Use Case [").append(uc.id).append("] ").append(uc.name)
-                      .append(" -> ").append(uc.totalCfp).append(" CFP\n");
+                    sb.append("- Use Case [").append(uc.id).append("] ").append(uc.name);
+                    if (uc.composite) sb.append(" -> contenitore: nessun data movement proprio (i processi inclusi sono misurati nei loro use case)\n");
+                    else if (uc.totalCfp > 0) sb.append(" -> ").append(uc.totalCfp).append(" CFP\n");
+                    else sb.append(" -> non misurato\n");
                     for (FunctionalProcessReport fp : uc.functionalProcesses) {
-                        sb.append("    * FP [").append(fp.fpId).append("] ").append(fp.fpName)
-                          .append(": E=").append(fp.entryCount)
-                          .append(" X=").append(fp.exitCount)
-                          .append(" R=").append(fp.readCount)
-                          .append(" W=").append(fp.writeCount)
-                          .append(" -> ").append(fp.totalCfp).append(" CFP\n");
+                        sb.append("    * FP [").append(fp.fpId).append("] ").append(fp.fpName);
+                        if (fp.totalCfp > 0) {
+                            sb.append(": E=").append(fp.entryCount)
+                              .append(" X=").append(fp.exitCount)
+                              .append(" R=").append(fp.readCount)
+                              .append(" W=").append(fp.writeCount)
+                              .append(" -> ").append(fp.totalCfp).append(" CFP\n");
+                        } else {
+                            sb.append(": non misurato\n");
+                        }
+                        if (fp.note != null) {
+                            sb.append("      [NOTA] ").append(fp.note).append("\n");
+                        }
                         if (fp.warning != null) {
                             sb.append("      [WARNING] ").append(fp.warning).append("\n");
                         }
@@ -429,8 +449,9 @@ public final class CosmicCalculator {
                     Map<String, Object> ucMap = new LinkedHashMap<>();
                     ucMap.put("id", uc.id);
                     ucMap.put("name", uc.name);
-                    ucMap.put("totalCfp", uc.totalCfp);
+                    if (uc.measurable && !uc.composite && uc.totalCfp > 0) ucMap.put("totalCfp", uc.totalCfp);   // v7.2: mai "totalCfp": 0 per cio' che non e' misurato
                     ucMap.put("measurable", uc.measurable);
+                    if (uc.composite) ucMap.put("composite", true);
                     if (uc.role != null) ucMap.put("role", uc.role);
                     List<Object> fpList = new ArrayList<>();
                     for (FunctionalProcessReport fp : uc.functionalProcesses) {
@@ -438,12 +459,15 @@ public final class CosmicCalculator {
                         fpMap.put("fpId", fp.fpId);
                         fpMap.put("fpName", fp.fpName);
                         fpMap.put("triggeringEvent", fp.triggeringEvent);
-                        fpMap.put("entry", fp.entryCount);
-                        fpMap.put("exit", fp.exitCount);
-                        fpMap.put("read", fp.readCount);
-                        fpMap.put("write", fp.writeCount);
-                        fpMap.put("totalCfp", fp.totalCfp);
+                        if (fp.totalCfp > 0) {
+                            fpMap.put("entry", fp.entryCount);
+                            fpMap.put("exit", fp.exitCount);
+                            fpMap.put("read", fp.readCount);
+                            fpMap.put("write", fp.writeCount);
+                            fpMap.put("totalCfp", fp.totalCfp);
+                        }
                         fpMap.put("warning", fp.warning);
+                        if (fp.note != null) fpMap.put("note", fp.note);
                         fpList.add(fpMap);
                     }
                     ucMap.put("functionalProcesses", fpList);
@@ -511,6 +535,10 @@ public final class CosmicCalculator {
         public int duplicateMovements;
         /** Non-null se il FP viola la regola minima COSMIC (>=2 CFP, E + W/X). */
         public String warning;
+        /** v7.2 - true se la regola minima e' soddisfatta dagli use case inclusi (caso B) e non dal processo da solo: nessuna violazione. */
+        public boolean completedByInclude;
+        /** v7.2 - Spiegazione informativa (non e' un warning), es. "completato dagli use case inclusi". */
+        public String note;
         public final List<String> unknownMovementTypes = new ArrayList<>();
 
         public FunctionalProcessReport(String fpId, String fpName, String triggeringEvent) {

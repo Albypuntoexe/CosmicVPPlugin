@@ -17,7 +17,7 @@ import java.util.regex.Pattern;
 public final class UseCaseChunk {
 
     /** Riga "numerata" di uno scenario: "1<TAB>Actor<TAB>frase", "5.a1 ..." oppure "3. frase". */
-    static final Pattern STEP_ROW = Pattern.compile("^\\s*(\\d+(?:\\.?[A-Za-z]\\d*)?)[.)]?[\\t ]+(.+)$");
+    static final Pattern STEP_ROW = Pattern.compile("^\\s*(\\d+(?:\\.\\d+)*(?:\\.?[A-Za-z]\\d*)?)[.)]?[\\t ]+(.+)$");
 
     /** Intestazioni di sezione dello scenario (non sono frasi da misurare). */
     static final Pattern SECTION_HEADER = Pattern.compile(

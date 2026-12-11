@@ -82,7 +82,8 @@ public final class FpSegmenter {
         List<Integer> candidates = new ArrayList<>();
         int firstMain = firstMainIndex(rows);
         for (int i = firstMain + 1; i < rows.size() && firstMain >= 0; i++) {
-            if (isTriggerCandidate(rows.get(i))) candidates.add(i);
+            // v7.2 - un candidato deve anche (a) non essere un passo di solo controllo e (b) seguire un risultato gia' consegnato
+            if (isTriggerCandidate(rows.get(i)) && !isControlOnly(rows.get(i)) && deliveredBetween(rows, firstMain, i)) candidates.add(i);
         }
         if (firstMain < 0 || candidates.isEmpty()) {
             return single(rows);                       // nessun passo puo' essere un secondo evento scatenante: niente chiamata LLM
@@ -185,9 +186,34 @@ public final class FpSegmenter {
             int idx = findMainRow(rows, label);
             if (idx <= out.get(out.size() - 1)) continue;          // non trovata, duplicata o fuori ordine
             if (!isTriggerCandidate(rows.get(idx))) continue;      // attore System, include, flusso alternativo
+            // v7.2 - regole del triggering event (prompt.py / regole 2-4 del prompt di segmentazione) verificate in Java:
+            if (isControlOnly(rows.get(idx))) continue;            // conferma, chiusura, sfoglia i risultati: mai un nuovo evento
+            if (!deliveredBetween(rows, out.get(out.size() - 1), idx)) continue;   // il processo precedente non ha ancora consegnato un risultato
             out.add(idx);
         }
         return out;
+    }
+
+    /** true se il passo e' solo di controllo del flusso (conferma, annullamento, chiusura, scorrimento): non porta una nuova richiesta. */
+    static boolean isControlOnly(StepRow r) {
+        return StepAnalyzer.isControlStep(r.text);
+    }
+
+    /**
+     * v7.2 - true se, fra la riga {@code from} (inizio del processo corrente, esclusa) e la riga {@code to} (candidato, esclusa), il sistema ha
+     * GIA' CONSEGNATO un risultato: ha mostrato/elencato dati o un messaggio, ha memorizzato dati, oppure e' stato eseguito un processo
+     * autonomo (use case incluso caso B o "executes the main scenario of UC-..."). Una form vuota, una richiesta di conferma, una verifica di
+     * formato e i passi di un frammento incluso non autonomo (righe "N.iK", caso A) NON sono risultati: dopo di essi il sistema attende ancora
+     * l'utente e il passo successivo dell'utente continua lo stesso processo (esempio "Search for rooms": mostra la form, l'utente la compila).
+     */
+    static boolean deliveredBetween(List<StepRow> rows, int from, int to) {
+        for (int i = from + 1; i < to && i < rows.size(); i++) {
+            StepRow r = rows.get(i);
+            if (!r.main || StepAnalyzer.isInlinedLabel(r.label)) continue;
+            if (UseCaseChunk.includeTargetOf(r.text) != null || ScenarioExpander.executesTargetOf(r.text) != null) return true;
+            if (StepAnalyzer.deliversResult(r.actor, r.text)) return true;
+        }
+        return false;
     }
 
     /** Un passo puo' avviare un nuovo FP solo se e' del MAIN SCENARIO, non e' un "Include UC-..." e non lo esegue il sistema. */
