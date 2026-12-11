@@ -60,16 +60,39 @@ public final class VisualFeedbackApplier {
         // in tutti questi casi si RIMUOVE qualsiasi <<CFP:..>> presente (anche un vecchio <<CFP:0>> dei file creati dalle versioni
         // precedenti) e non se ne aggiunge uno nuovo.
         boolean measurable = ucDto.isMeasurable() && (cfpReport == null || cfpReport.measurable);
-        int cfp = (cfpReport != null) ? cfpReport.totalCfp : 0;
-        applyCfpStereotype(ucModel, measurable ? cfp : 0);
-        applyViolationStereotype(ucModel, measurable ? ucDto.violation : null);
+        if (!measurable) {
+            // v7.1 - astratto, frammento incluso o non misurabile: NESSUNA etichetta di misura, di nessun tipo. Si ripulisce sempre (anche
+            // quando non c'e' un report), cosi' un vecchio <<CFP:0>> / <<Violation>> lasciato da una versione precedente sparisce.
+            clearMeasurementStereotypes(ucModel);
+        } else {
+            int cfp = (cfpReport != null) ? cfpReport.totalCfp : 0;
+            applyCfpStereotype(ucModel, cfp);                       // scrive solo cfp > 0; altrimenti toglie ogni <<CFP:..>>
+            applyViolationStereotype(ucModel, ucDto.violation);
+        }
         syncDescription(ucModel, ucDto);
+    }
+
+    /**
+     * v7.1 - Toglie da uno use case TUTTE le etichette di misura ({@code <<CFP:..>>}, {@code <<Violation>>}). Si usa per gli elementi non
+     * misurabili (astratti, frammenti inclusi non autonomi) e dal generatore dei diagrammi quando (ri)disegna uno use case di quel tipo.
+     * Non scrive mai nulla: il rimedio all'etichetta {@code <<CFP:0>>} e' che quell'etichetta non venga MAI creata.
+     */
+    public static void clearMeasurementStereotypes(IUseCase ucModel) {
+        if (ucModel == null) {
+            return;
+        }
+        try {
+            removeStereotypesWithPrefix(ucModel, CFP_STEREOTYPE_PREFIX);
+            removeStereotypesWithPrefix(ucModel, VIOLATION_STEREOTYPE_PREFIX);
+        } catch (Exception ex) {
+            System.out.println("[COSMIC AI][visual] Impossibile ripulire le etichette di misura: " + ex);
+        }
     }
 
     private static void applyCfpStereotype(IUseCase ucModel, int cfp) {
         try {
             removeStereotypesWithPrefix(ucModel, CFP_STEREOTYPE_PREFIX);
-            if (cfp > 0) {
+            if (cfp > 0) {                                           // mai <<CFP:0>>: senza CFP non si scrive alcuna etichetta
                 ucModel.addStereotype(CFP_STEREOTYPE_PREFIX + cfp);
             }
         } catch (Exception ex) {

@@ -5,6 +5,7 @@ import com.cosmic.vpplugin.calculator.CosmicCalculator.AreaReport;
 import com.cosmic.vpplugin.calculator.CosmicCalculator.CosmicReport;
 import com.cosmic.vpplugin.calculator.CosmicCalculator.FunctionalProcessReport;
 import com.cosmic.vpplugin.calculator.CosmicCalculator.UseCaseReport;
+import com.cosmic.vpplugin.document.ActorCatalog;
 import com.cosmic.vpplugin.document.DocumentParserFactory;
 import com.cosmic.vpplugin.document.UseCaseChunk;
 import com.cosmic.vpplugin.document.UseCaseChunker;
@@ -179,6 +180,8 @@ public final class CosmicAiService {
     private volatile CosmicJsonModel currentModel;
     private volatile CosmicReport lastReport;
     private volatile List<UseCaseChunk> lastChunks = Collections.emptyList();
+    /** v7.1 - Attori del documento (nomi canonici + gerarchia di specializzazione) dell'ULTIMO documento analizzato; null se non c'e' (modello caricato da file). */
+    private volatile ActorCatalog lastActorCatalog;
     /** Ultimo progetto per cui e' stato loggato il percorso del sidecar (per non ripetere la riga a ogni salvataggio). */
     private IProject lastPersistLogged;
     private UseCaseDiagramGenerator activeGenerator;
@@ -483,6 +486,15 @@ public final class CosmicAiService {
         for (UseCaseChunk c : chunks) declaredExtensions += c.extendsRefs.size();
         if (declaredExtensions > 0) postLog(ui, "Extension points del documento: " + declaredExtensions + " relazioni <<extend>> individuate.");
         for (String w : chunking.warnings) postLog(ui, "ATTENZIONE: " + w);
+        lastActorCatalog = chunking.actors;
+        if (!chunking.sections.isEmpty()) {
+            postLog(ui, "Sezioni del documento (package, NON use case): " + chunking.sections.size() + ".");
+        }
+        if (chunking.actors.hasHierarchy()) {
+            StringBuilder h = new StringBuilder();
+            for (String[] e : chunking.actors.edges()) h.append(h.length() == 0 ? "" : "; ").append(e[0]).append(" -> ").append(e[1]);
+            postLog(ui, "Generalizzazione di attori riconosciuta (figlio -> genitore): " + h + ".");
+        }
 
         // --- v6.0: se l'LLM locale e' spento NON si inizia nulla (ne' sessione, ne' diagrammi, ne' .cosmic.json) ---
         String unreachable = preflightLlm();
@@ -771,8 +783,12 @@ public final class CosmicAiService {
      * v6.2 - Versione del plugin e riepilogo dei comportamenti attesi, scritti nel log di ogni Analizza / Rimisura e nel
      * messaggio di caricamento: e' l'unico modo di sapere QUALE jar sta girando su VP (se manca, e' una build precedente).
      */
-    public static final String PLUGIN_VERSION = "7.0";
-    public static final String BUILD_FEATURES = "v7.0 = ISystem UNICO per tutto il software (package solo come raggruppamento logico, mai come "
+    public static final String PLUGIN_VERSION = "7.1";
+    public static final String BUILD_FEATURES = "v7.1 = UML/rendering: sezioni del documento (es. 'Book a room') come package e non come use case, "
+            + "generalizzazione di attori (IGeneralization) end-to-end con nomi attore normalizzati, ogni <<extend>> con entrambi i capi sul "
+            + "diagramma e extension point col nome vero dello use case che estende, generalizzazioni fra use case con IGeneralization diretto, "
+            + "ISystem unico col nome pulito, nessun diagramma tagliato (normalizzazione delle coordinate dopo il layout); "
+            + "v7.0 = ISystem UNICO per tutto il software (package solo come raggruppamento logico, mai come "
             + "boundary), boundary riusato da ogni diagramma di package e use case condivisi DENTRO il boundary; "
             + "processi funzionali multipli per use case (triggering event individuati da LLM + validazione Java, fusione dei processi incompleti); "
             + "include Caso A (frammento non autonomo: passi sostituiti nel chiamante) / Caso B (autonomo: non ricontato); "
@@ -827,10 +843,15 @@ public final class CosmicAiService {
         model.projectName = projectName;
         // v7.0 - UN SOLO ISystem per l'intero software: porta il nome del progetto/software (non quello di un package) e, se il
         // progetto era gia' stato analizzato, l'id dell'elemento VP da riusare (nessun duplicato al rilancio)
-        model.systemName = projectName;
+        // v7.1 - nome PULITO ("Albergate", non "ALBERGATE-UC"): si toglie estensione/suffissi del file e il maiuscolo totale. Un nome scelto
+        // a mano dall'utente nel rilancio si conserva; un nome "sporco" lasciato da una versione precedente viene sostituito.
+        String cleanedName = CosmicJsonModel.cleanSystemName(projectName);
+        model.systemName = cleanedName;
         if (previous != null) {
             model.vpSystemId = previous.vpSystemId;
-            if (previous.systemName != null && !previous.systemName.trim().isEmpty()) model.systemName = previous.systemName;
+            String prevName = previous.systemName == null ? "" : previous.systemName.trim();
+            boolean dirty = prevName.isEmpty() || prevName.equals(projectName) || !prevName.equals(CosmicJsonModel.cleanSystemName(prevName));
+            if (!dirty) model.systemName = prevName;
         }
         currentModel = model;
         modelProject = project;
@@ -957,12 +978,79 @@ public final class CosmicAiService {
             String fu = firstEntryUser(uc.functionalProcesses.get(0));
             if (fu != null) actorNames.add(fu);
         }
-        for (String name : actorNames) {
+        // v7.1 - nomi canonici (stessa grafia ovunque) e niente associazioni RIDONDANTI: se fra gli attori dello use case c'e' un antenato
+        // (es. "Restaurant User") i suoi discendenti ("Waiter") non vengono associati di nuovo, perche' ereditano l'associazione; un attore
+        // figlio resta associato solo dove e' l'UNICO della sua linea di discendenza (associazione specifica del figlio).
+        ActorCatalog catalog = lastActorCatalog;
+        List<String> canonicalNames = new ArrayList<>();
+        for (String raw : actorNames) {
+            String c = catalog != null ? catalog.canonical(raw) : raw;
+            if (c != null && !containsIgnoreCase(canonicalNames, c)) canonicalNames.add(c);
+        }
+        List<String> associated = new ArrayList<>();
+        for (String name : canonicalNames) {
+            boolean redundant = false;
+            for (String other : canonicalNames) {
+                if (other != name && isActorAncestor(catalog, area, other, name)) redundant = true;
+            }
+            if (!redundant) associated.add(name);
+        }
+        for (String name : associated) {
             Actor actor = findOrCreateActorByName(currentModel, area, name);   // attore PROPRIO dell'area
             if (uc.primaryActorId == null) uc.primaryActorId = actor.id;
             else if (!uc.coActorIds.contains(actor.id)) uc.coActorIds.add(actor.id);
         }
+        // gerarchia: per ogni attore dello use case (anche quelli non associati perche' ridondanti) si garantiscono nell'area i genitori
+        // e i figli dichiarati, collegati da parentActorIds/childActorIds; il generatore li disegna con le IGeneralization
+        for (String name : canonicalNames) ensureActorHierarchy(currentModel, area, catalog, name, new HashSet<>());
         return uc;
+    }
+
+    private static boolean containsIgnoreCase(List<String> list, String value) {
+        for (String s : list) if (s.equalsIgnoreCase(value)) return true;
+        return false;
+    }
+
+    /** true se {@code ancestor} e' un antenato di {@code descendant}: dal catalogo del documento, altrimenti dalla gerarchia gia' nel modello. */
+    private static boolean isActorAncestor(ActorCatalog catalog, FunctionalArea area, String ancestor, String descendant) {
+        if (catalog != null && catalog.isAncestor(ancestor, descendant)) return true;
+        Actor d = area.findActorByName(descendant);
+        Actor a = area.findActorByName(ancestor);
+        return d != null && a != null && area.isAncestor(a, d);
+    }
+
+    /**
+     * v7.1 - Crea nell'area (se mancano) i genitori e i figli di {@code name} secondo il catalogo del documento e li collega
+     * ({@link FunctionalArea#linkSpecialization}). Senza catalogo (modello caricato da file) si propaga la gerarchia che lo stesso attore ha
+     * gia' in un'altra area: lo stesso nome = lo stesso attore (e lo stesso IActor su VP).
+     */
+    private static void ensureActorHierarchy(CosmicJsonModel model, FunctionalArea area, ActorCatalog catalog, String name, Set<String> visited) {
+        String key = ActorCatalog.key(name);
+        if (!visited.add(key)) return;
+        Actor actor = findOrCreateActorByName(model, area, name);
+        List<String> parentNames = new ArrayList<>();
+        List<String> childNames = new ArrayList<>();
+        if (catalog != null) {
+            parentNames.addAll(catalog.parentsOf(name));
+            childNames.addAll(catalog.childrenOf(name));
+        }
+        for (FunctionalArea other : model.functionalAreas()) {                // gerarchia gia' presente altrove nel modello
+            if (other == area) continue;
+            Actor twin = other.findActorByName(name);
+            if (twin == null) continue;
+            for (Actor p : other.parentsOf(twin)) if (!containsIgnoreCase(parentNames, p.name)) parentNames.add(p.name);
+            for (Actor c : other.childrenOf(twin)) if (!containsIgnoreCase(childNames, c.name)) childNames.add(c.name);
+        }
+        for (String pn : parentNames) {
+            Actor parent = findOrCreateActorByName(model, area, pn);
+            area.linkSpecialization(actor, parent);
+            ensureActorHierarchy(model, area, catalog, pn, visited);
+        }
+        for (String cn : childNames) {
+            Actor child = findOrCreateActorByName(model, area, cn);
+            area.linkSpecialization(child, actor);
+            ensureActorHierarchy(model, area, catalog, cn, visited);
+        }
     }
 
     /** v7.0 - Use case che dichiarano "Generalization of" verso {@code childId} (i suoi padri astratti), dal documento. */
@@ -1231,6 +1319,7 @@ public final class CosmicAiService {
                 SwingUtilities.invokeLater(() -> {
                     if (currentModel == null) { onError.accept(new IllegalStateException("Nessuna analisi eseguita.")); return; }
                     lastChunks = new ArrayList<>(chunking.chunks);
+                    lastActorCatalog = chunking.actors;
                     persistDirty = true;
                     flushPersistence();
                     CosmicAnalysisListener ui = uiListener();
@@ -1292,7 +1381,14 @@ public final class CosmicAiService {
                 if (a.id != null && (a.id.equals(uc.primaryActorId) || uc.coActorIds.contains(a.id))) present.add(safe(a.name).toLowerCase());
             }
             for (String expected : c.primaryActors) {
-                if (!present.contains(expected.toLowerCase())) actors.add("[" + c.id + "] attore '" + expected + "' dichiarato nei requisiti ma non associato nel modello");
+                boolean viaAncestor = false;                                    // v7.1: associato tramite un antenato (associazione ridondante omessa)
+                Actor expectedActor = null;
+                FunctionalArea ucArea = model.areaOf(uc);
+                if (ucArea != null) expectedActor = ucArea.findActorByName(expected);
+                if (expectedActor != null) {
+                    for (Actor anc : ucArea.ancestorsOf(expectedActor)) if (present.contains(safe(anc.name).toLowerCase())) viaAncestor = true;
+                }
+                if (!present.contains(expected.toLowerCase()) && !viaAncestor) actors.add("[" + c.id + "] attore '" + expected + "' dichiarato nei requisiti ma non associato nel modello");
             }
             for (String inc : c.includedIds) {
                 if (chunkIds.contains(inc) && !uc.includesIds.contains(inc)) includes.add("[" + c.id + "] include " + inc + " (nei requisiti) assente nel modello");

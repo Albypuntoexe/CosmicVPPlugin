@@ -118,6 +118,45 @@ public final class CosmicJsonModel {
         return "System";
     }
 
+    /**
+     * v7.1 - Nome pulito del SISTEMA a partire dal nome del progetto/file: toglie l'estensione e i suffissi/prefissi "da file"
+     * (UC, use cases, requirements, specification, versione, bozza...) e la maiuscolo-totale: {@code "ALBERGATE-UC"} -&gt; {@code "Albergate"},
+     * {@code "hotel_booking_use_cases_v2"} -&gt; {@code "Hotel Booking"}. Se dopo la pulizia non resta nulla si usa il nome originale.
+     */
+    public static String cleanSystemName(String raw) {
+        if (raw == null) return null;
+        String original = raw.trim();
+        if (original.isEmpty()) return original;
+        String s = original.replaceAll("(?i)\\.(docx?|pdf|txt|odt|rtf|md|json)$", "");
+        String[] tokens = s.split("[\\s_\\-.]+");
+        java.util.LinkedList<String> parts = new java.util.LinkedList<>();
+        for (String t : tokens) if (!t.isEmpty()) parts.add(t);
+        java.util.regex.Pattern noise = java.util.regex.Pattern.compile(
+                "(?i)^(?:uc|ucs|usecase|usecases|use|case|cases|requirement|requirements|requisiti|requisito|req|reqs|spec|specs|specification|"
+                        + "specifications|specifica|specifiche|srs|doc|document|documento|final|draft|bozza|rev\\d*|v\\d+|\\d+|diagram|diagrams|diagrammi)$");
+        while (parts.size() > 1 && noise.matcher(parts.getLast()).matches()) parts.removeLast();
+        while (parts.size() > 1 && noise.matcher(parts.getFirst()).matches()) parts.removeFirst();
+        if (parts.isEmpty()) return original;
+        StringBuilder sb = new StringBuilder();
+        for (String p : parts) {
+            if (sb.length() > 0) sb.append(' ');
+            boolean hasLower = false, hasUpper = false;
+            for (int i = 0; i < p.length(); i++) {
+                char c = p.charAt(i);
+                if (Character.isLowerCase(c)) hasLower = true;
+                if (Character.isUpperCase(c)) hasUpper = true;
+            }
+            // TUTTO MAIUSCOLO o tutto minuscolo -> "Albergate"; la grafia mista ("iPad", "PostgreSQL") non si tocca
+            if (hasUpper != hasLower || (!hasUpper && !hasLower)) {
+                sb.append(p.isEmpty() ? p : Character.toUpperCase(p.charAt(0)) + p.substring(1).toLowerCase());
+            } else {
+                sb.append(p);
+            }
+        }
+        String out = sb.toString().trim();
+        return out.isEmpty() ? original : out;
+    }
+
     /** v7.0 - I "genitori" di generalizzazione di {@code uc}: gli use case che lo elencano in {@code generalizesIds} (di cui {@code uc} e' figlio). */
     public List<UseCase> generalizationParentsOf(UseCase uc) {
         List<UseCase> out = new ArrayList<>();
@@ -246,14 +285,22 @@ public final class CosmicJsonModel {
     }
 
     /**
+     * v7.1 - Chiave dei NOMI DI ATTORE: la stessa del catalogo attori del documento, quindi maiuscole, punteggiatura/trattini e plurale
+     * semplice non distinguono due varianti ("Hotel operator" == "Hotel-Operators"). Usata per riconoscere lo stesso attore fra aree e su VP.
+     */
+    public static String actorNameKey(String name) {
+        return com.cosmic.vpplugin.document.ActorCatalog.key(name);
+    }
+
+    /**
      * v5.1 - Id dell'{@code IActor} (unico nel database) gia' assegnato a un attore con questo nome in QUALSIASI
      * area; null se nessuna area ne ha ancora uno. Serve a far condividere lo stesso elemento VP a tutte le aree.
      */
     public String sharedActorVpId(String name) {
-        String key = actorKey(name);
+        String key = actorNameKey(name);
         if (key.isEmpty()) return null;
         for (FunctionalArea a : areas) {
-            for (Actor x : a.actors) if (x.vpElementId != null && key.equals(actorKey(x.name))) return x.vpElementId;
+            for (Actor x : a.actors) if (x.vpElementId != null && key.equals(actorNameKey(x.name))) return x.vpElementId;
         }
         return null;
     }
@@ -378,8 +425,8 @@ public final class CosmicJsonModel {
         /** Attore dell'area con questo nome (confronto senza maiuscole/minuscole e spazi multipli), null se non c'e'. */
         public Actor findActorByName(String name) {
             if (name == null) return null;
-            String key = actorKey(name);
-            for (Actor a : actors) if (a.name != null && actorKey(a.name).equals(key)) return a;
+            String key = actorNameKey(name);
+            for (Actor a : actors) if (a.name != null && actorNameKey(a.name).equals(key)) return a;
             return null;
         }
 
@@ -388,6 +435,63 @@ public final class CosmicJsonModel {
             if (vpElementId == null) return null;
             for (Actor a : actors) if (vpElementId.equals(a.vpElementId)) return a;
             return null;
+        }
+
+        // ------------------------------------------------------------------ v7.1: gerarchia di attori
+
+        /**
+         * v7.1 - Registra "{@code child} specializza {@code parent}" aggiornando entrambi i lati ({@code parentActorIds} /
+         * {@code childActorIds}). Rifiuta self-loop e cicli (un antenato non puo' diventare figlio del proprio discendente).
+         *
+         * @return true se il legame e' stato aggiunto (false se gia' presente o non valido)
+         */
+        public boolean linkSpecialization(Actor child, Actor parent) {
+            if (child == null || parent == null || child == parent || child.id == null || parent.id == null) return false;
+            if (child.id.equals(parent.id) || isAncestor(child, parent)) return false;
+            boolean added = false;
+            if (!child.parentActorIds.contains(parent.id)) { child.parentActorIds.add(parent.id); added = true; }
+            if (!parent.childActorIds.contains(child.id)) { parent.childActorIds.add(child.id); added = true; }
+            return added;
+        }
+
+        /** Genitori diretti dell'attore (della stessa area), nell'ordine di dichiarazione. */
+        public List<Actor> parentsOf(Actor actor) {
+            List<Actor> out = new ArrayList<>();
+            if (actor == null) return out;
+            for (String id : actor.parentActorIds) {
+                Actor p = findActor(id);
+                if (p != null && !out.contains(p)) out.add(p);
+            }
+            return out;
+        }
+
+        /** Figli diretti dell'attore (della stessa area), nell'ordine di dichiarazione. */
+        public List<Actor> childrenOf(Actor actor) {
+            List<Actor> out = new ArrayList<>();
+            if (actor == null) return out;
+            for (String id : actor.childActorIds) {
+                Actor c = findActor(id);
+                if (c != null && !out.contains(c)) out.add(c);
+            }
+            return out;
+        }
+
+        /** Tutti gli antenati (genitori, nonni, ...) dell'attore, dal piu' vicino al piu' lontano; mai l'attore stesso. */
+        public List<Actor> ancestorsOf(Actor actor) {
+            List<Actor> out = new ArrayList<>();
+            List<Actor> todo = new ArrayList<>(parentsOf(actor));
+            while (!todo.isEmpty()) {
+                Actor cur = todo.remove(0);
+                if (cur == actor || out.contains(cur)) continue;
+                out.add(cur);
+                todo.addAll(parentsOf(cur));
+            }
+            return out;
+        }
+
+        /** true se {@code ancestor} e' un antenato (diretto o no) di {@code actor}. */
+        public boolean isAncestor(Actor ancestor, Actor actor) {
+            return ancestor != null && actor != null && ancestorsOf(actor).contains(ancestor);
         }
     }
 
@@ -404,6 +508,14 @@ public final class CosmicJsonModel {
         public String vpElementId;
         /** Area che contiene l'attore (mantenuto da {@link FunctionalArea#addActor}); non serializzato. */
         public String areaId;
+        /**
+         * v7.1 - GENERALIZZAZIONE DI ATTORI: id degli attori (della STESSA area) di cui QUESTO e' una specializzazione, cioe' i genitori
+         * UML. La freccia (triangolo vuoto) va da questo attore (figlio) a ciascun genitore. Compatibile all'indietro: i file di
+         * persistenza precedenti non hanno il campo (lista vuota).
+         */
+        public List<String> parentActorIds = new ArrayList<>();
+        /** v7.1 - Id degli attori (della stessa area) che SPECIALIZZANO questo (figli); e' il lato inverso di {@link #parentActorIds}. */
+        public List<String> childActorIds = new ArrayList<>();
     }
 
     public static final class ExtendRelation {

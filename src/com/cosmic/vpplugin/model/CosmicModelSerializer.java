@@ -67,8 +67,10 @@ public final class CosmicModelSerializer {
      * "generalizesIds", "inlinedFragmentIds", "entryCondition", "notes"; sotto-processi con "inlinedFrom"; requisiti con "description",
      * "entryCondition", "generalizesRefs", "abstractUc". SOLO campi aggiuntivi: i file v1-v4 si leggono ancora (campi mancanti = valori di
      * default) e nessun CFP e' mai scritto (e' sempre ricalcolato), quindi nessun {@code <<CFP:0>>} puo' sopravvivere nel file.
+     * v6 (plugin 7.1): GENERALIZZAZIONE DI ATTORI: ogni attore puo' avere "parentActorIds"/"childActorIds" (id di attori della stessa area).
+     * SOLO campi aggiuntivi, scritti solo se non vuoti: i file v1-v5 si leggono ancora (nessuna gerarchia) e un lettore v5 li ignora.
      */
-    public static final int SCHEMA_VERSION = 5;
+    public static final int SCHEMA_VERSION = 6;
 
     private CosmicModelSerializer() { }
 
@@ -133,7 +135,13 @@ public final class CosmicModelSerializer {
             inline(sb, "id", a.id).append(", ");
             inline(sb, "name", a.name).append(", ");
             inline(sb, "description", a.description).append(", ");
-            inline(sb, "vpElementId", a.vpElementId).append("}");
+            inline(sb, "vpElementId", a.vpElementId);
+            if (!a.parentActorIds.isEmpty() || !a.childActorIds.isEmpty()) {          // v6: gerarchia di attori (assente = nessuna)
+                sb.append(", ");
+                inlineArray(sb, "parentActorIds", a.parentActorIds).append(", ");
+                inlineArray(sb, "childActorIds", a.childActorIds);
+            }
+            sb.append("}");
         }
         sb.append(actors.isEmpty() ? "],\n" : "\n").append(actors.isEmpty() ? "" : "      ],\n");
 
@@ -352,6 +360,8 @@ public final class CosmicModelSerializer {
         actor.name = str(a.get("name"), "Attore");
         actor.description = str(a.get("description"), "");
         actor.vpElementId = str(a.get("vpElementId"), null);
+        strings(a.get("parentActorIds"), actor.parentActorIds);     // v6 (assenti nei file precedenti: liste vuote)
+        strings(a.get("childActorIds"), actor.childActorIds);
         return actor;
     }
 
@@ -483,6 +493,16 @@ public final class CosmicModelSerializer {
 
     private static StringBuilder inline(StringBuilder sb, String key, boolean value) {
         return sb.append('"').append(key).append("\": ").append(value);
+    }
+
+    private static StringBuilder inlineArray(StringBuilder sb, String key, List<String> values) {
+        sb.append('"').append(key).append("\": [");
+        for (int i = 0; i < values.size(); i++) {
+            if (i > 0) sb.append(", ");
+            String v = values.get(i);
+            if (v == null) sb.append("null"); else quote(sb, v);
+        }
+        return sb.append(']');
     }
 
     private static StringBuilder stringArray(StringBuilder sb, int level, String key, List<String> values) {

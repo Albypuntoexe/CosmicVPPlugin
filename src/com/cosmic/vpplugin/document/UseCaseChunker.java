@@ -90,6 +90,20 @@ public final class UseCaseChunker {
     private static final Pattern GENERALIZATION_ROW = Pattern.compile("(?i)^\\s*generali[sz]ation(?:\\s+of)?\\b[\\s:|]*(.*)$");
     private static final Pattern ABSTRACT_WORD = Pattern.compile("(?i)(?:\\babstract\\b|\\{\\s*abstract\\s*\\})");
 
+    /**
+     * v7.1 - Titolo della sezione degli attori ("Actors", "Functional users", "2.1 System actors", "Attori", ...). Un titolo con un codice
+     * F-/UC- non e' mai la sezione degli attori; un titolo che raggruppa use case ("User management") nemmeno (vedi byHeadings).
+     */
+    private static final Pattern ACTORS_TITLE = Pattern.compile(
+            "(?i)^(?:\\d+(?:\\.\\d+)*[.)]?\\s+)?(?:(?:the\\s+)?(?:list\\s+of\\s+(?:the\\s+)?)?"
+                    + "(?:system\\s+|functional\\s+|user\\s+|primary\\s+|external\\s+|human\\s+)?(?:actors?|users?|roles?|stakeholders?)"
+                    + "(?:\\s+(?:and|&)\\s+(?:actors?|users?|roles?|stakeholders?|permissions?|responsibilit(?:y|ies)))?"
+                    + "(?:\\s+(?:list|description|catalog(?:ue)?|specification|classes|hierarchy|model|definition|overview|table))?"
+                    + "|(?:attori|utenti|ruoli)(?:\\s+(?:del\\s+sistema|funzionali|e\\s+ruoli))?"
+                    + "|actors?\\s+(?:of|in)\\s+the\\s+system)\\s*[:.]?$");
+    /** v7.1 - Riga di testo piatto (non titolo '#') che da sola e' il titolo della sezione degli attori. */
+    private static final int ACTORS_FLAT_MAX_LINES = 80;
+
     private static final int SIZE_FALLBACK_CHARS = 3500;
 
     // ------------------------------------------------------------------ API
@@ -99,12 +113,58 @@ public final class UseCaseChunker {
         /** Strategia usata: "heading+table", "title-regex", "scenario-header" o "size-fallback". */
         public final String strategy;
         public final List<String> warnings;
+        /**
+         * v7.1 - Titoli che il documento usa come SEZIONE/package (hanno altri use case sotto di se' e non dichiarano di essere astratti):
+         * NON sono use case e non compaiono in {@link #chunks}.
+         */
+        public final List<SectionInfo> sections;
+        /** v7.1 - Attori del documento: nomi canonici e gerarchia di specializzazione (mai null). */
+        public final ActorCatalog actors;
 
         ChunkingResult(List<UseCaseChunk> chunks, String strategy, List<String> warnings) {
+            this(chunks, strategy, warnings, Collections.<SectionInfo>emptyList(), new ActorCatalog());
+        }
+
+        ChunkingResult(List<UseCaseChunk> chunks, String strategy, List<String> warnings,
+                       List<SectionInfo> sections, ActorCatalog actors) {
             this.chunks = Collections.unmodifiableList(chunks);
             this.strategy = strategy;
             this.warnings = Collections.unmodifiableList(warnings);
+            this.sections = Collections.unmodifiableList(sections);
+            this.actors = actors == null ? new ActorCatalog() : actors;
         }
+    }
+
+    /** v7.1 - Un titolo del documento riconosciuto come sezione/package e non come use case (es. "F-PRE-00: Book a room"). */
+    public static final class SectionInfo {
+        public final String title;
+        public final String ref;
+        public final String name;
+        public final String subsystem;
+        public final int level;
+        /** true se sotto il titolo c'era una tabella/scenario "da use case" (copiato dal documento): e' stato ignorato come use case. */
+        public final boolean hadOwnScenario;
+
+        SectionInfo(String title, String ref, String name, String subsystem, int level, boolean hadOwnScenario) {
+            this.title = title;
+            this.ref = ref;
+            this.name = name;
+            this.subsystem = subsystem;
+            this.level = level;
+            this.hadOwnScenario = hadOwnScenario;
+        }
+
+        @Override
+        public String toString() {
+            return "section[" + title + (hadOwnScenario ? ", con scenario proprio ignorato" : "") + "]";
+        }
+    }
+
+    /** Raccolta, durante il parsing a titoli, di cio' che non e' use case: sezioni (package) e righe della sezione attori. */
+    private static final class Structure {
+        final List<RawBlock> sectionBlocks = new ArrayList<>();
+        final List<SectionInfo> sections = new ArrayList<>();
+        final List<String> actorLines = new ArrayList<>();
     }
 
     public static ChunkingResult chunk(String text) {
@@ -117,15 +177,19 @@ public final class UseCaseChunker {
         }
         List<String> warnings = new ArrayList<>();
 
-        List<RawBlock> blocks = byHeadings(lines);
+        Structure structure = new Structure();
+        List<RawBlock> blocks = byHeadings(lines, structure, warnings);
         String strategy = "heading+table";
         if (blocks.isEmpty()) {
+            structure = new Structure();
             blocks = byTitleRegex(lines);
             strategy = "title-regex";
+            structure.actorLines.addAll(extractActorsFlat(lines));
         }
         if (blocks.isEmpty()) {
             blocks = byScenarioHeader(lines);
             strategy = "scenario-header";
+            structure.actorLines.addAll(extractActorsFlat(lines));
             if (!blocks.isEmpty()) {
                 warnings.add("Titoli degli use case non riconosciuti: nome ricavato dalla riga che precede 'MAIN SCENARIO' "
                         + "e ID generati (UC-001, UC-002, ...).");
@@ -137,7 +201,8 @@ public final class UseCaseChunker {
             warnings.add("ATTENZIONE: nessuna struttura di use case riconoscibile (ne' titoli ne' 'MAIN SCENARIO'). "
                     + "Il testo e' stato suddiviso per dimensione (BLOCK-001, ...): gli ID originali non sono recuperabili.");
         }
-        List<UseCaseChunk> chunks = finalizeBlocks(blocks, strategy, warnings);
+        ActorCatalog catalog = buildActorCatalog(blocks, structure, warnings);
+        List<UseCaseChunk> chunks = finalizeBlocks(blocks, strategy, warnings, catalog);
         int withoutArea = 0;
         for (UseCaseChunk c : chunks) {
             if (c.functionalArea == null) {
@@ -151,7 +216,84 @@ public final class UseCaseChunker {
             warnings.add(withoutArea + " use case senza area funzionale riconosciuta: finiscono nell'area '"
                     + com.cosmic.vpplugin.model.CosmicJsonModel.DEFAULT_AREA_NAME + "'.");
         }
-        return new ChunkingResult(chunks, strategy, warnings);
+        return new ChunkingResult(chunks, strategy, warnings, structure.sections, catalog);
+    }
+
+    // ------------------------------------------------------------------ v7.1: catalogo attori
+
+    /**
+     * v7.1 - Costruisce il catalogo degli attori: prima la sezione/tabella degli attori (se c'e'), poi le celle "Primary actor" di
+     * tutti gli use case E delle sezioni (una sezione come "Book a room" non e' uno use case, ma la sua cella attore e' pur sempre una
+     * dichiarazione valida), infine il ripiego sui nomi composti. Le note del catalogo finiscono nei warning del risultato.
+     */
+    private static ActorCatalog buildActorCatalog(List<RawBlock> blocks, Structure structure, List<String> warnings) {
+        ActorCatalog catalog = new ActorCatalog();
+        catalog.scanActorsSection(structure.actorLines);
+        for (RawBlock b : structure.sectionBlocks) {
+            String raw = actorRawOf(b);
+            if (raw != null) {
+                catalog.noteCell(raw);
+            }
+        }
+        for (RawBlock b : blocks) {
+            String raw = actorRawOf(b);
+            if (raw != null) {
+                catalog.noteCell(raw);
+            }
+        }
+        catalog.inferFromNames();
+        warnings.addAll(catalog.notes());
+        return catalog;
+    }
+
+    /** Cella "Primary actor" della tabella del blocco (grezza, con le parentesi); null se assente. */
+    private static String actorRawOf(RawBlock b) {
+        int limit = b.scenarioStart >= 0 ? b.scenarioStart : b.lines.size();
+        for (int i = 0; i < limit; i++) {
+            Matcher am = PRIMARY_ACTOR.matcher(b.lines.get(i));
+            if (am.matches()) {
+                return am.group(1);
+            }
+        }
+        return null;
+    }
+
+    /** Titolo di sezione degli attori? (nessun codice F-/UC- nel titolo). */
+    static boolean isActorsTitle(String title) {
+        if (title == null) {
+            return false;
+        }
+        String t = clean(title);
+        if (t == null || t.isEmpty() || TITLE_WITH_REF.matcher(t).matches() || AREA_TITLE.matcher(t).matches()) {
+            return false;
+        }
+        return ACTORS_TITLE.matcher(t).matches();
+    }
+
+    /**
+     * Testo piatto: le righe sotto una riga che da sola e' "Actors" / "Functional users" / ..., fino al primo use case riconoscibile
+     * (riga "ID UC-..", titolo "F-XXX-NN: Nome", "MAIN SCENARIO") o al massimo {@value #ACTORS_FLAT_MAX_LINES} righe.
+     */
+    private static List<String> extractActorsFlat(List<String> lines) {
+        List<String> out = new ArrayList<>();
+        for (int i = 0; i < lines.size(); i++) {
+            String l = lines.get(i).trim();
+            if (l.indexOf('\t') >= 0 || l.length() > 60 || !isActorsTitle(l.replaceFirst("^#{1,6}\\s+", ""))) {
+                continue;
+            }
+            for (int k = i + 1; k < lines.size() && out.size() < ACTORS_FLAT_MAX_LINES; k++) {
+                String n = lines.get(k);
+                if (ID_ROW.matcher(n).matches() || TITLE_WITH_REF.matcher(n.trim()).matches()
+                        || SCENARIO_HEADER.matcher(n).matches() || HEADING.matcher(n).matches()) {
+                    break;
+                }
+                out.add(n);
+            }
+            if (!out.isEmpty()) {
+                break;
+            }
+        }
+        return out;
     }
 
     // ------------------------------------------------------------------ blocchi grezzi
@@ -171,7 +313,7 @@ public final class UseCaseChunker {
 
     // 1) titoli (#) + tabelle -------------------------------------------------
 
-    private static List<RawBlock> byHeadings(List<String> lines) {
+    private static List<RawBlock> byHeadings(List<String> lines, Structure structure, List<String> warnings) {
         boolean any = false;
         for (String l : lines) {
             if (HEADING.matcher(l).matches()) {
@@ -184,6 +326,7 @@ public final class UseCaseChunker {
         }
         String[] stack = new String[7];
         List<RawBlock> all = new ArrayList<>();
+        List<String> preamble = new ArrayList<>();
         RawBlock cur = null;
         for (String line : lines) {
             Matcher m = HEADING.matcher(line);
@@ -208,17 +351,93 @@ public final class UseCaseChunker {
                 all.add(cur);
             } else if (cur != null) {
                 cur.lines.add(line);
+            } else {
+                preamble.add(line);                         // testo prima del primo titolo (v7.1: puo' contenere la tabella degli attori)
             }
         }
-        List<RawBlock> ucs = new ArrayList<>();
         for (RawBlock b : all) {
             b.scenarioStart = indexOfScenario(b.lines);
-            if (b.scenarioStart >= 0) {
-                ucs.add(b);
+        }
+
+        // v7.1 - quali blocchi hanno use case SOTTO di se' (titoli piu' profondi fino al prossimo titolo di pari livello o superiore)?
+        int n = all.size();
+        boolean[] hasUcBelow = new boolean[n];
+        for (int i = 0; i < n; i++) {
+            for (int j = i + 1; j < n && all.get(j).level > all.get(i).level; j++) {
+                if (all.get(j).scenarioStart >= 0) {
+                    hasUcBelow[i] = true;
+                    break;
+                }
             }
+        }
+
+        // v7.1 - sezione degli attori: titolo "Actors"/"Functional users"/... senza use case sotto; i suoi sotto-titoli sono attori
+        structure.actorLines.addAll(extractActorsFlat(preamble));
+        for (int i = 0; i < n; i++) {
+            RawBlock b = all.get(i);
+            if (b.scenarioStart < 0 && !hasUcBelow[i] && isActorsTitle(b.headingTitle)) {
+                structure.actorLines.addAll(b.lines);
+                for (int j = i + 1; j < n && all.get(j).level > b.level; j++) {
+                    RawBlock d = all.get(j);
+                    if (d.scenarioStart < 0 && ActorCatalog.plausibleName(ActorCatalog.cleanName(d.headingTitle))) {
+                        structure.actorLines.add("@@ACTOR " + d.headingTitle);
+                    }
+                    structure.actorLines.addAll(d.lines);
+                }
+            } else if (b.scenarioStart < 0 && !hasUcBelow[i]) {
+                // tabella degli attori introdotta da una riga "Actors" NON in stile titolo, finita dentro il blocco precedente
+                structure.actorLines.addAll(extractActorsFlat(b.lines));
+            }
+        }
+
+        List<RawBlock> ucs = new ArrayList<>();
+        for (int i = 0; i < n; i++) {
+            RawBlock b = all.get(i);
+            if (b.scenarioStart < 0) {
+                continue;
+            }
+            if (hasUcBelow[i] && !declaresGeneralizationOrAbstract(b)) {
+                // v7.1 - "F-PRE-00: Book a room": ha use case sotto di se' e non e' un genitore astratto => e' una SEZIONE (package),
+                // come "Room management": il suo eventuale scenario/tabella (spesso copiato dal documento) non genera uno use case.
+                String[] parsed = parseAreaTitle(b.headingTitle);
+                structure.sectionBlocks.add(b);
+                structure.sections.add(new SectionInfo(b.headingTitle, b.idFromTitle != null ? b.idFromTitle : parsed[0],
+                        b.nameFromTitle != null ? b.nameFromTitle : parsed[1], b.subsystem, b.level, true));
+                warnings.add("'" + b.headingTitle + "' contiene altri use case e non dichiara 'Generalization of': e' una SEZIONE (package), "
+                        + "non uno use case; la sua tabella/scenario non genera un use case.");
+                continue;
+            }
+            ucs.add(b);
         }
         assignFunctionalAreas(ucs);
         return ucs;
+    }
+
+    /**
+     * v7.1 - Un titolo con use case sotto di se' resta uno use case solo se e' un GENITORE ASTRATTO: la sua tabella ha "Generalization of"
+     * con almeno un riferimento, oppure il nome/la descrizione dichiarano "abstract". Altrimenti e' una sezione.
+     */
+    private static boolean declaresGeneralizationOrAbstract(RawBlock b) {
+        String descriptionRaw = null;
+        String generalizationRaw = null;
+        int limit = b.scenarioStart >= 0 ? b.scenarioStart : b.lines.size();
+        for (int i = 0; i < limit; i++) {
+            String l = b.lines.get(i);
+            Matcher dsm = DESCRIPTION_ROW.matcher(l);
+            if (descriptionRaw == null && dsm.matches()) {
+                descriptionRaw = firstCell(dsm.group(1));
+                continue;
+            }
+            Matcher gm = GENERALIZATION_ROW.matcher(l);
+            if (generalizationRaw == null && gm.matches()) {
+                generalizationRaw = firstCell(gm.group(1));
+            }
+        }
+        if (!parseGeneralizationRefs(generalizationRaw).isEmpty()) {
+            return true;
+        }
+        return (b.nameFromTitle != null && ABSTRACT_WORD.matcher(b.nameFromTitle).find())
+                || (descriptionRaw != null && ABSTRACT_WORD.matcher(descriptionRaw).find());
     }
 
     /**
@@ -405,7 +624,8 @@ public final class UseCaseChunker {
 
     // ------------------------------------------------------------------ da blocco grezzo a chunk
 
-    private static List<UseCaseChunk> finalizeBlocks(List<RawBlock> blocks, String strategy, List<String> warnings) {
+    private static List<UseCaseChunk> finalizeBlocks(List<RawBlock> blocks, String strategy, List<String> warnings,
+                                                     ActorCatalog catalog) {
         List<UseCaseChunk> chunks = new ArrayList<>();
         Set<String> usedIds = new HashSet<>();
 
@@ -521,7 +741,7 @@ public final class UseCaseChunker {
 
             chunks.add(new UseCaseChunk(chunks.size() + 1, unique, name, reference, b.subsystem,
                     b.areaRef, b.areaName,
-                    parseActors(actorRaw), new ArrayList<>(includes),
+                    catalog.resolveCell(actorRaw), new ArrayList<>(includes),
                     declaredExtensions, Collections.<UseCaseChunk.ExtendRef>emptyList(), scenario, meta));
         }
         return resolveExtensions(resolveGeneralizations(chunks, warnings), warnings);
