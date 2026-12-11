@@ -70,6 +70,44 @@ public final class VisualFeedbackApplier {
             applyViolationStereotype(ucModel, ucDto.violation);
         }
         syncDescription(ucModel, ucDto);
+        hideMeasurementOnAuxiliaryViews(ucModel);
+    }
+
+    /**
+     * v7.4 - Le etichette di misura ({@code <<CFP:N>>}, {@code <<Violation>>}) si leggono SOLO sulla master view dello use case (il diagramma
+     * del suo package). Sulle viste ausiliarie (lo stesso use case richiamato da un altro diagramma con include/extend) sono nascoste con
+     * {@code IShapeUIModel.setHiddenStereotypeIds}: lo stesso processo funzionale non deve sembrare contato due volte. Lo stereotipo resta nel
+     * MODEL (uno solo); cambia solo la presentazione della vista. Sulla master view nessuno stereotipo e' nascosto.
+     */
+    public static void hideMeasurementOnAuxiliaryViews(IUseCase ucModel) {
+        if (ucModel == null) {
+            return;
+        }
+        try {
+            java.util.List<String> ids = new java.util.ArrayList<>();
+            IStereotype[] stereotypes = ucModel.toStereotypeModelArray();
+            if (stereotypes != null) {
+                for (IStereotype st : stereotypes) {
+                    String n = st == null ? null : st.getName();
+                    if (n != null && (n.startsWith(CFP_STEREOTYPE_PREFIX) || n.startsWith(VIOLATION_STEREOTYPE_PREFIX)) && st.getId() != null) {
+                        ids.add(st.getId());
+                    }
+                }
+            }
+            com.vp.plugin.diagram.IDiagramElement[] views = ucModel.getDiagramElements();
+            if (views == null) {
+                return;
+            }
+            for (com.vp.plugin.diagram.IDiagramElement view : views) {
+                if (!(view instanceof com.vp.plugin.diagram.IShapeUIModel)) {
+                    continue;
+                }
+                ((com.vp.plugin.diagram.IShapeUIModel) view).setHiddenStereotypeIds(
+                        view.isMasterView() ? new String[0] : ids.toArray(new String[0]));
+            }
+        } catch (Exception ex) {
+            System.out.println("[COSMIC AI][visual] Impossibile nascondere le etichette di misura sulle viste ausiliarie: " + ex);
+        }
     }
 
     /**

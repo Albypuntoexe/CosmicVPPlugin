@@ -205,6 +205,7 @@ public final class UseCaseMeasurer {
             ScenarioExpander.Expanded exp = ScenarioExpander.of(chunk.stepRows());
 
             // 1) gli use case inclusi: serve sapere se sono frammenti (Caso A) prima di misurare il chiamante
+            Set<String> caseB = new HashSet<>();
             for (String ref : chunk.includedIds) {
                 UseCaseChunk inc = resolve(ref);
                 if (inc == null || inc.id.equals(id)) continue;
@@ -215,8 +216,13 @@ public final class UseCaseMeasurer {
                 Outcome io = measure(inc.id);
                 if (io != null && io.role == Role.FRAGMENT && io.expanded != null) {
                     exp = ScenarioExpander.inlineFragment(exp, ref, inc.id, io.expanded.rows, io.expanded.origin, inc.name);
+                } else {
+                    caseB.add(ScenarioExpander.normalizeId(inc.id));
+                    caseB.add(ScenarioExpander.normalizeId(ref));
                 }
             }
+            // 1b) v7.4 - frasi che citano fra parentesi uno use case incluso autonomo (Caso B): sono il punto di include, non un passo da misurare
+            o.notes.addAll(ScenarioExpander.rewriteIncludedReferences(exp, caseB));
 
             // 2) i padri astratti: i figli concreti ne ereditano i passi
             for (String parentId : parentsOf(id)) {
@@ -284,6 +290,24 @@ public final class UseCaseMeasurer {
                 hooks.onLog(chunk, "ERRORE: " + o.error);
             }
 
+            // 4b) v7.4 - CONTENITORE: tolti i richiami agli use case inclusi autonomi, nessun processo ha un Entry (l'utente apre solo una
+            //     schermata e poi esegue l'altro use case, es. UC-GES-03.4 "Insert a new customer" -> UC-GES-03.4.1). Non c'e' un triggering
+            //     event proprio: non e' un processo funzionale e i suoi movimenti residui (il messaggio finale) non si contano qui.
+            if (!o.failed() && isContainer(o)) {
+                for (FunctionalProcess fp : o.functionalProcesses) {
+                    for (SubProcess sp : fp.subProcesses) {
+                        sp.dataMovementType = null;
+                        sp.dataGroup = null;
+                        sp.objectOfInterest = null;
+                        sp.functionalUser = null;
+                    }
+                }
+                o.notes.add("Contenitore: senza i richiami agli use case inclusi autonomi " + includedCaseB(o) + " non resta alcun Entry, quindi nessun "
+                        + "triggering event proprio. Non e' un processo funzionale: il processo e' quello dello use case incluso, misurato una sola volta "
+                        + "nel proprio use case (nessun CFP e nessuna violazione qui).");
+                hooks.onLog(chunk, "contenitore di " + includedCaseB(o) + ": nessun CFP proprio.");
+            }
+
             // 5) Caso A "per misura": incluso da altri e, misurato da solo, non e' una transazione valida
             boolean incompleteAlone = !includers.isEmpty() && chunk.extendsRefs.isEmpty() && !o.failed() && !o.functionalProcesses.isEmpty()
                     && !allComplete(o.functionalProcesses, new HashSet<>(o.expanded.inheritedFromIds));
@@ -323,6 +347,29 @@ public final class UseCaseMeasurer {
             });
         }
         return out;
+    }
+
+    /** Id degli use case inclusi autonomi richiamati dallo scenario espanso (righe "Include UC-..."). */
+    private static List<String> includedCaseB(Outcome o) {
+        List<String> out = new ArrayList<>();
+        if (o.expanded == null) return out;
+        for (StepRow r : o.expanded.rows) {
+            String t = com.cosmic.vpplugin.document.UseCaseChunk.includeTargetOf(r.text);
+            if (t != null && !out.contains(t)) out.add(t);
+        }
+        return out;
+    }
+
+    /** v7.4 - true se lo use case richiama use case inclusi autonomi e nessuno dei suoi processi ha un Entry. */
+    static boolean isContainer(Outcome o) {
+        if (includedCaseB(o).isEmpty() || o.functionalProcesses.isEmpty()) return false;
+        for (FunctionalProcess fp : o.functionalProcesses) {
+            for (SubProcess sp : fp.subProcesses) {
+                String dm = sp.dataMovementType == null ? "" : sp.dataMovementType.trim().toUpperCase(Locale.ROOT);
+                if (dm.equals("E") || dm.equals("ENTRY")) return false;
+            }
+        }
+        return true;
     }
 
     private static boolean allComplete(List<FunctionalProcess> fps, Set<String> inheritedFromIds) {
@@ -393,6 +440,8 @@ public final class UseCaseMeasurer {
         // v7.3 - ultima rete di sicurezza, DOPO la fusione: un processo ancora senza Entry riceve l'Entry solo da un passo dell'utente che
         // innesca un trattamento di dati di dominio (mai da Cancel/Continue o dall'apertura di una form vuota)
         for (FunctionalProcess fp : normalized) CosmicMicroLoop.repairMissingEntry(fp, inherited, mergeNotes);
+        // v7.5 - un Exit prima dell'Entry che avvia il processo, senza Read che ne sia la sorgente, mostra dati di un altro processo
+        for (FunctionalProcess fp : normalized) CosmicMicroLoop.dropUnsourcedExits(fp, mergeNotes);
         for (String n : mergeNotes) {
             o.notes.add(n);
             hooks.onLog(chunk, n);

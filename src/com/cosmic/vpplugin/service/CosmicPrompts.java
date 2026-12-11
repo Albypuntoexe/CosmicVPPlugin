@@ -662,6 +662,8 @@ public final class CosmicPrompts {
             "- WRITE (W): the software stores, creates, inserts, updates, saves, records, changes or deletes data in persistent storage.\n" +
             "Data group (DG) = the set of attributes that is moved (e.g. \"Customer details\", \"Room code\"). Object of interest (OOI) = the thing the data is about (e.g. \"Customer\", \"Room\"). Use the same names for the same thing everywhere in the process.\n" +
             "ONE data group per object of interest and per sentence: never one data group per attribute (not \"Surname\", \"Name\", \"Address\" one by one, but \"Customer details\"); an identifier or a command is its own small data group (\"Reservation ID\", \"Room code\"). Reuse the same data-group and object names that the other sentences of the process already use.\n" +
+            "SEARCH CRITERIA: when the user fills in several filters or criteria of a search form together (dates, number of adults, room type...), the Entry moves ONE data group named after the object searched for, e.g. \"Room search criteria\" with object \"Room\"; never one field of the form (not \"Room code\", not \"Date\"), unless that field is the only criterion.\n" +
+            "INVOKED USE CASES: a sentence that only invokes another use case, written as \"Include UC-...\" or citing \"(UC-...)\", has no data movement (rule 1).\n" +
             "NAMES: the data group and the object of interest are ALWAYS things of the business domain (Room, Reservation, Customer, Bill...), NEVER an element of the user interface: not \"Search Availability button\", \"Cancel button\", \"Rooms sub-option\", \"Continue\". If the only candidate name is a widget, the movement is either null (rules 2 and 8) or its data group is named after the domain object it concerns (\"Room search criteria\", \"Reservation ID\").\n" +
             "FUNCTIONAL USER: write the name of the actor as it appears in the actor column (\"Hotel manager\", \"Operator\", \"System timer\"), never \"user\", \"the user\" or \"the actor\". For an Exit write the actor who receives the data.\n" +
             "\n" +
@@ -778,6 +780,31 @@ public final class CosmicPrompts {
             "Answers:\n" +
             "1 -> {\"functionalUser\": \"BG Process\", \"dataMovementType\": \"E\", \"dataGroup\": \"Run command\", \"objectOfInterest\": \"BG Process\"}\n" +
             "2 -> {\"functionalUser\": \"OS Process\", \"dataMovementType\": \"X\", \"dataGroup\": \"Stop command\", \"objectOfInterest\": \"OS Process\"}\n";
+
+    // ---------------------------------------------------------------- v7.4: regola di formato in testa a ogni prompt di sistema
+
+    /**
+     * v7.4 - Regola di formato ESPLICITA in testa al prompt di sistema delle risposte JSON (segmentazione e misura). Un modello da 20B segue
+     * meglio un vincolo di formato se lo legge PRIMA del compito: nel run v7.3 alcune risposte avevano un preambolo o un blocco markdown. La
+     * risposta resta comunque validata dal codice (parser tollerante + secondo tentativo con promemoria; mai accettata alla cieca).
+     */
+    public static final String FORMAT_RULE_JSON =
+            "OUTPUT FORMAT (mandatory): reply with ONE JSON object only. No preamble, no explanation, no markdown, no code fences, no text after "
+            + "the closing brace. The first character of your reply is '{' and the last is '}'.\n\n";
+
+    /** v7.4 - Regola di formato per lo Split del metodo CosMet (righe numerate). Il testo originale di prompt.py resta invariato DOPO la regola. */
+    public static final String FORMAT_RULE_SPLIT =
+            "OUTPUT FORMAT (mandatory): reply with the numbered sentences only, one per line, keeping the section headings (MAIN SCENARIO, "
+            + "alternative flows, exceptions) on their own line. No preamble, no explanation, no markdown, no code fences.\n\n";
+
+    /**
+     * v7.4 - Il prompt di sistema effettivamente inviato: regola di formato + prompt. Applicato in UN solo punto (la chiamata LLM del servizio),
+     * cosi' vale per ogni passo della pipeline; i prompt di CosMet ({@link #SYSTEM_SPLIT_UC}) restano identici all'originale dopo la regola.
+     */
+    public static String withFormatRule(String systemPrompt) {
+        if (systemPrompt == null || systemPrompt.startsWith("OUTPUT FORMAT")) return systemPrompt;
+        return (systemPrompt == SYSTEM_SPLIT_UC ? FORMAT_RULE_SPLIT : FORMAT_RULE_JSON) + systemPrompt;
+    }
 
     /** Prompt di sistema del Micro-Loop (v7.0): procedura decisionale + esempi a frase singola. */
     public static String systemMicroMeasure() {

@@ -283,7 +283,7 @@ public final class FpSegmenter {
 
     private static List<Segment> single(List<StepRow> rows) {
         int first = firstMainIndex(rows);
-        return Collections.singletonList(new Segment(new ArrayList<>(rows), first < 0 ? null : triggerText(rows.get(first))));
+        return Collections.singletonList(new Segment(new ArrayList<>(rows), first < 0 ? null : triggerText(triggerRow(rows, first, rows.size()))));
     }
 
     /**
@@ -319,9 +319,22 @@ public final class FpSegmenter {
         for (int k = 0; k < boundaries.size(); k++) {
             List<StepRow> part = new ArrayList<>();
             for (int i = 0; i < n; i++) if (segOf[i] == k) part.add(rows.get(i));
-            out.add(new Segment(part, triggerText(rows.get(boundaries.get(k)))));
+            out.add(new Segment(part, triggerText(triggerRow(rows, boundaries.get(k), k + 1 < boundaries.size() ? boundaries.get(k + 1) : rows.size()))));
         }
         return out;
+    }
+
+    /**
+     * v7.4 - La riga del triggering event a partire dal confine {@code from}: la prima riga del MAIN SCENARIO del segmento che non sia il
+     * richiamo di un altro use case ("Include UC-...", "executes UC-..."): un richiamo non e' un evento (UC-GES-05.2 iniziava con il richiamo
+     * di UC-GES-02.1 e quella frase diventava il triggering event). Se non c'e', la riga del confine.
+     */
+    static StepRow triggerRow(List<StepRow> rows, int from, int to) {
+        for (int i = from; i < to && i < rows.size(); i++) {
+            StepRow r = rows.get(i);
+            if (r.main && UseCaseChunk.includeTargetOf(r.text) == null && ScenarioExpander.executesTargetOf(r.text) == null) return r;
+        }
+        return rows.get(from);
     }
 
     private static String triggerText(StepRow r) {

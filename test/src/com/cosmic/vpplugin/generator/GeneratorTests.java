@@ -19,7 +19,10 @@ import java.util.Map;
 import static com.cosmic.vpplugin.TestSupport.check;
 import static com.cosmic.vpplugin.TestSupport.eq;
 
-/** v7.3 - Geometria delle etichette dei connettori, layout a gradini, pulizia degli extension point (con proxy delle interfacce VP). */
+/**
+ * Pulizia degli extension point (con proxy delle interfacce VP). v7.4: i test della vecchia geometria delle etichette (gradini, spostamento
+ * delle caption) sono sostituiti da {@link PlannerTests}: le etichette non si spostano piu', nascono sulla geometria finale.
+ */
 public final class GeneratorTests {
 
     // ------------------------------------------------------------------ elementi VP finti (java.lang.reflect.Proxy)
@@ -110,7 +113,6 @@ public final class GeneratorTests {
         set(g, "logSink", (java.util.function.Consumer<String>) log::add);
         set(g, "useCaseElements", new HashMap<>());
         set(g, "extensionPoints", new HashMap<>());
-        set(g, "extensionPointNamesOf", new HashMap<>());
         set(g, "extendRecords", new ArrayList<>());
         return g;
     }
@@ -168,35 +170,5 @@ public final class GeneratorTests {
         purge(g, Collections.singletonList(base2));
         check(STATES.get(empty).deleted, "extension point senza nome non referenziato eliminato");
 
-        System.out.println("GeneratorTests: layout ed etichette");
-        eq(0, UseCaseDiagramGenerator.staggerOf(0, 3), "colonna 0 senza gradino");
-        eq(110, UseCaseDiagramGenerator.staggerOf(2, 3), "colonna 2 scende di due gradini");
-        eq(0, UseCaseDiagramGenerator.staggerOf(0, 1), "una sola colonna: nessun gradino");
-        double[] p = UseCaseDiagramGenerator.ellipseBorder(0, 0, 220, 90, 1, 0);
-        check(Math.abs(p[0] - 220) < 1e-6 && Math.abs(p[1] - 45) < 1e-6, "bordo dell'ellisse in direzione +x = (220, 45)");
-
-        double[] a = {0, 0, 220, 90};
-        double[] b = {350, 0, 220, 90};
-        List<double[]> ovals = new ArrayList<>(Arrays.asList(a, b));
-        int[] inside = {-50, -100, 700, 300};
-        int[] box = UseCaseDiagramGenerator.placeCaption(a, b, 72, 16, ovals, new ArrayList<>(), new ArrayList<>(), inside);
-        int cx = box[0] + box[2] / 2;
-        check(cx > 220 && cx < 350, "caption fra i BORDI dei due ovali (centro x=" + cx + ")");
-        check(UseCaseDiagramGenerator.isFree(box, ovals, new ArrayList<>(), new ArrayList<>(), inside), "caption non tocca alcun ovale");
-
-        // ovali di altezza molto diversa (extension point): il punto medio dei CENTRI cadrebbe dentro l'ovale grande
-        double[] big = {0, 0, 220, 300};
-        double[] small = {0, 360, 220, 60};
-        List<double[]> two = Arrays.asList(big, small);
-        int[] box2 = UseCaseDiagramGenerator.placeCaption(big, small, 72, 16, two, new ArrayList<>(), new ArrayList<>(), new int[]{-200, -50, 700, 600});
-        check(UseCaseDiagramGenerator.isFree(box2, two, new ArrayList<>(), new ArrayList<>(), null), "ovali di altezza diversa: nessuna sovrapposizione");
-        check(box2[1] >= 290 && box2[1] + box2[3] <= 370, "caption nello spazio fra i due bordi (y=" + box2[1] + ")");
-
-        List<int[]> taken = new ArrayList<>();
-        taken.add(box);
-        int[] box3 = UseCaseDiagramGenerator.placeCaption(a, b, 72, 16, ovals, new ArrayList<>(), taken, inside);
-        check(UseCaseDiagramGenerator.isFree(box3, ovals, new ArrayList<>(), taken, inside), "seconda caption sullo stesso segmento: nessuna collisione");
-        check(UseCaseDiagramGenerator.rectHitsEllipse(new int[]{100, 40, 10, 10}, a, 0), "rettangolo al centro tocca l'ellisse");
-        check(!UseCaseDiagramGenerator.rectHitsEllipse(new int[]{0, 0, 10, 10}, a, 0), "angolo del bounding box fuori dall'ellisse");
     }
 }
