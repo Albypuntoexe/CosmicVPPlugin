@@ -481,6 +481,81 @@ public final class CosmicMicroLoop {
         return Character.toUpperCase(t.charAt(0)) + t.substring(1);
     }
 
+    /** v7.5 - Nome del supporto di memorizzazione in coda a un data group / oggetto di interesse ("Blocked Rooms Warnings file"). */
+    private static final Pattern STORAGE_TAIL = Pattern.compile("(?i)\\s+(?:files?|archives?|databases?|db|repositor(?:y|ies))\\s*$");
+    /** v7.5 - Il data group nomina gia' dei criteri/parametri di ricerca (o un identificativo): resta com'e'. */
+    private static final Pattern CRITERIA_LIKE = Pattern.compile(
+            "(?i)\\b(?:criteria|criterion|filters?|parameters?|keys?|keywords?|codes?|ids?|identifiers?|numbers?|dates?|periods?|intervals?"
+                    + "|names?|descriptions?|requests?|query|queries)\\b");
+    /** v7.5 - La frase lavora sui RISULTATI di una ricerca gia' fatta ("selects ... from the search results"): non e' la richiesta. */
+    private static final Pattern RESULT_CUE = Pattern.compile("(?i)\\b(?:results?|found)\\b");
+
+    /**
+     * v7.5 - "Blocked Rooms Warnings file" -&gt; "Blocked Rooms Warnings" (data group) / "Blocked Rooms Warning" (oggetto di interesse).
+     * In COSMIC l'oggetto di interesse e' una "cosa" del mondo del Functional User; il file, l'archivio o il database che lo memorizza e' un
+     * dettaglio di implementazione e non deve dare il nome al data group. "Table" NON e' un supporto (nel ristorante e' un oggetto del dominio).
+     *
+     * @return il nome ripulito, oppure null se il nome non termina con un supporto o non resterebbe nulla
+     */
+    static String withoutStorageMedium(String name, boolean asObject) {
+        if (blank(name) || !STORAGE_TAIL.matcher(name.trim()).find()) return null;
+        String t = STORAGE_TAIL.matcher(name.trim()).replaceFirst("").trim();
+        if (t.isEmpty()) return null;
+        return asObject ? ooiFromDataGroup(t) : t;
+    }
+
+    /**
+     * v7.5 - Regola SEARCH CRITERIA del prompt resa deterministica. Un Entry sul passo che CHIEDE una ricerca ("clicks the 'Search Availability'
+     * button") trasporta i criteri della ricerca; se l'LLM lo ha chiamato come il risultato ("Available rooms") il data group diventa
+     * "&lt;oggetto&gt; search criteria". Non si applica: ai passi di inserimento di un campo-filtro ("fills in the room code to filter ..."), che
+     * hanno gia' il loro data group; ai passi che lavorano sui risultati; ai data group che nominano gia' criteri, codici o identificativi.
+     * Il numero di CFP non cambia: cambia solo il nome del data group.
+     */
+    static boolean isSearchRequestWithoutCriteria(String sentence, String dg) {
+        if (blank(sentence) || blank(dg)) return false;
+        return SEARCH_CUE.matcher(sentence).find() && !RESULT_CUE.matcher(sentence).find() && !StepAnalyzer.isDataEntry(sentence)
+                && !CRITERIA_LIKE.matcher(dg).find();
+    }
+
+    /**
+     * v7.5 - Un Exit (non messaggio) che in un processo funzionale viene PRIMA del primo Entry e non e' preceduto da alcuna Read non ha
+     * sorgente nel processo: per ISO/IEC 19761 il processo inizia con l'Entry dell'evento scatenante, e i dati che escono devono essere stati
+     * ricevuti (Entry) o letti (Read) dal processo stesso. Sono dati gia' mostrati da un altro processo (UC-SOG-01.1 "displays a form
+     * containing the reservation details": i dettagli li mostra lo use case base View reservation details, gia' misurato) e contarli qui
+     * sarebbe un doppio conteggio. Limiti voluti della regola:
+     * <ul>
+     *   <li>serve un Entry SUCCESSIVO nel processo (altrimenti manca il triggering Entry ed e' {@link #repairMissingEntry} a decidere);</li>
+     *   <li>un Exit preceduto da una Read resta (UC-RIS-01.3: "looks for the free tables" + "displays the list of the free tables" sono veri
+     *       movimenti, anche se vengono prima dell'Entry del tavolo scelto);</li>
+     *   <li>messaggi, passi corretti a mano e passi non misurati non si toccano.</li>
+     * </ul>
+     *
+     * @return il numero di Exit declassati
+     */
+    public static int dropUnsourcedExits(FunctionalProcess fp, List<String> notes) {
+        List<SubProcess> subs = fp.subProcesses;
+        int firstEntry = -1;
+        for (int i = 0; i < subs.size(); i++) {
+            if ("E".equals(subs.get(i).dataMovementType)) { firstEntry = i; break; }
+        }
+        if (firstEntry <= 0) return 0;
+        int dropped = 0;
+        for (int i = 0; i < firstEntry; i++) {
+            SubProcess sp = subs.get(i);
+            if ("R".equals(sp.dataMovementType)) return dropped;          // da qui in poi i dati hanno una sorgente nel processo
+            if (!"X".equals(sp.dataMovementType) || sp.unmeasured || sp.manuallyEdited || isMessageMovement(sp)) continue;
+            notes.add("Passo " + sp.step + " (" + abbreviate(sp.description == null ? "" : sp.description, 60)
+                    + "): nessun data movement, Exit prima dell'Entry che avvia il processo e senza alcuna Read: i dati ("
+                    + sp.dataGroup + ") non sono stati ricevuti ne' letti da questo processo (gia' mostrati da un altro processo).");
+            sp.dataMovementType = null;
+            sp.dataGroup = null;
+            sp.objectOfInterest = null;
+            sp.functionalUser = null;
+            dropped++;
+        }
+        return dropped;
+    }
+
     /** Complemento che IDENTIFICA l'elemento su cui il click lavora: "for the given reservation ID", "regarding the given reservation". */
     private static final Pattern ITEM_COMPLEMENT = Pattern.compile(
             "(?i)\\b(?:for|regarding|relating\\s+to|related\\s+to|concerning|about)\\s+(?:the\\s+|a\\s+|an\\s+)?"
@@ -586,6 +661,19 @@ public final class CosmicMicroLoop {
                     kind = StepAnalyzer.UserStep.CLICK_IDENTIFIES;          // "... for the given reservation ID": dato = identificativo
                 }
                 dg = domainDataGroup(type, kind, text, ooi);
+            }
+            // v7.5 - l'oggetto di interesse e il data group sono "cose" del dominio, non il supporto che le memorizza
+            if (ooi != null) {
+                String o2 = withoutStorageMedium(ooi, true);
+                if (o2 != null) ooi = o2;
+            }
+            if (!blank(dg)) {
+                String d2 = withoutStorageMedium(dg, false);
+                if (d2 != null) dg = d2;
+            }
+            // v7.5 - SEARCH CRITERIA: l'Entry di una richiesta di ricerca trasporta i criteri, mai i risultati
+            if ("E".equals(type) && ooi != null && isSearchRequestWithoutCriteria(text, dg)) {
+                dg = ooi + " search criteria";
             }
             if (ooi != null) sp.objectOfInterest = ooi;
             if (!blank(dg)) sp.dataGroup = dg.trim();
@@ -780,7 +868,19 @@ public final class CosmicMicroLoop {
     // ======================================================================
 
     /** Riga numerata: "1. frase", "2.a1. frase", "5.1 frase", "3)", "1<TAB>Doctor<TAB>frase". v7.2: accetta anche le etichette puntate "5.1". */
-    private static final Pattern STEP_ROW = Pattern.compile("^\\s*(\\d+(?:\\.\\d+)*(?:\\.?[A-Za-z]\\d*)?)[.)]?[\\t ]+(.+)$");
+    /**
+     * Riga numerata. v7.5 - il numero puo' essere INCOLLATO alla cella dell'attore ("5.System\tThe system checks ..."): l'output dello Split
+     * del run v7.4 conteneva righe cosi'; senza spazio dopo il numero la riga non era riconosciuta e veniva accodata alla frase precedente
+     * come "continuazione" (UC-PRE-04.4: la Write "records the new agency details" fusa con "calculates the new ID").
+     */
+    private static final Pattern STEP_ROW = Pattern.compile(
+            "^\\s*(\\d+(?:\\.\\d+)*(?:\\.?[A-Za-z]\\d*)?)[.)]?(?:[\\t ]+|(?=[A-Z][^\\t\\n]{0,40}\\t\\S))(.+)$");
+    /**
+     * v7.5 - Inizio di un NUOVO passo numerato a meta' riga: numero, cella breve dell'attore e TAB (il separatore di colonna delle righe
+     * tabellari). Il TAB rende la regola strutturale: una frase normale che contiene un numero ("for 3 nights") non viene mai spezzata.
+     */
+    private static final Pattern INLINE_STEP = Pattern.compile(
+            "(?<=\\S)[ \\t]+(?=\\d{1,3}(?:\\.\\d+)*[.)][ \\t]*[A-Z][^\\t\\n]{0,40}\\t\\S)");
     private static final Pattern BULLET_ROW = Pattern.compile("^\\s*[-*•]\\s+(.+)$");
     private static final Pattern SECTION_HEADER = Pattern.compile(
             "(?i)^\\s*(?:main\\s+(?:success\\s+)?scenario|basic\\s+flow|main\\s+flow|normal\\s+(?:flow|scenario)"
@@ -798,7 +898,11 @@ public final class CosmicMicroLoop {
         List<String[]> rows = new ArrayList<>();           // {sezione, attore|null, testo, etichetta|null}
         String section = "";
         boolean sawNumbered = false;
+        List<String> physical = new ArrayList<>();
         for (String raw : cleaned.split("\\R")) {
+            physical.addAll(java.util.Arrays.asList(INLINE_STEP.split(raw)));   // v7.5: due passi numerati sulla stessa riga -> due righe
+        }
+        for (String raw : physical) {
             String line = raw.replace(' ', ' ');
             if (line.trim().isEmpty() || line.trim().equals("###")) continue;
             if (line.trim().equalsIgnoreCase("split:")) continue;

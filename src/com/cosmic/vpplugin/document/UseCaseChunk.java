@@ -340,10 +340,20 @@ public final class UseCaseChunk {
     private static final Pattern INCLUDE_STEP = Pattern.compile(
             "(?i)^\\s*include[sd]?\\s+(?:the\\s+)?(?:use\\s+case\\s+)?(UC[-_]?[A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)*)");
 
+    /**
+     * v7.4 - Trattini tipografici (U+2010-U+2015, meno U+2212, varianti a larghezza piena) -&gt; "-". CAUSA REALE di piu' errori del run v7.3:
+     * il documento Albergate scrive gli id con il trattino NON separabile U+2011 ("UC‑GES‑03.4.1"), che le espressioni regolari degli id
+     * ({@code UC[-_]?...}) non riconoscevano. Le righe "Include UC‑..." arrivavano quindi all'LLM come passi misurabili (UC-PRE-02: Entry su
+     * una riga di include; UC-GES-05.2: triggering event = richiamo di UC-GES-02.1).
+     */
+    public static String normalizeDashes(String s) {
+        return s == null ? null : s.replaceAll("[\u2010\u2011\u2012\u2013\u2014\u2015\u2212\uFE58\uFE63\uFF0D]", "-");
+    }
+
     /** Id dello use case incluso se {@code sentence} e' una riga di include ("Include UC-PRE-02.1 (Select customer)"), altrimenti null. */
     public static String includeTargetOf(String sentence) {
         if (sentence == null) return null;
-        Matcher m = INCLUDE_STEP.matcher(sentence);
+        Matcher m = INCLUDE_STEP.matcher(normalizeDashes(sentence));
         if (!m.find()) return null;
         return m.group(1).replaceAll("[.\\-_]+$", "");
     }

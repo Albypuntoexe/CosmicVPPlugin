@@ -78,7 +78,7 @@ public final class ScenarioExpander {
         Set<String> out = new LinkedHashSet<>();
         if (entryCondition == null) return out;
         // il documento ha refusi come "UC-PRE- 01": si ricompatta lo spazio dopo il trattino
-        String text = entryCondition.replaceAll("(?<=[-_])\\s+(?=[A-Za-z0-9])", "");
+        String text = UseCaseChunk.normalizeDashes(entryCondition).replaceAll("(?<=[-_])\\s+(?=[A-Za-z0-9])", "");
         Matcher cue = EXECUTING_CUE.matcher(text);
         while (cue.find()) {
             int clauseEnd = clauseEnd(text, cue.end());
@@ -108,7 +108,7 @@ public final class ScenarioExpander {
     }
 
     static String normalizeId(String id) {
-        return id == null ? "" : id.trim().toUpperCase(Locale.ROOT).replaceAll("[\\s.\\-_]+$", "");
+        return id == null ? "" : UseCaseChunk.normalizeDashes(id).trim().toUpperCase(Locale.ROOT).replaceAll("[\\s.\\-_]+$", "");
     }
 
     // ======================================================================
@@ -195,7 +195,7 @@ public final class ScenarioExpander {
     /** Id dello use case richiamato con "executes (the main scenario of) UC-X", altrimenti null. Le righe "Include UC-..." non contano. */
     public static String executesTargetOf(String sentence) {
         if (sentence == null || UseCaseChunk.includeTargetOf(sentence) != null) return null;
-        Matcher m = EXEC_REF.matcher(sentence);
+        Matcher m = EXEC_REF.matcher(UseCaseChunk.normalizeDashes(sentence));
         if (!m.find()) return null;
         return m.group(1).replaceAll("[.\\-_]+$", "");
     }
@@ -216,7 +216,7 @@ public final class ScenarioExpander {
             StepRow r = e.rows.get(i);
             String target = executesTargetOf(r.text);
             if (target == null) continue;
-            String stripped = EXEC_CLAUSE.matcher(r.text).replaceFirst("").replaceAll("\\s+", " ").trim();
+            String stripped = EXEC_CLAUSE.matcher(UseCaseChunk.normalizeDashes(r.text)).replaceFirst("").replaceAll("\\s+", " ").trim();
             boolean hadDot = r.text.trim().endsWith(".");
             stripped = stripped.replaceAll("[\\s,;.]+$", "").replaceAll("(?i)\\s+(?:and|then)$", "").trim();
             if (stripped.split("\\s+").length >= 4) {
@@ -228,6 +228,43 @@ public final class ScenarioExpander {
                 e.rows.set(i, new StepRow(r.label, r.actor, "Include " + target + " (" + r.text.trim().replaceAll("[.]+$", "") + ")", r.section, r.main));
                 notes.add("Passo " + r.label + ": richiamo di [" + target + "] trattato come include autonomo (Caso B): misurato nel proprio use case, non qui.");
             }
+        }
+        return notes;
+    }
+
+    /** Riferimento a uno use case citato fra parentesi dentro una frase: "... searches for available services (UC-GES-02.1)". */
+    private static final Pattern PAREN_UC_REF = Pattern.compile("(?i)\\(\\s*(UC[-_]?[A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)*)\\s*\\)");
+
+    /**
+     * v7.4 - Il documento segna il PUNTO di un {@code <<include>>} anche dentro una frase, citando l'id fra parentesi: "The hotel manager searches
+     * for available services (UC-GES-02.1)" (UC-GES-05.2), "The system inserts the new customer details into persistent storage
+     * (UC-GES-03.4.1)" (UC-GES-03.4). Se l'id citato e' uno use case INCLUSO autonomo (Caso B) quella frase e' l'esecuzione dell'altro processo
+     * funzionale, gia' misurato una sola volta nel proprio use case: diventa una riga "Include UC-X (...)", quindi nessun data movement qui e
+     * mai un triggering event. Prima la frase veniva misurata (Write di 03.4 contato due volte con 03.4.1) o usata come evento scatenante.
+     *
+     * @param e        scenario da modificare sul posto
+     * @param caseBIds id (normalizzati) degli use case inclusi AUTONOMI di questo use case (i frammenti Caso A sono gia' stati sostituiti)
+     * @return una nota per ogni riga riscritta
+     */
+    public static List<String> rewriteIncludedReferences(Expanded e, Collection<String> caseBIds) {
+        List<String> notes = new ArrayList<>();
+        if (caseBIds == null || caseBIds.isEmpty()) return notes;
+        for (int i = 0; i < e.rows.size(); i++) {
+            StepRow r = e.rows.get(i);
+            if (r.text == null || UseCaseChunk.includeTargetOf(r.text) != null) continue;
+            Matcher m = PAREN_UC_REF.matcher(UseCaseChunk.normalizeDashes(r.text));
+            String target = null;
+            while (m.find()) {
+                String id = m.group(1).replaceAll("[.\\-_]+$", "");
+                if (caseBIds.contains(normalizeId(id))) {
+                    target = id;
+                    break;
+                }
+            }
+            if (target == null) continue;
+            e.rows.set(i, new StepRow(r.label, r.actor, "Include " + target + " (" + r.text.trim().replaceAll("[.]+$", "") + ")", r.section, r.main));
+            notes.add("Passo " + r.label + ": la frase richiama [" + target + "] (\"" + abbreviateText(r.text, 70) + "\"), use case incluso autonomo "
+                    + "(Caso B): e' misurato una sola volta nel proprio use case, qui nessun data movement.");
         }
         return notes;
     }
