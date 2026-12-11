@@ -28,3 +28,6 @@ bin/
 ### Mac OS ###
 .DS_Store
 codebase.md
+lib/
+ground_truth/
+test/run_tests.sh
