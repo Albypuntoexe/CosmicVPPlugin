@@ -53,7 +53,7 @@ public final class ServiceTests {
         check(!StepAnalyzer.isSelection("The user optionally enters the requestable services for the new room"),
                 "inserimento di un nuovo insieme di dati: non e' una scelta");
 
-        System.out.println("FpSegmenterTest (Room change)");
+        System.out.println("FpSegmenterTest v8.0 (G-1): Room change e' UN processo funzionale (ground truth FP60)");
         List<StepRow> rc = Arrays.asList(
                 row("1", "Hotel manager", "The user clicks the \"Change room\" link for the given customer"),
                 row("2", "System", "The system searches for all rooms of the given type to accommodate the number of guests."),
@@ -65,39 +65,18 @@ public final class ServiceTests {
                 row("8", "Hotel manager", "The user optionally enters the requestable services for the new room"),
                 row("9", "System", "The system changes the currently occupied room code and updates the booked rooms."),
                 row("10", "System", "The system shows a confirmation message."));
-        check(FpSegmenter.selectsFromJustShownList(rc, 0, 4), "passo 5 (scelta dall'elenco del passo 4) NON avvia un nuovo FP");
-        check(!FpSegmenter.selectsFromJustShownList(rc, 0, 7), "passo 8 (nuovi dati) puo' avviare un nuovo FP");
-        FpSegmenter seg = new FpSegmenter((s, u) -> "{\"processes\": [{\"triggeringStep\": \"1\"}, {\"triggeringStep\": \"5\"}, {\"triggeringStep\": \"8\"}]}",
-                new CosmicMicroLoop.Observer() {
-                    @Override public void onSentence(int i, int t, String s) { }
-                    @Override public void onLog(String m) { }
-                    @Override public void checkCancelled() { }
-                });
-        try {
-            List<FpSegmenter.Segment> segs = seg.segment("Room change", rc);
-            eq(2, segs.size(), "LLM propone 1,5,8 -> Java tiene 2 FP (1, 8)");
-        } catch (InterruptedException e) {
-            check(false, "segment interrotto");
-        }
+        FpSegmenter.Segment whole = FpSegmenter.wholeUseCase(rc);
+        eq(10, whole.rows.size(), "tutte le righe nello stesso processo (nessuna segmentazione)");
+        eq("The user clicks the \"Change room\" link for the given customer", whole.triggeringEvent, "triggering event = primo passo");
 
         System.out.println("FpNormalizerTest");
-        FunctionalProcess spurious = fp("The user fills in the customer details",
-                sp(1, "The user fills in the customer details", "E", "Customer details", "Customer"),
-                sp(2, "The system shows an error message stating that the data are not valid", "X", "Messages", "Message"));
         FunctionalProcess main = fp("The user presses Save",
-                sp(3, "The user presses Save", null, null, null),
+                sp(3, "The user fills in the customer", "E", "Customer details", "Customer"),
                 sp(4, "The system stores the customer", "W", "Customer details", "Customer"),
                 sp(5, "The system shows a confirmation message", "X", "Messages", "Message"));
-        check(FpNormalizer.isMessageOnly(spurious), "E + X(Messages) senza R/W = spurio");
-        check(!FpNormalizer.isMessageOnly(main), "processo con Write non e' spurio");
-        List<String> notes = new ArrayList<>();
-        List<FunctionalProcess> merged = FpNormalizer.mergeIncomplete(new ArrayList<>(Arrays.asList(spurious, main)), notes, new HashSet<>());
-        eq(1, merged.size(), "lo spurio si fonde col submit principale");
-        eq(5, merged.get(0).subProcesses.size(), "tutte le righe conservate");
-        FunctionalProcess alone = fp("t", sp(1, "The user enters the code", "E", "Room code", "Room"),
-                sp(2, "The system shows an error message", "X", "Messages", "Message"));
-        eq(1, FpNormalizer.mergeIncomplete(new ArrayList<>(Collections.singletonList(alone)), new ArrayList<>(), new HashSet<>()).size(),
-                "uno spurio senza successore resta (niente da fondere)");
+        check(FpNormalizer.isComplete(main), "Entry + Write: processo completo");
+        FunctionalProcess entryOnly = fp("t", sp(1, "The user enters the code", "E", "Room code", "Room"));
+        check(!FpNormalizer.isComplete(entryOnly), "solo Entry: incompleto");
 
         System.out.println("CosmicMicroLoopTest");
         check(CosmicMicroLoop.isUiName("Search Availability button"), "\"Search Availability button\" e' un widget");

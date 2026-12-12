@@ -34,10 +34,10 @@ import java.util.Set;
  *    intervenire manualmente sui requisiti, in linea con lo spirito di
  *    "trasparenza e interpretabilita'" di CosMet.
  *
- *  - Un singolo Use Case puo' generare piu' Functional Process (mai un
- *    rapporto 1:1 imposto): il totale per Use Case e' semplicemente la somma
- *    dei CFP dei suoi FP; il totale di AREA FUNZIONALE e' la somma dei suoi
- *    Use Case; il totale di progetto e' la somma dei totali di area.
+ *  - v8.0 (G-1): uno Use Case e' UN Functional Process (i movimenti degli
+ *    use case inclusi sono inseriti nel processo del chiamante); il totale
+ *    di AREA FUNZIONALE e' la somma dei suoi Use Case; il totale di progetto
+ *    e' la somma dei totali di area.
  *
  *  - v5.0: il report e' RAGGRUPPATO PER AREA FUNZIONALE ({@link AreaReport}),
  *    come la struttura del modello ({@code Project -> FunctionalArea ->
@@ -104,20 +104,12 @@ public final class CosmicCalculator {
                 }
                 for (FunctionalProcess fp : uc.functionalProcesses) {
                     FunctionalProcessReport fpReport = computeFunctionalProcess(fp);
-                    // v7.2 - Caso B: se lo use case include altri use case AUTONOMI e il processo ha una riga di include, il Write/Exit (o l'Entry)
-                    // mancante sta nel processo incluso, gia' misurato nel proprio use case: non e' una violazione del chiamante. Si dichiara
-                    // nella nota del processo, ma il processo resta contato per quello che ha (nessun CFP inventato).
-                    if (fpReport.warning != null && !uc.includesIds.isEmpty() && hasIncludeRow(fp) && !hasUnmeasuredRow(fp)) {
-                        fpReport.note = "Processo completato dagli use case inclusi (" + String.join(", ", uc.includesIds) + "), misurati a parte e qui non ricontati: "
-                                + fpReport.warning;
-                        fpReport.warning = null;
-                        fpReport.completedByInclude = true;
-                    }
+                    // v8.0 (G-2): i movimenti degli use case inclusi sono INSERITI nel processo del chiamante; un processo incompleto e'
+                    // quindi una violazione vera (non piu' "completato dagli inclusi misurati a parte").
                     ucReport.functionalProcesses.add(fpReport);
                     ucReport.totalCfp += fpReport.totalCfp;
                 }
-                // v7.0 - "contenitore": include altri use case e ha solo passi di navigazione (nessun data movement proprio)
-                ucReport.composite = ucReport.totalCfp == 0 && !uc.includesIds.isEmpty() && !hasUnmeasured(uc) && hasAnySubProcess(uc);
+                // v8.0 (G-2): niente piu' "contenitore": i movimenti degli inclusi sono contati nel chiamante (composite resta sempre false)
 
                 areaReport.useCases.add(ucReport);
                 areaReport.totalCfp += ucReport.totalCfp;
@@ -153,40 +145,11 @@ public final class CosmicCalculator {
         }
     }
 
-    /** Riga "Include UC-..." (use case incluso autonomo, caso B) fra i sotto-processi del processo. */
-    private static boolean hasIncludeRow(FunctionalProcess fp) {
-        for (SubProcess sp : fp.subProcesses) {
-            if (sp.description != null && INCLUDE_ROW.matcher(sp.description).find()) return true;
-        }
-        return false;
-    }
-
-    private static boolean hasUnmeasuredRow(FunctionalProcess fp) {
-        for (SubProcess sp : fp.subProcesses) if (sp.unmeasured) return true;
-        return false;
-    }
-
-    private static final java.util.regex.Pattern INCLUDE_ROW = java.util.regex.Pattern.compile("(?i)^\\s*include[sd]?\\s+(?:the\\s+)?(?:use\\s+case\\s+)?UC[-_]?[A-Za-z0-9]");
-
-    private static boolean hasAnySubProcess(UseCase uc) {
-        for (FunctionalProcess fp : uc.functionalProcesses) if (!fp.subProcesses.isEmpty()) return true;
-        return false;
-    }
-
-    private static boolean hasUnmeasured(UseCase uc) {
-        for (FunctionalProcess fp : uc.functionalProcesses) {
-            for (SubProcess sp : fp.subProcesses) if (sp.unmeasured) return true;
-        }
-        return false;
-    }
-
     private String buildViolationSummary(UseCase uc, UseCaseReport ucReport) {
         List<String> problems = new ArrayList<>();
-        boolean incomplete = false;
         for (FunctionalProcessReport fp : ucReport.functionalProcesses) {
             if (fp.warning != null) {
                 problems.add("[" + fp.fpId + "] " + fp.warning);
-                incomplete = true;
             }
             if (!fp.unknownMovementTypes.isEmpty()) {
                 problems.add("[" + fp.fpId + "] Data movement non riconosciuti: " + fp.unknownMovementTypes);
@@ -194,13 +157,6 @@ public final class CosmicCalculator {
         }
         if (problems.isEmpty()) {
             return null;
-        }
-        // v7.0 - uno use case che ne include altri AUTONOMI (Caso B) non ricontano le loro funzionalita': i suoi passi propri (menu, form dei
-        // filtri) possono non bastare a formare una transazione. Si spiega, perche' la causa non e' un errore di misura ma di struttura.
-        if (incomplete && !uc.includesIds.isEmpty()) {
-            problems.add("Nota: lo use case include altri use case (" + String.join(", ", uc.includesIds) + ") che sono processi funzionali "
-                    + "autonomi gia' misurati nei loro use case e qui NON si ricontano; i passi propri di questo use case non formano da soli "
-                    + "una transazione completa. Se e' un semplice contenitore/menu verificare se ha davvero un processo funzionale proprio.");
         }
         return String.join(" | ", problems);
     }
@@ -249,7 +205,7 @@ public final class CosmicCalculator {
     private int[] countMovements(FunctionalProcess fp, FunctionalProcessReport report) {
         int[] perRow = new int[fp.subProcesses.size()];
         boolean messageExitAlreadyCounted = false;
-        // v7.2 - deduplicazione rigorosa per (tipo, data group, oggetto di interesse) + Entry consecutive sullo stesso oggetto
+        // v8.0 (G-6) - oltre ai messaggi (sotto) solo le Entry consecutive sullo stesso oggetto (campi della stessa form): vedi MovementDeduper.mode
         MovementDeduper deduper = new MovementDeduper();
         for (int i = 0; i < fp.subProcesses.size(); i++) {
             SubProcess sp = fp.subProcesses.get(i);

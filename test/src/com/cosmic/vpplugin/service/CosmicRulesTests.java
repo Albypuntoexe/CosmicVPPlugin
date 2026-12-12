@@ -68,41 +68,28 @@ public final class CosmicRulesTests {
         eq("2", FpSegmenter.triggerRow(rows, 0, rows.size()).label, "UC-GES-05.2: l'evento e' il primo passo che non e' un include");
         eq("1", FpSegmenter.triggerRow(rows.subList(0, 1), 0, 1).label, "senza alternative resta la riga del confine");
 
-        System.out.println("CosmicRulesTests: use case contenitore (UC-GES-03.4)");
-        UseCaseChunk chunk = UseCaseChunk.restore(0, "UC-GES-03.4", "Insert a new customer", null, null,
-                Collections.singletonList("Hotel Manager"), Collections.singletonList("UC-GES-03.4.1"), Collections.<String>emptyList());
-        UseCaseMeasurer.Outcome o = new UseCaseMeasurer.Outcome(chunk);
-        o.expanded = ScenarioExpander.of(Arrays.asList(
-                main("1", "Hotel manager", "The user clicks the New customer button."),
-                main("2", "System", "The system shows a form with the editable fields."),
-                main("3", "System", "Include UC-GES-03.4.1 (The system inserts the new customer details)."),
-                main("4", "System", "The system shows a confirmation message.")));
-        FunctionalProcess fp = new FunctionalProcess();
-        fp.subProcesses.add(sp(1, "click", null, null, null));
-        fp.subProcesses.add(sp(4, "confirmation", "X", "Messages", "Message"));
-        o.functionalProcesses.add(fp);
-        check(UseCaseMeasurer.isContainer(o), "solo navigazione + include autonomo + messaggio: contenitore (nessun triggering event proprio)");
-        fp.subProcesses.add(sp(2, "fills", "E", "Customer details", "Customer"));
-        check(!UseCaseMeasurer.isContainer(o), "con un Entry proprio e' un processo funzionale");
-        UseCaseMeasurer.Outcome plain = new UseCaseMeasurer.Outcome(chunk);
-        plain.expanded = ScenarioExpander.of(Collections.singletonList(main("1", "System", "The system shows a message.")));
-        FunctionalProcess fp2 = new FunctionalProcess();
-        fp2.subProcesses.add(sp(1, "msg", "X", "Messages", "Message"));
-        plain.functionalProcesses.add(fp2);
-        check(!UseCaseMeasurer.isContainer(plain), "senza richiami Caso B non e' un contenitore (resta segnalato come violazione)");
-
-        System.out.println("CosmicRulesTests: deduplica per data group (non per oggetto di interesse)");
-        MovementDeduper d = new MovementDeduper();
-        check(!d.isDuplicate("E", sp(1, "id", "E", "Room ID", "Room")), "Entry dell'identificativo contato");
-        check(!d.isDuplicate("X", sp(3, "show", "X", "Room details", "Room")), "Exit dei dettagli");
-        check(!d.isDuplicate("E", sp(4, "modify", "E", "Room details", "Room")),
-                "Entry dei dati modificati dopo una risposta del sistema: scambio distinto, contato (UC-GES-01.3)");
-        check(!d.isDuplicate("X", sp(5, "foods", "X", "Ordered foods", "Room")),
-                "Exit di un altro data group con lo stesso oggetto (OOI grossolano dell'LLM): contato");
-        check(d.isDuplicate("X", sp(6, "again", "X", "Room detail", "Room")), "stesso tipo, data group e oggetto: duplicato");
-        check(!d.isDuplicate("E", sp(7, "filters", "E", "Reservation filters", "Reservation")), "Entry dei filtri");
-        check(d.isDuplicate("E", sp(8, "children", "E", "Number of children", "Reservation")),
-                "Entry consecutive sullo stesso oggetto (stessa form) = un solo Entry");
+        System.out.println("CosmicRulesTests v8.0 (G-6): deduplica solo dei messaggi e delle Entry consecutive della stessa form");
+        MovementDeduper.Mode saved = MovementDeduper.mode;
+        try {
+            MovementDeduper.mode = MovementDeduper.Mode.MESSAGES_AND_FORM_ENTRIES;
+            MovementDeduper d = new MovementDeduper();
+            check(!d.isDuplicate("E", sp(1, "id", "E", "Room ID", "Room")), "Entry dell'identificativo contato");
+            check(!d.isDuplicate("X", sp(3, "show", "X", "Room details", "Room")), "Exit dei dettagli");
+            check(!d.isDuplicate("W", sp(4, "remove", "W", "Booked rooms", "Booked room")), "Write di cancellazione");
+            check(!d.isDuplicate("W", sp(5, "store", "W", "Booked rooms", "Booked room")),
+                    "seconda Write sullo stesso oggetto (memorizzazione dopo la cancellazione, FP29): CONTATA");
+            check(!d.isDuplicate("X", sp(6, "again", "X", "Room detail", "Room")), "Exit ripetuto in un altro passo: contato (FP23 conta due Exit Room)");
+            check(!d.isDuplicate("E", sp(7, "filters", "E", "Reservation filters", "Reservation")), "Entry dei filtri");
+            check(d.isDuplicate("E", sp(8, "children", "E", "Number of children", "Reservation")),
+                    "Entry consecutive sullo stesso oggetto (stessa form, nessun movimento in mezzo) = un solo Entry");
+            MovementDeduper.mode = MovementDeduper.Mode.FULL;
+            MovementDeduper full = new MovementDeduper();
+            full.isDuplicate("W", sp(1, "remove", "W", "Booked rooms", "Booked room"));
+            check(full.isDuplicate("W", sp(2, "store", "W", "Booked rooms", "Booked room")), "variante v7.5 (FULL): la seconda Write era azzerata");
+        } finally {
+            MovementDeduper.mode = saved;
+        }
+        eq(MovementDeduper.Mode.MESSAGES_AND_FORM_ENTRIES, MovementDeduper.mode, "modalita' adottata dalla v8.0: messaggi + Entry consecutive della form");
 
         endToEnd();
 
@@ -110,9 +97,7 @@ public final class CosmicRulesTests {
         String split = CosmicPrompts.withFormatRule(CosmicPrompts.SYSTEM_SPLIT_UC);
         check(split.startsWith("OUTPUT FORMAT"), "Split: regola di formato in testa");
         check(split.endsWith(CosmicPrompts.SYSTEM_SPLIT_UC), "Split: prompt di CosMet identico dopo la regola");
-        String seg = CosmicPrompts.withFormatRule(CosmicPrompts.SYSTEM_SEGMENT_FP);
-        check(seg.startsWith(CosmicPrompts.FORMAT_RULE_JSON), "segmentazione: regola JSON in testa");
-        eq(seg, CosmicPrompts.withFormatRule(seg), "regola non duplicata se gia' presente");
+        eq(split, CosmicPrompts.withFormatRule(split), "regola non duplicata se gia' presente");
         check(CosmicPrompts.systemMicroMeasure().contains("SEARCH CRITERIA"), "prompt di misura: regola dei criteri di ricerca (data group multi-campo)");
 
         v75();
@@ -230,7 +215,7 @@ public final class CosmicRulesTests {
     }
 
     static void endToEnd() {
-        System.out.println("CosmicRulesTests: misura end-to-end (Caso A, Caso B, astratto, contenitore, nessun CFP:0)");
+        System.out.println("CosmicRulesTests: misura end-to-end v8.0 (inclusi riusati e inseriti, frammento, astratto, nessun CFP:0)");
         String nb = "\u2011";   // trattino non separabile del documento Albergate
         List<UseCaseChunk> chunks = Arrays.asList(
                 uc(1, "UC-T-01", "Insert a new customer", Collections.singletonList("UC-T-01.1"), UseCaseChunk.Meta.EMPTY,
@@ -267,38 +252,36 @@ public final class CosmicRulesTests {
         try {
             UseCaseMeasurer.Outcome frag = m.measure("UC-T-02.1");
             UseCaseMeasurer.Outcome book = m.measure("UC-T-02");
-            UseCaseMeasurer.Outcome container = m.measure("UC-T-01");
-            UseCaseMeasurer.Outcome caseB = m.measure("UC-T-01.1");
+            UseCaseMeasurer.Outcome insert = m.measure("UC-T-01");
+            UseCaseMeasurer.Outcome create = m.measure("UC-T-01.1");
             UseCaseMeasurer.Outcome abs = m.measure("UC-T-03");
 
-            eq(UseCaseMeasurer.Role.FRAGMENT, frag.role, "Caso A: frammento non autonomo riconosciuto dall'Entry Condition");
+            eq(UseCaseMeasurer.Role.FRAGMENT, frag.role, "frammento riconosciuto dall'Entry Condition (si esegue dentro UC-T-02)");
+            eq(UseCaseMeasurer.Role.FRAGMENT, create.role,
+                    "v8.0: Create a new customer, incluso da use case dello stesso package e non punto d'ingresso: nessun FP proprio");
+            check(create.body != null && create.functionalProcesses.isEmpty(), "v8.0: misurato una volta (corpo in cache), nessun FP proprio");
             eq(UseCaseMeasurer.Role.ABSTRACT, abs.role, "use case astratto non misurato");
             check(abs.functionalProcesses.isEmpty(), "astratto: nessun processo funzionale");
+            eq(1, book.functionalProcesses.size(), "v8.0 (G-1): uno use case = un processo funzionale");
 
-            int fiscal = 0, caseBWrites = 0, includeMovements = 0;
+            int fiscal = 0, customerWrites = 0, includeMovements = 0;
             for (FunctionalProcess fp : book.functionalProcesses) {
                 check(fp.triggeringEvent == null || UseCaseChunk.includeTargetOf(fp.triggeringEvent) == null,
                         "Book a room: triggering event non e' un richiamo (" + fp.triggeringEvent + ")");
                 for (SubProcess s : fp.subProcesses) {
                     if ("Fiscal code".equals(s.dataGroup) && "E".equals(s.dataMovementType)) fiscal++;
-                    if ("Customer details".equals(s.dataGroup) && "W".equals(s.dataMovementType)) caseBWrites++;
+                    if ("Customer details".equals(s.dataGroup) && "W".equals(s.dataMovementType)) customerWrites++;
                     if (UseCaseChunk.includeTargetOf(s.description) != null && s.dataMovementType != null) includeMovements++;
                 }
             }
-            eq(1, fiscal, "Caso A espanso: l'Entry del frammento e' misurato nel chiamante");
-            eq(0, caseBWrites, "Caso B non ricontato nel chiamante");
-            eq(0, includeMovements, "nessuna riga di include riceve un data movement");
+            eq(1, fiscal, "v8.0: l'Entry del frammento incluso e' inserito nel chiamante");
+            eq(1, customerWrites, "v8.0 (G-2): la Write dell'incluso Create a new customer CONTA nel chiamante");
+            eq(0, includeMovements, "nessuna riga di include riceve un data movement proprio");
 
-            check(!container.functionalProcesses.isEmpty(), "contenitore: il processo resta descritto (per la tracciabilita')");
-            int containerMovements = 0;
-            for (FunctionalProcess fp : container.functionalProcesses)
-                for (SubProcess s : fp.subProcesses) if (s.dataMovementType != null) containerMovements++;
-            eq(0, containerMovements, "contenitore UC-T-01: nessun data movement proprio (il Write di 01.1 non e' contato due volte)");
-
-            // calcolatore: Caso B contato una sola volta, nessun CFP:0, contenitore senza violazione
+            // calcolatore: ogni FP con il minimo COSMIC, nessun CFP:0, inclusi contati nei chiamanti
             CosmicJsonModel model = new CosmicJsonModel();
             CosmicJsonModel.FunctionalArea area = model.findOrCreateArea("F-T-01", "Test area", "Test");
-            for (UseCaseMeasurer.Outcome o : Arrays.asList(container, caseB, book, frag, abs)) {
+            for (UseCaseMeasurer.Outcome o : Arrays.asList(insert, create, book, frag, abs)) {
                 CosmicJsonModel.UseCase u = new CosmicJsonModel.UseCase();
                 u.id = o.chunk.id;
                 u.name = o.chunk.name;
@@ -311,14 +294,13 @@ public final class CosmicRulesTests {
             CosmicCalculator calc = new CosmicCalculator();
             CosmicCalculator.CosmicReport rep = calc.compute(model);
             calc.applyViolationFlags(model, rep);
-            CosmicCalculator.UseCaseReport rc = rep.findUseCase("UC-T-01");
-            check(rc.composite && rc.totalCfp == 0, "contenitore: composite, nessun CFP");
-            check(area.useCases().get(0).violation == null, "contenitore: nessuna <<Violation>>");
-            eq(3, rep.findUseCase("UC-T-01.1").totalCfp, "Caso B misurato una sola volta, nel proprio use case (E + W + X)");
+            eq(3, rep.findUseCase("UC-T-01").totalCfp, "v8.0: Insert a new customer = passi propri + Create a new customer inserito (E + W + X)");
+            check(area.useCases().get(0).violation == null, "Insert a new customer: nessuna <<Violation>> (non e' piu' un contenitore)");
+            check(!rep.findUseCase("UC-T-01.1").measurable, "Create a new customer: nessun CFP proprio (raggiungibile solo tramite include)");
             String json = String.valueOf(rep.toMap());
             check(!json.contains("totalCfp=0"), "nessun totalCfp 0 nel report serializzato");
             for (CosmicCalculator.UseCaseReport r : rep.allUseCases()) {
-                if (r.measurable && !r.composite) {
+                if (r.measurable) {
                     for (CosmicCalculator.FunctionalProcessReport f : r.functionalProcesses) {
                         check(f.entryCount >= 1 && (f.exitCount + f.writeCount) >= 1, r.id + " FP" + (r.functionalProcesses.indexOf(f) + 1) + ": minimo E + (X|W)");
                     }

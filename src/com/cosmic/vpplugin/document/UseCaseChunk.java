@@ -90,6 +90,31 @@ public final class UseCaseChunk {
         }
     }
 
+    /**
+     * v8.0 (G-4) - Scenario PROPRIO di una sezione/package del documento (es. "F-PRE-00: Book a room"): la sezione non e' uno use case (in UML
+     * resta un package), ma la sua tabella descrive un flusso completo che richiama altri use case ("Include UC-PRE-01", "Include UC-PRE-02").
+     * Si misura come UN processo funzionale con gli use case inclusi espansi ([CosMet] par. 4.3: "each use case (including any included or
+     * extended use cases) was analyzed as a single unit"; ground truth FP23, 27 CFP). Il processo e' mostrato sullo use case del package che lo
+     * ospita (vedi {@code UseCaseMeasurer}): quello con lo stesso id della tabella della sezione, altrimenti il primo incluso associato
+     * all'attore (regola R15 del paper UML del gruppo: lo use case associato al functional user e' il candidato processo funzionale).
+     */
+    public static final class SectionScenario {
+        /** Lo scenario come chunk: id = codice della sezione ("F-PRE-00"), nome = nome della sezione, area = la sezione stessa. */
+        public final UseCaseChunk chunk;
+        /** Id scritto nella tabella della sezione ("UC-PRE-01"), null se assente. */
+        public final String declaredId;
+
+        public SectionScenario(UseCaseChunk chunk, String declaredId) {
+            this.chunk = chunk;
+            this.declaredId = declaredId == null || declaredId.trim().isEmpty() ? null : declaredId.trim();
+        }
+
+        @Override
+        public String toString() {
+            return "sectionScenario[" + chunk.id + " " + chunk.name + (declaredId == null ? "" : ", tabella " + declaredId) + "]";
+        }
+    }
+
     /** v6.0 - Una relazione &lt;&lt;extend&gt;&gt; verso lo use case base {@code targetId}, con il nome del punto di estensione. */
     public static final class ExtendRef {
         public final String targetId;

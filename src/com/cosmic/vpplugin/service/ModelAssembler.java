@@ -70,7 +70,9 @@ public final class ModelAssembler {
             int n = 1;
             for (FunctionalProcess fp : measured.functionalProcesses) {
                 fp.fpId = "FP" + n;
-                fp.fpName = measured.functionalProcesses.size() == 1 ? uc.name : uc.name + " - FP" + n;
+                if (fp.fpName == null || fp.fpName.trim().isEmpty()) {             // v8.0: lo scenario di sezione ha il suo nome ("Book a room")
+                    fp.fpName = measured.functionalProcesses.size() == 1 ? uc.name : uc.name + " - FP" + n;
+                }
                 uc.functionalProcesses.add(fp);
                 n++;
             }

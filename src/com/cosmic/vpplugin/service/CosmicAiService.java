@@ -69,20 +69,20 @@ import java.util.function.Consumer;
 /**
  * Orchestratore del plugin COSMIC AI (v7.0).
  *
- * <h3>Pipeline v7.0 (replica del metodo CosMet con Micro-Loop, senza la relazione 1:1 use case - FP)</h3>
+ * <h3>Pipeline v8.0 (metodo CosMet con Micro-Loop, riallineata alla misura esperta)</h3>
  * Gli use case si misurano in ordine di dipendenza ({@link UseCaseMeasurer}: prima gli use case inclusi e i padri astratti), uno alla volta:
  * <ol>
- *   <li><b>Ruolo</b>: CONCRETO (processo funzionale), FRAMMENTO incluso non autonomo ("Select customer": caso A) o ASTRATTO
- *       (generalizzazione). Astratti e frammenti NON hanno CFP: non ricevono mai un'etichetta {@code <<CFP:N>>}.</li>
- *   <li><b>Espansione dello scenario</b> ({@link ScenarioExpander}): al punto di include i passi del frammento sostituiscono la riga
- *       "Include UC-X" (caso A); i passi del padre astratto sono ereditati dai figli concreti. Gli include autonomi (caso B, es.
- *       "Create a new customer") restano righe senza data movement: si contano una volta sola, nel loro use case.</li>
- *   <li><b>Segmentazione</b> ({@link FpSegmenter}): l'LLM propone i TRIGGERING EVENT; il codice Java valida la proposta. Ogni evento e'
- *       un Functional Process: uno use case puo' averne piu' di uno ("Reserve rooms": tre).</li>
- *   <li><b>Split</b> (SYSTEM_SPLIT_UC) di ogni segmento in frasi atomiche e <b>Micro-Loop</b> ({@link CosmicMicroLoop}): una chiamata LLM
- *       per frase estrae il data movement (E/X/R/W). L'LLM non misura mai uno use case intero in un colpo solo.</li>
- *   <li>{@link FpNormalizer}: i processi incompleti (senza Entry o senza Write/Exit) si fondono con il vicino; poi
- *       {@link CosmicCalculator} somma i CFP (una sola Exit di messaggio per FP, nessun movimento duplicato).</li>
+ *   <li><b>Ruolo</b> (dalle relazioni del modello, mai dai nomi): CONCRETO (processo funzionale proprio), FRAMMENTO (raggiungibile solo dentro
+ *       il flusso di un altro use case: incluso e non punto d'ingresso del suo package, R15) o ASTRATTO (generalizzazione). Frammenti e
+ *       astratti non hanno CFP propri e nessuna etichetta di misura.</li>
+ *   <li><b>Scenario</b> ({@link ScenarioExpander}): i padri astratti sono ereditati dai figli; i punti di include scritti dentro una frase
+ *       diventano righe "Include UC-X".</li>
+ *   <li><b>Un processo funzionale per use case</b> (G-1): Split (SYSTEM_SPLIT_UC) e <b>Micro-Loop</b> ({@link CosmicMicroLoop}), una chiamata
+ *       LLM per frase. Lo scenario di una sezione che richiama use case ("Book a room") e' un FP sullo use case che lo ospita (G-4).</li>
+ *   <li><b>Riuso senza ricalcolo</b> (G-2, {@link IncludedMovements}): ogni use case incluso e' misurato UNA volta e i suoi movimenti sono
+ *       inseriti nei chiamanti, dove contano.</li>
+ *   <li>{@link CosmicCalculator} somma i CFP: una sola Exit di messaggio per FP e un solo Entry per i campi consecutivi della stessa form
+ *       (G-6); nessun'altra deduplica.</li>
  * </ol>
  * Ogni {@code <<extend>>} con il suo extension point e' un processo separato: lo use case che estende si misura nel proprio scenario.
  *
@@ -180,6 +180,8 @@ public final class CosmicAiService {
     private volatile CosmicJsonModel currentModel;
     private volatile CosmicReport lastReport;
     private volatile List<UseCaseChunk> lastChunks = Collections.emptyList();
+    /** v8.0 (G-4) - Scenari propri delle sezioni (package) da misurare come FP sullo use case che li ospita (persistiti nel sidecar). */
+    private volatile List<UseCaseChunk.SectionScenario> lastSectionScenarios = Collections.emptyList();
     /** v7.1 - Attori del documento (nomi canonici + gerarchia di specializzazione) dell'ULTIMO documento analizzato; null se non c'e' (modello caricato da file). */
     private volatile ActorCatalog lastActorCatalog;
     /** Ultimo progetto per cui e' stato loggato il percorso del sidecar (per non ripetere la riga a ogni salvataggio). */
@@ -515,6 +517,11 @@ public final class CosmicAiService {
         // risolve le dipendenze in profondita': gli use case inclusi / i padri astratti si misurano PRIMA di chi li usa, ma gli use
         // case vengono scritti su VP nell'ordine del documento, come prima.
         final MeasureProgress progress = new MeasureProgress(ui, total);
+        lastSectionScenarios = new ArrayList<>(chunking.sectionScenarios);
+        for (UseCaseChunk.SectionScenario sc : chunking.sectionScenarios) {
+            postLog(ui, "Scenario della sezione [" + sc.chunk.id + "] " + sc.chunk.name + ": misurato come processo funzionale con gli use case inclusi "
+                    + "espansi (v8.0, G-4)" + (sc.declaredId == null ? "." : "; la sua tabella porta l'id " + sc.declaredId + "."));
+        }
         final UseCaseMeasurer measurer = newMeasurer(chunks, progress);
 
         try {
@@ -523,7 +530,7 @@ public final class CosmicAiService {
                 final UseCaseChunk chunk = chunks.get(i);
                 final int doneBefore = i;
                 progress.begin(doneBefore, estimate(t0, i, total));
-                progress.onStage(chunk, "Step 1/3: triggering event");
+                progress.onStage(chunk, "Step 1/2: split");
 
                 UseCaseMeasurer.Outcome measured;
                 boolean failed = false;
@@ -737,7 +744,7 @@ public final class CosmicAiService {
 
     /** Il motore di misura (vedi {@link UseCaseMeasurer}) collegato all'LLM e allo Step 1 (Split) di questo servizio. */
     private UseCaseMeasurer newMeasurer(List<UseCaseChunk> chunks, UseCaseMeasurer.Hooks hooks) {
-        return new UseCaseMeasurer(chunks, this::callLlmWithRetry, this::splitScenarioPart, hooks, MAX_CHUNK_CHARS);
+        return new UseCaseMeasurer(chunks, lastSectionScenarios, this::callLlmWithRetry, this::splitScenarioPart, hooks, MAX_CHUNK_CHARS);
     }
 
     /**
@@ -783,8 +790,12 @@ public final class CosmicAiService {
      * v6.2 - Versione del plugin e riepilogo dei comportamenti attesi, scritti nel log di ogni Analizza / Rimisura e nel
      * messaggio di caricamento: e' l'unico modo di sapere QUALE jar sta girando su VP (se manca, e' una build precedente).
      */
-    public static final String PLUGIN_VERSION = "7.5";
-    public static final String BUILD_FEATURES = "v7.4 = diagrammi PIANIFICATI prima del disegno (DiagramPlanner: struttura + geometria completa in Java puro, poi materializzazione su VP senza spostare nulla), un solo ISystem globale per diagramma con i package annidati come forme contenitore, viste ausiliarie dentro il loro package senza <<CFP>>, note di condizione UML sugli <<extend>>, nessuna linea attraverso ovali/note; COSMIC: id con trattini tipografici riconosciuti (righe Include mai misurate), frasi che citano un incluso autonomo (UC-X) trattate come richiamo Caso B, use case contenitore senza CFP, triggering event mai su un richiamo, regola di formato in testa a ogni prompt di sistema, data group multi-campo per i criteri di ricerca; "
+    public static final String PLUGIN_VERSION = "8.0";
+    public static final String BUILD_FEATURES = "v8.0 = riallineamento alla misura esperta: uno use case = un processo funzionale (nessuna segmentazione), use case inclusi misurati una sola volta e i loro movimenti inseriti nei chiamanti, FP proprio per un incluso solo se e' "
+            + "punto d'ingresso del suo package (R15), scenario della sezione Book a room misurato come un FP sullo use case che lo ospita, deduplica "
+            + "solo dei messaggi e delle Entry consecutive della stessa form, nessun Exit verso un orologio, attore separato dal testo dello Split, "
+            + "catalogo degli oggetti di interesse dal documento, stereotipo <<COSMIC FP>> con tagged value cfp/E/X/R/W; "
+            + "v7.4 = diagrammi PIANIFICATI prima del disegno (DiagramPlanner: struttura + geometria completa in Java puro, poi materializzazione su VP senza spostare nulla), un solo ISystem globale per diagramma con i package annidati come forme contenitore, viste ausiliarie dentro il loro package senza <<CFP>>, note di condizione UML sugli <<extend>>, nessuna linea attraverso ovali/note; COSMIC: id con trattini tipografici riconosciuti (righe Include mai misurate), frasi che citano un incluso autonomo (UC-X) trattate come richiamo Caso B, use case contenitore senza CFP, triggering event mai su un richiamo, regola di formato in testa a ogni prompt di sistema, data group multi-campo per i criteri di ricerca; "
             + "v7.3 = extension point segnaposto 'ExtensionPoint' eliminati dal modello (letti come figli dello "
             + "use case), gerarchie di attori solo da dichiarazioni esplicite anche nel testo introduttivo e sottotipi mostrati solo nelle aree che "
             + "li coinvolgono, colonne di use case a gradini, etichette <<include>>/<<extend>> fra i bordi degli ovali e dentro il boundary, "
@@ -947,6 +958,10 @@ public final class CosmicAiService {
             suppressSync.incrementAndGet();
             try {
                 if (activeGenerator != null) activeGenerator.finish();
+                // v8.0 (P-7.5.12) - idempotenza: gli stereotipi CFP:n delle versioni precedenti spariscono dal modello
+                int purged = VisualFeedbackApplier.purgeLegacyCfpStereotypes();
+                if (purged > 0) ui.onLog("Cancellati dal modello " + purged + " vecchi stereotipi <<CFP:n>> (sostituiti da <<"
+                        + VisualFeedbackApplier.CLASSIFIER_STEREOTYPE + ">> + tagged value cfp/E/X/R/W).");
             } finally {
                 suppressSync.decrementAndGet();
             }
@@ -1613,7 +1628,7 @@ public final class CosmicAiService {
         suppressSync.incrementAndGet();
         try {
             // requisiti originali inclusi: servono a "Valida Modello vs Requisiti" anche dopo un riavvio di VP
-            ProjectModelStore.save(project, CosmicModelSerializer.toJson(model, lastChunks));
+            ProjectModelStore.save(project, CosmicModelSerializer.toJson(model, lastChunks, lastSectionScenarios));
             persistDirty = false;
             lastPersistError = null;
             if (!project.equals(lastPersistLogged)) {     // una sola riga per progetto: dove si trova il file
@@ -1703,6 +1718,7 @@ public final class CosmicAiService {
         currentModel = null;
         lastReport = null;
         lastChunks = Collections.emptyList();
+        lastSectionScenarios = Collections.emptyList();
         knownUseCaseIds = new HashSet<>();
         activeGenerator = null;
         persistDirty = false;
@@ -1763,9 +1779,11 @@ public final class CosmicAiService {
 
         CosmicJsonModel model;
         List<UseCaseChunk> restoredChunks;
+        List<UseCaseChunk.SectionScenario> restoredSections;
         try {
             model = CosmicModelSerializer.fromJson(json);
             restoredChunks = CosmicModelSerializer.chunksFromJson(json);   // requisiti originali (vuoti nei file v1)
+            restoredSections = CosmicModelSerializer.sectionScenariosFromJson(json);   // v8.0 (assenti nei file precedenti)
         } catch (RuntimeException e) {
             String text = "Modello COSMIC salvato nel progetto non leggibile (" + e.getMessage() + "): ignorato.";
             if (ui != null) ui.onLog(text); else System.out.println("[COSMIC AI] " + text);
@@ -1780,6 +1798,7 @@ public final class CosmicAiService {
         modelProject = project;
         modelIdentity = ProjectIdentity.of(project);
         lastChunks = restoredChunks;
+        lastSectionScenarios = restoredSections;
         activeGenerator = null;
         knownUseCaseIds = new HashSet<>();
         for (UseCase uc : model.allUseCases()) knownUseCaseIds.add(uc.id);
@@ -2235,7 +2254,7 @@ public final class CosmicAiService {
                 progress.begin(done, estimate(t0, done, Math.max(1, shownTotal)));
                 UseCaseChunk chunk = null;
                 for (UseCaseChunk c : remeasureChunks) if (c.id.equals(it.ucId)) chunk = c;
-                if (chunk != null) progress.onStage(chunk, "Step 1/3: triggering event");
+                if (chunk != null) progress.onStage(chunk, "Step 1/2: split");
 
                 UseCaseMeasurer.Outcome measured;
                 try {
@@ -2260,8 +2279,9 @@ public final class CosmicAiService {
                 wasFragment[0] = before != null && before.fragment;
                 onEdtAndWait(() -> commitRemeasured(it, fMeasured, doneAfter, shownTotal, ui));
 
-                // un frammento che cambia (o smette di esserlo) cambia i passi di chi lo include: anche quegli use case vanno rimisurati
-                if (!measured.failed() && (measured.role == UseCaseMeasurer.Role.FRAGMENT || wasFragment[0])) {
+                // v8.0 (G-2): i movimenti di uno use case incluso sono inseriti nei chiamanti: se cambia, anche chi lo include va rimisurato
+                // (il suo corpo appena misurato e' in cache: non si ricalcola)
+                if (!measured.failed() && !measurer.includersOf(it.ucId).isEmpty()) {
                     for (String includerId : measurer.includersOf(it.ucId)) {
                         RemeasureItem dep = itemById.get(includerId);
                         if (dep == null || workIds.contains(includerId) || dep.spec.isEmpty()) continue;
@@ -2269,7 +2289,7 @@ public final class CosmicAiService {
                         measurer.forget(includerId);
                         queue.add(new RemeasureItem(dep.ucId, dep.name, dep.spec, dep.fingerprint, true));
                         grandTotal++;
-                        postLog(ui, "[" + includerId + "] include [" + it.ucId + "], il cui ruolo di frammento e' cambiato: sara' rimisurato.");
+                        postLog(ui, "[" + includerId + "] include [" + it.ucId + "], appena rimisurato: i suoi movimenti inseriti vanno aggiornati, sara' rimisurato.");
                     }
                 }
 
@@ -2342,6 +2362,7 @@ public final class CosmicAiService {
             modelProject = project;
             modelIdentity = ProjectIdentity.of(project);
             lastChunks = Collections.emptyList();
+        lastSectionScenarios = Collections.emptyList();
             knownUseCaseIds = new HashSet<>();
             manualUseCaseCounter = 0;
             modelRevision++;
@@ -2418,7 +2439,9 @@ public final class CosmicAiService {
                 int n = 1;
                 for (FunctionalProcess fp : measured.functionalProcesses) {
                     fp.fpId = "FP" + n;
-                    fp.fpName = measured.functionalProcesses.size() == 1 ? uc.name : uc.name + " - FP" + n;
+                    if (fp.fpName == null || fp.fpName.trim().isEmpty()) {             // v8.0: lo scenario di sezione ha il suo nome
+                        fp.fpName = measured.functionalProcesses.size() == 1 ? uc.name : uc.name + " - FP" + n;
+                    }
                     uc.functionalProcesses.add(fp);
                     n++;
                 }
@@ -2487,6 +2510,7 @@ public final class CosmicAiService {
                             VisualFeedbackApplier.applyToUseCase(uc, findUseCaseReport(lastReport, uc.id));
                         } catch (Exception ignored) { /* use case senza elemento su VP */ }
                     }
+                    VisualFeedbackApplier.purgeLegacyCfpStereotypes();       // v8.0 (P-7.5.12): idempotenza
                 } finally {
                     suppressSync.decrementAndGet();
                 }

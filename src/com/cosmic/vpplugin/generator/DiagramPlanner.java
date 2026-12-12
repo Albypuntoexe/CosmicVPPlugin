@@ -75,6 +75,10 @@ public final class DiagramPlanner {
     static final int ACTOR_SLOT = 150;
     /** Distanza fra la colonna degli attori piu' vicina e il System. */
     static final int ACTOR_GAP = 200;
+    /** v8.0 (P-7.5.12) - Stereotipo di classificazione degli use case misurati e tagged value della misura (classe pura: niente API di VP). */
+    public static final String MEASURE_STEREOTYPE = "COSMIC FP";
+    public static final String[] MEASURE_TAGS = {"cfp", "E", "X", "R", "W"};
+
     static final int CHAR_W = 7;
     static final int LINE_H = 15;
     /** Nota di condizione su due righe ("condition: {...}" + "extension point: ..."), notazione UML 2.x. */
@@ -497,8 +501,11 @@ public final class DiagramPlanner {
         int maxChars = 0;
         int lines = 0;
         if (showStereotypes && uc.isMeasurable()) {
-            maxChars = Math.max(maxChars, "<<CFP:99>>".length());
+            // v8.0 (P-7.5.12): stereotipo di classificazione + un tagged value per riga (cfp, E, X, R, W), mostrati sulla master view
+            maxChars = Math.max(maxChars, ("<<" + MEASURE_STEREOTYPE + ">>").length());
             lines++;
+            maxChars = Math.max(maxChars, "cfp = 99".length());
+            lines += MEASURE_TAGS.length;
             if (uc.violation != null && !uc.violation.isBlank()) {
                 maxChars = Math.max(maxChars, "<<Violation>>".length());
                 lines++;
@@ -789,6 +796,7 @@ public final class DiagramPlanner {
                 cur.y += n.slotH() + GAP_Y;
             }
         }
+        separateMarginalOverlaps(nodes.values());
         // ---- gruppi ausiliari: un riquadro per package, impilati senza sovrapposizioni ----
         Map<String, List<Node>> auxGroups = new LinkedHashMap<>();
         for (Node n : nodes.values()) if (!n.own()) auxGroups.computeIfAbsent(n.group, k -> new ArrayList<>()).add(n);
@@ -1034,6 +1042,49 @@ public final class DiagramPlanner {
         }
         if (n.y + n.box.h + n.below() + GAP_Y > cur.y) cur.y = n.y + n.box.h + n.below() + GAP_Y;
         bump(cur, n);
+    }
+
+    /** v8.0 (P-7.5.2) - Sovrapposizione verticale minima, in frazione dell'altezza minore, fra due ovali collegati che non sono disgiunti. */
+    static final double MIN_LINKED_OVERLAP = 0.5;
+    /** v8.0 (P-7.5.2) - Distanza verticale con cui si separano due ovali collegati che si sovrapponevano solo marginalmente. */
+    static final int MARGINAL_SEPARATION = 20;
+
+    /**
+     * v8.0 (P-7.5.2) - Due ovali collegati da un connettore, in colonne diverse, devono sovrapporsi in verticale per almeno meta' dell'altezza
+     * minore oppure essere disgiunti. Nel run v7.5 ("Commissioned rooms management") Edit Agency details (y 214-284) e Remove commissioned
+     * room (y 442-512) toccavano View Agency details (y 283-443) per 1 px: VP ha tracciato le frecce orizzontali in quella fascia, dove la
+     * retta incontra il rettangolo della forma ma non l'ellisse, e le punte finivano nel vuoto (gia' nella v7.4). Regola generale: se la
+     * sovrapposizione e' marginale, tutto cio' che sta sotto (dall'inizio dell'ovale piu' basso in giu') scende quanto basta a rendere i due
+     * ovali disgiunti. Uno spostamento rigido di tutto cio' che sta sotto non crea sovrapposizioni nuove.
+     */
+    private static void separateMarginalOverlaps(Collection<Node> nodes) {
+        for (int iter = 0; iter < 12; iter++) {
+            Node upper = null;
+            Node lower = null;
+            double need = 0;
+            for (Node n : nodes) {
+                if (!(n.box instanceof UcBox) || Double.isNaN(n.y)) continue;
+                List<Node> linked = new ArrayList<>(n.succ);
+                linked.addAll(n.auxPreds);
+                for (Node m : linked) {
+                    if (!(m.box instanceof UcBox) || Double.isNaN(m.y) || (m.own() && n.own() && m.col == n.col)) continue;
+                    double top = Math.max(n.y, m.y);
+                    double bottom = Math.min(n.y + n.box.h, m.y + m.box.h);
+                    double ov = bottom - top;
+                    double min = Math.min(n.box.h, m.box.h);
+                    if (ov > 0 && ov < MIN_LINKED_OVERLAP * min) {
+                        upper = n.y <= m.y ? n : m;
+                        lower = upper == n ? m : n;
+                        need = ov + MARGINAL_SEPARATION;
+                        break;
+                    }
+                }
+                if (lower != null) break;
+            }
+            if (lower == null) return;
+            double cut = lower.y - lower.above();
+            for (Node k : nodes) if (!Double.isNaN(k.y) && k.y - k.above() >= cut - 0.5) k.y += need;
+        }
     }
 
     private static void bump(Cursor cur, Node n) {
@@ -1347,13 +1398,18 @@ public final class DiagramPlanner {
         return round10(Math.max(120, longest * 6 + 24));
     }
 
-    /** Posizioni candidate (x) della nota sopra/sotto l'ovale: meta' destra, allineata a sinistra, allineata a destra, centrata. */
+    /**
+     * Posizioni candidate (x) della nota sopra/sotto l'ovale: meta' destra, allineata a sinistra, allineata a destra, centrata; v8.0 (P-7.5.3):
+     * anche interamente a destra dell'ovale, da dove l'ancora raggiunge il connettore senza attraversare l'ovale stesso quando il base sta a
+     * sinistra (lo spazio e' riservato nel layout come per le altre posizioni).
+     */
     private static int[][] noteCandidates(Box oval, int w) {
         return new int[][]{
                 {(int) Math.round(oval.cx() - 10)},
                 {oval.x - 10},
                 {oval.right() - w + 10},
-                {(int) Math.round(oval.cx() - w / 2.0)}};
+                {(int) Math.round(oval.cx() - w / 2.0)},
+                {oval.right() + 10}};
     }
 
     /**
@@ -1370,13 +1426,32 @@ public final class DiagramPlanner {
             nb.h = NOTE_H;
             nb.y = ext.noteBelow ? ext.bottom() + NOTE_GAP : ext.y - NOTE_GAP - NOTE_H;
             int[][] cands = noteCandidates(ext, nb.w);
-            nb.x = cands[0][0];
-            for (int[] c : cands) {
-                nb.x = c[0];
-                if (!crossedByAnyLink(plan, nb)) break;
-            }
-            if (crossedByAnyLink(plan, nb)) nb.x = cands[0][0];
+            // v8.0 (P-7.5.3) - anche fuori dall'ovale, a sinistra e a destra: l'ancora verso il connettore non deve attraversare l'ovale
+            // dell'estensione (run v7.5, ristorante: Add food to meal, Remove food from meal), purche' la nota resti nel contenitore
+            Box holder = ext.containerKey == null ? plan.system : plan.pkg(ext.containerKey);
+            List<Integer> xs = new ArrayList<>();
+            for (int[] c : cands) xs.add(c[0]);
+            xs.add(ext.x - nb.w - 10);
             plan.notes.add(nb);
+            // prima il lato riservato dal layout, poi quello opposto (solo se la nota resta nel contenitore e non copre nulla)
+            int reservedY = nb.y;
+            int[] ys = {reservedY, ext.noteBelow ? ext.y - NOTE_GAP - NOTE_H : ext.bottom() + NOTE_GAP};
+            int[] best = null;
+            int[] fallback = null;
+            for (int yi = 0; yi < ys.length && best == null; yi++) {
+                for (int xi = 0; xi < xs.size(); xi++) {
+                    nb.x = xs.get(xi);
+                    nb.y = ys[yi];
+                    boolean extra = xi >= cands.length || yi > 0;
+                    if (extra && (holder == null || !contains(holder, nb))) continue;
+                    if (crossedByAnyLink(plan, nb)) continue;
+                    if (fallback == null) fallback = new int[]{nb.x, nb.y};
+                    if (anchorCrossings(plan, nb).isEmpty()) { best = new int[]{nb.x, nb.y}; break; }
+                }
+            }
+            int[] pick = best != null ? best : fallback != null ? fallback : new int[]{cands[0][0], reservedY};
+            nb.x = pick[0];
+            nb.y = pick[1];
         }
     }
 
@@ -1398,6 +1473,52 @@ public final class DiagramPlanner {
         return n;
     }
 
+    /** v8.0 (P-7.5.3) - Frazione del connettore, dal bordo dell'estensione, in cui si aggancia l'ancora della nota (l'etichetta sta a 0.5). */
+    static final double ANCHOR_AT = 0.25;
+
+    /**
+     * v8.0 (P-7.5.3) - Punto del connettore annotato in cui si aggancia l'ancora della nota: a {@value #ANCHOR_AT} del tratto dal bordo
+     * dell'estensione (lontano dall'etichetta, che sta a meta'). Il generatore passa a VP proprio questo punto.
+     */
+    public static double[] anchorPoint(Plan plan, Link l) {
+        Box a = plan.boxOf(l.from);
+        Box b = plan.boxOf(l.to);
+        if (a == null || b == null) return null;
+        double[] p0 = border(a, b.cx() - a.cx(), b.cy() - a.cy());
+        double[] p1 = border(b, a.cx() - b.cx(), a.cy() - b.cy());
+        return new double[]{p0[0] + ANCHOR_AT * (p1[0] - p0[0]), p0[1] + ANCHOR_AT * (p1[1] - p0[1])};
+    }
+
+    /** v8.0 (P-7.5.3) - I due estremi dell'ancora: bordo della nota verso il punto di aggancio, punto di aggancio sul connettore. */
+    public static double[][] anchorSegment(Plan plan, NoteBox nb) {
+        double[] m = anchorPoint(plan, nb.link);
+        if (m == null) return null;
+        return new double[][]{border(nb, m[0] - nb.cx(), m[1] - nb.cy()), m};
+    }
+
+    /**
+     * v8.0 (P-7.5.3) - Forme attraversate dall'ancora della nota: il segmento dal bordo della nota al punto di aggancio sul connettore
+     * annotato ({@link #anchorSegment}, gli stessi due punti che il generatore passa a VP). Un'ancora non deve passare su un ovale (nemmeno quelli dei due estremi
+     * del connettore), su un'altra nota o su un attore.
+     */
+    static List<String> anchorCrossings(Plan plan, NoteBox nb) {
+        List<String> out = new ArrayList<>();
+        double[][] seg = anchorSegment(plan, nb);
+        if (seg == null) return out;
+        double[] p = seg[0];
+        double[] m = seg[1];
+        for (UcBox u : plan.useCases) {
+            if (segmentHitsEllipse(p[0], p[1], m[0], m[1], u, 2)) out.add(u.ucId);
+        }
+        List<Box> solids = new ArrayList<>(plan.notes);
+        solids.addAll(plan.actors);
+        for (Box o : solids) {
+            if (o == nb) continue;
+            if (segmentHitsRect(p[0], p[1], m[0], m[1], o, 2)) out.add(o instanceof NoteBox ? "nota " + ((NoteBox) o).text : "attore " + ((ActorBox) o).name);
+        }
+        return out;
+    }
+
     private static boolean crossedByAnyLink(Plan plan, NoteBox nb) {
         for (Link l : plan.links) {
             if (l == nb.link) continue;
@@ -1411,6 +1532,7 @@ public final class DiagramPlanner {
         List<Box> others = new ArrayList<>(plan.notes);
         others.addAll(plan.useCases);
         for (Box other : others) {
+            if (other == nb) continue;
             if (nb.x < other.right() && other.x < nb.right() && nb.y < other.bottom() && other.y < nb.bottom()) return true;
         }
         return false;
@@ -1442,16 +1564,21 @@ public final class DiagramPlanner {
         public int labelOnOval;
         public int labelOverlaps;
         public int outsideContainer;
+        /** v8.0 (P-7.5.2) - Ovali collegati che si sovrappongono in verticale solo marginalmente (VP traccia la freccia sul rettangolo). */
+        public int marginalOverlaps;
+        /** v8.0 (P-7.5.3) - Ancore di nota che attraversano un ovale o un'altra nota. */
+        public int anchorThroughShape;
         public final List<String> details = new ArrayList<>();
 
         public int total() {
-            return ovalOverlaps + lineThroughOval + labelOnOval + labelOverlaps + outsideContainer;
+            return ovalOverlaps + lineThroughOval + labelOnOval + labelOverlaps + outsideContainer + marginalOverlaps + anchorThroughShape;
         }
 
         @Override
         public String toString() {
             return "sovrapposizioni ovali=" + ovalOverlaps + ", linee su ovali=" + lineThroughOval + ", etichette su ovali=" + labelOnOval
-                    + ", etichette sovrapposte=" + labelOverlaps + ", fuori dal contenitore=" + outsideContainer;
+                    + ", etichette sovrapposte=" + labelOverlaps + ", fuori dal contenitore=" + outsideContainer
+                    + ", sovrapposizioni marginali=" + marginalOverlaps + ", ancore su forme=" + anchorThroughShape;
         }
     }
 
@@ -1497,6 +1624,13 @@ public final class DiagramPlanner {
             Box a = plan.boxOf(l.from);
             Box b = plan.boxOf(l.to);
             if (a == null || b == null) continue;
+            if (a instanceof UcBox && b instanceof UcBox && a.x != b.x) {
+                int ov = Math.min(a.bottom(), b.bottom()) - Math.max(a.y, b.y);
+                if (ov > 0 && ov < MIN_LINKED_OVERLAP * Math.min(a.h, b.h)) {
+                    q.marginalOverlaps++;
+                    q.details.add(plan.name + ": " + l + " collega ovali sovrapposti in verticale per soli " + ov + " px");
+                }
+            }
             double[] p0 = border(a, b.cx() - a.cx(), b.cy() - a.cy());
             double[] p1 = border(b, a.cx() - b.cx(), a.cy() - b.cy());
             for (UcBox u : ovals) {
@@ -1519,6 +1653,13 @@ public final class DiagramPlanner {
                 }
             }
             if (l.kind == LinkKind.INCLUDE || l.kind == LinkKind.EXTEND) {
+                for (NoteBox nb : plan.notes) {
+                    if (nb.link != l) continue;
+                    for (String hit : anchorCrossings(plan, nb)) {
+                        q.anchorThroughShape++;
+                        q.details.add(plan.name + ": l'ancora della nota '" + nb.text.replace("\n", " / ") + "' attraversa " + hit);
+                    }
+                }
                 int lx = (int) Math.round((p0[0] + p1[0]) / 2 - LABEL_W / 2.0);
                 int ly = (int) Math.round((p0[1] + p1[1]) / 2 - LABEL_H / 2.0);
                 int[] lab = {lx, ly, LABEL_W, LABEL_H};

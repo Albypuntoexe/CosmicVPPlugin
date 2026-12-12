@@ -17,24 +17,20 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * v7.0 - Trasformazioni PURE (senza LLM, senza VP) dello scenario di uno use case prima di misurarlo.
+ * Trasformazioni PURE (senza LLM, senza VP) dello scenario di uno use case prima di misurarlo.
  *
- * <h3>1. Include "Caso A": il frammento non autonomo</h3>
- * Uno use case incluso come {@code Select customer} ("L'utente clicca Select. Il sistema mostra la schermata del cliente") non e'
- * una transazione COSMIC: da solo non ha un Entry significativo ne' un Write/Exit (violerebbe la regola <i>&lt;&lt;CFP:1&gt;&gt;</i>: un
- * processo funzionale vale almeno 2 CFP). I suoi passi appartengono al processo dello use case che lo include. Qui la riga
- * "Include UC-X" viene SOSTITUITA dai passi di X (etichettati {@code N.i1, N.i2...}), che si misurano cosi' nel contesto dello use
- * case chiamante e vengono contati UNA volta per ogni chiamante.
+ * <h3>v8.0 - Punti di include</h3>
+ * Dalla v8.0 i passi di uno use case incluso NON si sostituiscono piu' come testo nello scenario del chiamante (che li faceva rimisurare
+ * all'LLM in ogni chiamante): lo use case incluso si misura una volta e i suoi movimenti si inseriscono al punto di include
+ * ({@link IncludedMovements}). Qui si rendono espliciti i punti di include scritti dentro una frase, trasformandoli in righe
+ * "Include UC-X (...)":
+ * <ul>
+ *   <li>"... and executes the main scenario of UC-X" ({@link #rewriteExecuteReferences});</li>
+ *   <li>"... searches for available services (UC-X)" con X incluso ({@link #rewriteIncludedReferences}).</li>
+ * </ul>
  *
- * <h3>2. Include "Caso B": lo use case autonomo</h3>
- * {@code Create a new customer} e' un processo funzionale completo e gia' misurato nel proprio use case: la riga di include resta nello
- * scenario del chiamante, ma non genera data movement (vedi {@link CosmicMicroLoop}): non si conta due volte.
- *
- * <h3>3. Generalizzazione</h3>
- * Un use case ASTRATTO non e' misurabile; i suoi passi (gia' espansi) sono ereditati dai figli concreti, che li ripetono prima dei propri.
- *
- * Tutte le righe generate hanno un'etichetta univoca (es. "7.i1") e una voce in {@link Expanded#origin}: la misura sa cosi' da quale
- * frammento/padre arriva ogni sotto-processo.
+ * <h3>Generalizzazione</h3>
+ * Un use case ASTRATTO non e' misurabile; i suoi passi sono ereditati dai figli concreti, che li ripetono prima dei propri.
  */
 public final class ScenarioExpander {
 
@@ -111,73 +107,11 @@ public final class ScenarioExpander {
         return id == null ? "" : UseCaseChunk.normalizeDashes(id).trim().toUpperCase(Locale.ROOT).replaceAll("[\\s.\\-_]+$", "");
     }
 
-    // ======================================================================
-    // Caso A: sostituzione del frammento al punto di include
-    // ======================================================================
-
     /** Espansione di partenza: le righe del chunk senza modifiche. */
     public static Expanded of(List<StepRow> rows) {
         Expanded e = new Expanded();
         e.rows.addAll(rows);
         return e;
-    }
-
-    /**
-     * Sostituisce ogni riga "Include {@code fragmentId}" con i passi del frammento.
-     *
-     * @param base           lo scenario di partenza (non modificato)
-     * @param includeRef     id come e' scritto nelle righe "Include UC-..." (puo' differire dall'id del chunk, es. id duplicati nel documento)
-     * @param fragmentId     id del chunk del frammento (e' l'origine registrata sulle righe generate)
-     * @param fragmentRows   i passi del frammento (a loro volta gia' espansi)
-     * @param fragmentOrigin origine delle sue righe generate (si conserva)
-     * @param fragmentName   nome del frammento (solo per l'intestazione delle sezioni alternative)
-     * @return lo scenario espanso; uguale a {@code base} se la riga di include non c'e'
-     */
-    public static Expanded inlineFragment(Expanded base, String includeRef, String fragmentId, List<StepRow> fragmentRows,
-                                          Map<String, String> fragmentOrigin, String fragmentName) {
-        Expanded out = new Expanded();
-        out.origin.putAll(base.origin);
-        out.inlinedFragmentIds.addAll(base.inlinedFragmentIds);
-        out.inheritedFromIds.addAll(base.inheritedFromIds);
-        Set<String> used = new HashSet<>();
-        for (StepRow r : base.rows) used.add(r.label);
-        for (Map.Entry<String, String> e : fragmentOrigin.entrySet()) used.add(e.getKey());
-
-        boolean replacedAny = false;
-        Map<Integer, Integer> counterMain = new HashMap<>();
-        Map<Integer, Integer> counterAlt = new HashMap<>();
-        Map<Integer, Integer> counterFragAlt = new HashMap<>();
-        for (StepRow row : base.rows) {
-            String target = UseCaseChunk.includeTargetOf(row.text);
-            if (target == null || !normalizeId(target).equals(normalizeId(includeRef))) {
-                out.rows.add(row);
-                continue;
-            }
-            replacedAny = true;
-            int baseStep = row.baseStep();
-            for (StepRow f : fragmentRows) {
-                // famiglia di lettere: i = passo del main scenario incluso da un passo main; j = incluso da un flusso alternativo;
-                // k = flusso alternativo/eccezione del frammento stesso
-                boolean fragmentAlt = !f.main;
-                String letter = fragmentAlt ? "k" : (row.main ? "i" : "j");
-                Map<Integer, Integer> counter = fragmentAlt ? counterFragAlt : (row.main ? counterMain : counterAlt);
-                String label;
-                do {
-                    int n = counter.merge(baseStep, 1, Integer::sum);
-                    label = baseStep + "." + letter + n;
-                } while (!used.add(label));
-                String section = row.main && !fragmentAlt ? row.section
-                        : (fragmentAlt ? (f.section == null || f.section.isEmpty() ? "Exceptions" : f.section)
-                                + (fragmentName == null || fragmentName.isEmpty() ? "" : " (" + fragmentName + ")")
-                        : row.section);
-                boolean main = row.main && !fragmentAlt;
-                out.rows.add(new StepRow(label, f.actor, f.text, section, main));
-                String origin = fragmentOrigin.get(f.label);
-                out.origin.put(label, origin != null ? origin : fragmentId);
-            }
-        }
-        if (replacedAny && !out.inlinedFragmentIds.contains(fragmentId)) out.inlinedFragmentIds.add(fragmentId);
-        return replacedAny ? out : base;
     }
 
     // ======================================================================
@@ -201,13 +135,14 @@ public final class ScenarioExpander {
     }
 
     /**
-     * v7.2 - Una frase come "The user fills in the fiscal code field and executes the main scenario of UC-GES-03.2" (UC-PRE-02, passo 6)
-     * contiene DUE cose: l'inserimento dei dati (che appartiene a questo processo) e il richiamo di un altro use case, che e' un processo
-     * autonomo gia' misurato nel suo use case (Caso B): non va contato anche qui. La clausola del richiamo viene tolta dal testo da misurare
-     * (resta l'inserimento dei dati). Se dopo averla tolta non resta una frase di senso compiuto ("The user executes the main scenario of
-     * UC-X"), la riga diventa una riga di include "Include UC-X (...)": nessun data movement, come per gli altri include autonomi.
+     * Una frase come "The user fills in the fiscal code field and executes the main scenario of UC-GES-03.2" (UC-PRE-02, passo 6) contiene DUE
+     * cose: l'inserimento dei dati (passo di questo use case) e il richiamo di un altro use case, cioe' un punto di include.
+     * v8.0 (G-2): la clausola del richiamo viene tolta dal testo da misurare e, SUBITO DOPO, si aggiunge una riga "Include UC-X (...)" con
+     * etichetta "N.x1": li' si inseriscono i movimenti di UC-X, misurato una sola volta (ground truth FP23: Entry del codice fiscale, poi Read e
+     * Exit del cliente di View customer details). Se senza la clausola non resta una frase di senso compiuto, la riga diventa essa stessa la
+     * riga di include.
      *
-     * @param e scenario da modificare sul posto (le righe sostituite mantengono etichetta, attore e sezione)
+     * @param e scenario da modificare sul posto (le righe mantengono attore e sezione)
      * @return una nota per ogni riga riscritta
      */
     public static List<String> rewriteExecuteReferences(Expanded e) {
@@ -220,13 +155,17 @@ public final class ScenarioExpander {
             boolean hadDot = r.text.trim().endsWith(".");
             stripped = stripped.replaceAll("[\\s,;.]+$", "").replaceAll("(?i)\\s+(?:and|then)$", "").trim();
             if (stripped.split("\\s+").length >= 4) {
-                String text = stripped + (hadDot ? "." : "");
-                e.rows.set(i, new StepRow(r.label, r.actor, text, r.section, r.main));
-                notes.add("Passo " + r.label + ": il richiamo di [" + target + "] (\"" + abbreviateText(r.text, 70) + "\") e' un processo autonomo misurato "
-                        + "nel proprio use case (Caso B): qui si misura solo la parte che precede il richiamo.");
+                // la riga di include descrive SOLO il richiamo: la parte che precede e' un passo proprio, gia' nella riga riscritta
+                String include = "Include " + target + " (executes the main scenario of " + target + ")";
+                e.rows.set(i, new StepRow(r.label, r.actor, stripped + (hadDot ? "." : ""), r.section, r.main));
+                e.rows.add(i + 1, new StepRow(r.label + ".x1", r.actor, include, r.section, r.main));
+                i++;
+                notes.add("Passo " + r.label + ": il richiamo di [" + target + "] (\"" + abbreviateText(r.text, 70) + "\") e' un punto di include: "
+                        + "si misura la parte che lo precede e, subito dopo, si inseriscono i movimenti di [" + target + "].");
             } else {
-                e.rows.set(i, new StepRow(r.label, r.actor, "Include " + target + " (" + r.text.trim().replaceAll("[.]+$", "") + ")", r.section, r.main));
-                notes.add("Passo " + r.label + ": richiamo di [" + target + "] trattato come include autonomo (Caso B): misurato nel proprio use case, non qui.");
+                String include = "Include " + target + " (" + r.text.trim().replaceAll("[.]+$", "") + ")";
+                e.rows.set(i, new StepRow(r.label, r.actor, include, r.section, r.main));
+                notes.add("Passo " + r.label + ": richiamo di [" + target + "] trattato come riga di include (vi si inseriscono i suoi movimenti).");
             }
         }
         return notes;
@@ -238,12 +177,11 @@ public final class ScenarioExpander {
     /**
      * v7.4 - Il documento segna il PUNTO di un {@code <<include>>} anche dentro una frase, citando l'id fra parentesi: "The hotel manager searches
      * for available services (UC-GES-02.1)" (UC-GES-05.2), "The system inserts the new customer details into persistent storage
-     * (UC-GES-03.4.1)" (UC-GES-03.4). Se l'id citato e' uno use case INCLUSO autonomo (Caso B) quella frase e' l'esecuzione dell'altro processo
-     * funzionale, gia' misurato una sola volta nel proprio use case: diventa una riga "Include UC-X (...)", quindi nessun data movement qui e
-     * mai un triggering event. Prima la frase veniva misurata (Write di 03.4 contato due volte con 03.4.1) o usata come evento scatenante.
+     * (UC-GES-03.4.1)" (UC-GES-03.4). Se l'id citato e' uno use case INCLUSO, quella frase e' l'esecuzione dell'incluso: diventa una riga
+     * "Include UC-X (...)", nessun data movement proprio e mai un triggering event. v8.0: vi si inseriscono i movimenti dell'incluso.
      *
-     * @param e        scenario da modificare sul posto
-     * @param caseBIds id (normalizzati) degli use case inclusi AUTONOMI di questo use case (i frammenti Caso A sono gia' stati sostituiti)
+     * @param e           scenario da modificare sul posto
+     * @param includedIds id (normalizzati) degli use case inclusi da questo use case
      * @return una nota per ogni riga riscritta
      */
     public static List<String> rewriteIncludedReferences(Expanded e, Collection<String> caseBIds) {
@@ -263,8 +201,8 @@ public final class ScenarioExpander {
             }
             if (target == null) continue;
             e.rows.set(i, new StepRow(r.label, r.actor, "Include " + target + " (" + r.text.trim().replaceAll("[.]+$", "") + ")", r.section, r.main));
-            notes.add("Passo " + r.label + ": la frase richiama [" + target + "] (\"" + abbreviateText(r.text, 70) + "\"), use case incluso autonomo "
-                    + "(Caso B): e' misurato una sola volta nel proprio use case, qui nessun data movement.");
+            notes.add("Passo " + r.label + ": la frase richiama [" + target + "] (\"" + abbreviateText(r.text, 70) + "\"), use case incluso: "
+                    + "e' il punto di include, vi si inseriscono i suoi movimenti (misurato una sola volta).");
         }
         return notes;
     }

@@ -7,7 +7,12 @@ import java.util.Locale;
 import java.util.Set;
 
 /**
- * v7.2 - Deduplicazione RIGOROSA dei data movement dentro UN processo funzionale.
+ * v8.0 (G-6) - La deduplicazione per (tipo, data group, oggetto) descritta qui sotto ({@link Mode#FULL}) NON e' piu' quella in uso: [CosMet]
+ * prevede una sola regola di "conta una volta per processo", per i messaggi di errore/conferma, e il ground truth conta movimenti ripetuti dello
+ * stesso tipo sullo stesso oggetto in passi diversi (FP29: Write di cancellazione e di memorizzazione; FP23: Exit Room due volte). Resta solo
+ * la regola C (Entry consecutive sullo stesso oggetto = una form), scelta contro il ground truth: vedi {@link #mode}.
+ *
+ * <p>(Descrizione v7.2) Deduplicazione RIGOROSA dei data movement dentro UN processo funzionale.
  *
  * <h3>La regola COSMIC</h3>
  * In un processo funzionale lo stesso data movement (stesso TIPO, stesso DATA GROUP, stesso OGGETTO DI INTERESSE) vale UN solo CFP,
@@ -32,6 +37,20 @@ import java.util.Set;
  */
 public final class MovementDeduper {
 
+    /**
+     * v8.0 (G-6) - Quale deduplicazione applicare oltre ai messaggi (che il calcolatore conta sempre una sola volta per processo).
+     * <ul>
+     *   <li>{@link #FULL}: la regola v7.2-v7.5 (stesso tipo + data group + oggetto, piu' le Entry consecutive sullo stesso oggetto);</li>
+     *   <li>{@link #MESSAGES_ONLY}: nessuna deduplica dei movimenti di dominio (solo i messaggi, nel calcolatore);</li>
+     *   <li>{@link #MESSAGES_AND_FORM_ENTRIES}: i messaggi piu' le Entry CONSECUTIVE sullo stesso oggetto (nessun altro movimento in mezzo):
+     *       sono i campi della stessa form compilati in frasi diverse.</li>
+     * </ul>
+     */
+    public enum Mode { FULL, MESSAGES_ONLY, MESSAGES_AND_FORM_ENTRIES }
+
+    /** Modalita' in uso (scelta della v8.0, motivata nel DIARIO_TESI, sezione G-6). Modificabile solo dai test/harness di confronto. */
+    public static volatile Mode mode = Mode.MESSAGES_AND_FORM_ENTRIES;
+
     private static final Set<String> STOP_WORDS = new HashSet<>(java.util.Arrays.asList(
             "the", "a", "an", "of", "for", "to", "and", "or", "in", "on", "by", "with", "his", "her", "their", "its", "given", "selected", "new"));
     /** Parole che descrivono "un insieme di attributi" senza dire di quale oggetto: non distinguono due movimenti. */
@@ -54,8 +73,11 @@ public final class MovementDeduper {
         boolean entry = "E".equals(dm);
         if (!entry) entryObjectsSinceOtherMovement.clear();          // il sistema ha agito: una nuova Entry e' un altro scambio
 
-        String key = key(dm, dg, ooi);
-        if (key != null && !seen.add(key)) return true;
+        if (mode == Mode.MESSAGES_ONLY) return false;
+        if (mode == Mode.FULL) {
+            String key = key(dm, dg, ooi);
+            if (key != null && !seen.add(key)) return true;
+        }
         if (entry && !ooi.isEmpty()) {
             if (!entryObjectsSinceOtherMovement.add(ooi)) return true;      // regola C: stessa form, stesso oggetto
         }

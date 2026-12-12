@@ -34,7 +34,7 @@ public class DiagramHarness {
             @Override public void onLog(UseCaseChunk c, String m) { }
             @Override public void checkCancelled() { }
         };
-        UseCaseMeasurer measurer = new UseCaseMeasurer(cr.chunks, Harness::sloppyLlm, part -> new String[]{part, part}, hooks, 1_000_000);
+        UseCaseMeasurer measurer = new UseCaseMeasurer(cr.chunks, cr.sectionScenarios, Harness::sloppyLlm, part -> new String[]{part, part}, hooks, 1_000_000);
         CosmicJsonModel model = new CosmicJsonModel();
         model.projectName = "ALBERGATE-UC";
         model.systemName = CosmicJsonModel.cleanSystemName(model.projectName);

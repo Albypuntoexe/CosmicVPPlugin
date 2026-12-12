@@ -7,43 +7,51 @@ import com.cosmic.vpplugin.model.CosmicJsonModel.SubProcess;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
 /**
- * v7.0 - Il MOTORE DI MISURA del plugin: dato l'insieme degli use case del documento decide, per ciascuno, COME va misurato.
+ * Il MOTORE DI MISURA del plugin: dato l'insieme degli use case del documento decide, per ciascuno, COME va misurato.
  *
- * <p>Prima della v7.0 ogni use case produceva sempre UN processo funzionale (FP), contato in modo indipendente dagli altri. Questo
- * violava il COSMIC in quattro modi, tutti risolti qui:</p>
+ * <h3>v8.0 - Riallineamento alla misura esperta (G-1, G-2, G-4)</h3>
  * <ol>
- *   <li><b>1:1 use case &harr; FP.</b> Un FP e' una transazione avviata da UN evento scatenante. Ogni use case viene diviso in uno o piu'
- *       processi funzionali da {@link FpSegmenter} (proposta dell'LLM + validazione deterministica in Java) e corretto da
- *       {@link FpNormalizer} dopo la misura.</li>
- *   <li><b>&lt;&lt;include&gt;&gt; Caso A (frammento non autonomo).</b> Se lo use case incluso non e' una transazione completa (esplicito
- *       nell'Entry Condition "l'utente sta eseguendo UC-X", oppure misurato da solo non e' valido ed e' incluso da altri), NON e' un FP:
- *       i suoi passi sostituiscono la riga di include e si misurano dentro lo use case chiamante ({@link ScenarioExpander}).</li>
- *   <li><b>&lt;&lt;include&gt;&gt; Caso B (use case autonomo).</b> Se e' un FP completo gia' misurato nel proprio use case, la riga di include
- *       resta senza data movement nel chiamante: non si conta due volte.</li>
- *   <li><b>Generalizzazione.</b> Lo use case astratto non e' misurabile; i suoi passi sono ereditati dai figli concreti, che sono gli unici a
- *       essere misurati.</li>
+ *   <li><b>Uno use case e' UN processo funzionale</b> (G-1). Niente piu' segmentazione in piu' FP: nel ground truth nessuno use case e' diviso
+ *       (FP3, FP57, FP58, FP60 sono un FP ciascuno) e [CosMet] par. 4.3 analizza ogni use case "as a single unit". Il triggering event e' il
+ *       primo passo del flusso principale che non sia un richiamo ({@link FpSegmenter#triggerRow}).</li>
+ *   <li><b>Riuso senza ricalcolo degli inclusi</b> (G-2). Ogni use case incluso si misura UNA volta (una sola misura LLM, in cache: il suo
+ *       <i>corpo</i>); i suoi movimenti si INSERISCONO nel processo di ogni chiamante al punto di include ({@link IncludedMovements}).</li>
+ *   <li><b>Chi ha un FP proprio</b>. Uno use case non incluso da nessuno e' un FP (punto d'ingresso o estensione con il proprio evento). Uno use
+ *       case incluso ha un FP proprio SOLO se ha un proprio punto di avvio: e' associato a un attore, cioe' e' un punto d'ingresso del suo
+ *       package (nessuno use case dello stesso package lo include o ne e' esteso; regola R15 del paper UML del gruppo: "each use case
+ *       associated to the functional user is a candidate to be a functional process"). Altrimenti e' raggiungibile solo dentro il flusso di
+ *       un altro ({@link Role#FRAGMENT}: nessun FP, nessuno stereotipo; i suoi movimenti contano nei chiamanti). Lo stesso se l'Entry
+ *       Condition dice che si esegue DENTRO chi lo include ("is executing the main scenario of UC-X"). Il criterio usa solo le relazioni del
+ *       modello e il testo della tabella, mai i nomi.</li>
+ *   <li><b>Scenario di una sezione</b> (G-4). La tabella di una sezione/package che richiama use case ("F-PRE-00: Book a room") e' un FP con
+ *       gli inclusi espansi, mostrato sullo use case che lo ospita: quello del package con lo stesso id della tabella (nel documento lo
+ *       scenario "Book a room" porta l'id UC-PRE-01 di Search for available rooms), altrimenti il primo incluso che e' punto d'ingresso del
+ *       package. Ai chiamanti dello use case ospite (es. Edit reservation) si inseriscono SOLO i movimenti dei suoi passi propri (il suo
+ *       corpo), mai l'FP della sezione.</li>
+ *   <li><b>Generalizzazione</b>. Lo use case astratto non e' misurabile; i suoi passi sono ereditati dai figli concreti.</li>
  * </ol>
  *
- * <p>L'ordine e' garantito dalla visita in profondita' di {@link #measure(String)}: prima si risolvono gli use case inclusi e i padri
- * astratti (la loro classificazione serve per espandere lo scenario del chiamante), poi lo use case stesso. Ogni esito e' memorizzato: uno
- * use case non viene mai misurato due volte. Classe pura Java (nessuna dipendenza da Swing/VP/HTTP).</p>
+ * <p>L'ordine e' garantito dalla visita in profondita' di {@link #measure(String)}: prima i corpi degli use case inclusi e i padri astratti,
+ * poi lo use case stesso. Ogni corpo e' memorizzato: uno use case non viene mai misurato due volte. Classe pura Java.</p>
  */
 public final class UseCaseMeasurer {
 
     /** Come e' stato trattato uno use case. */
     public enum Role {
-        /** Misurato: produce uno o piu' processi funzionali. */
+        /** Misurato: e' un processo funzionale proprio. */
         CONCRETE,
-        /** Frammento incluso non autonomo (Caso A): nessun FP, i suoi passi sono contati dai chiamanti. */
+        /** v8.0 - Raggiungibile solo dentro il flusso di un altro use case: nessun FP proprio, il suo corpo misurato e' inserito nei chiamanti. */
         FRAGMENT,
         /** Use case astratto: nessun FP, i suoi passi sono ereditati dai figli. */
         ABSTRACT
@@ -71,16 +79,26 @@ public final class UseCaseMeasurer {
     public static final class Outcome {
         public final UseCaseChunk chunk;
         public Role role = Role.CONCRETE;
+        /** Il processo funzionale dello use case (al piu' uno; vuota per frammenti e astratti). */
         public final List<FunctionalProcess> functionalProcesses = new ArrayList<>();
-        /** Scenario effettivamente misurato (frammenti sostituiti, passi ereditati). */
+        /**
+         * v8.0 - Il CORPO misurato: i passi propri dello use case (con i corpi dei suoi inclusi gia' inseriti), prima delle correzioni a livello
+         * di processo. E' cio' che si inserisce nei chiamanti. null per gli astratti e se la misura e' fallita.
+         */
+        public FunctionalProcess body;
+        /** v8.0 - Scenario di sezione ospitato (es. "F-PRE-00"), null se lo use case mostra il proprio processo. */
+        public String hostedSectionId;
+        /** Scenario effettivamente misurato (righe proprie, passi ereditati, richiami riscritti come righe di include). */
         public ScenarioExpander.Expanded expanded;
-        /** Note per l'utente (Read implicita, processi fusi, motivo della classificazione...). */
+        /** Note per l'utente (inclusi riusati, Entry assorbite, motivo della classificazione...). */
         public final List<String> notes = new ArrayList<>();
         public String error;
         /** true se NESSUNA frase e' stata misurata (formato di risposta mai rispettato). */
         public boolean unusable;
         public int sentences;
         public int failedSentences;
+        /** Esito "seminato" dalla Rimisura da VP (ruolo noto, nessun corpo): il corpo si misura solo se un chiamante ne ha bisogno. */
+        boolean seeded;
 
         Outcome(UseCaseChunk chunk) {
             this.chunk = chunk;
@@ -92,6 +110,7 @@ public final class UseCaseMeasurer {
     }
 
     private final List<UseCaseChunk> chunks;
+    private final List<UseCaseChunk.SectionScenario> sections;
     private final CosmicMicroLoop.LlmCall llm;
     private final Splitter splitter;
     private final Hooks hooks;
@@ -99,21 +118,36 @@ public final class UseCaseMeasurer {
 
     private final Map<String, UseCaseChunk> byId = new LinkedHashMap<>();
     private final Map<String, UseCaseChunk> byNormalizedId = new HashMap<>();
-    /** id dello use case incluso -> id di chi lo include. */
+    /** id dello use case incluso -> id degli use case che lo includono. */
     private final Map<String, List<String>> includersOf = new HashMap<>();
+    /** id dello use case incluso -> scenari di sezione che lo includono. */
+    private final Map<String, List<UseCaseChunk.SectionScenario>> sectionCallersOf = new HashMap<>();
     /** id del figlio -> id dei padri (use case che dichiarano "Generalization of" verso di lui). */
     private final Map<String, List<String>> parentsOf = new HashMap<>();
-    /** v7.2 - id dello use case BASE -> {id dell'estensione, punto di estensione} (<<extend>>: ogni estensione e' un FP distinto). */
+    /** id dello use case BASE -> {id dell'estensione, punto di estensione}. */
     private final Map<String, List<String[]>> extendersOf = new HashMap<>();
+    /** id dello use case ospite -> scenario di sezione che vi si misura. */
+    private final Map<String, UseCaseChunk.SectionScenario> hostedSection = new HashMap<>();
     private final Map<String, Outcome> outcomes = new HashMap<>();
+    /** Corpi gia' misurati (anche prima che l'esito dello use case sia completo: serve allo scenario di sezione che include il proprio ospite). */
+    private final Map<String, FunctionalProcess> bodies = new HashMap<>();
     private final Set<String> visiting = new HashSet<>();
+    /** v8.0 (P-7.5.7) - Oggetti di interesse nominati dal documento (archivi), dagli stessi use case e scenari che si misurano. */
+    private final com.cosmic.vpplugin.document.ObjectCatalog objectCatalog;
 
     public UseCaseMeasurer(List<UseCaseChunk> chunks, CosmicMicroLoop.LlmCall llm, Splitter splitter, Hooks hooks, int maxChunkChars) {
+        this(chunks, Collections.<UseCaseChunk.SectionScenario>emptyList(), llm, splitter, hooks, maxChunkChars);
+    }
+
+    public UseCaseMeasurer(List<UseCaseChunk> chunks, List<UseCaseChunk.SectionScenario> sectionScenarios, CosmicMicroLoop.LlmCall llm,
+                           Splitter splitter, Hooks hooks, int maxChunkChars) {
         this.chunks = new ArrayList<>(chunks);
+        this.sections = sectionScenarios == null ? new ArrayList<UseCaseChunk.SectionScenario>() : new ArrayList<>(sectionScenarios);
         this.llm = llm;
         this.splitter = splitter;
         this.hooks = hooks;
         this.maxChunkChars = maxChunkChars;
+        this.objectCatalog = com.cosmic.vpplugin.document.ObjectCatalog.fromChunks(chunks, this.sections);
         for (UseCaseChunk c : chunks) {
             byId.put(c.id, c);
             byNormalizedId.putIfAbsent(ScenarioExpander.normalizeId(c.id), c);
@@ -136,6 +170,16 @@ public final class UseCaseMeasurer {
                 UseCaseChunk child = resolve(childRef);
                 if (child != null && !child.id.equals(c.id)) addOnce(parentsOf, child.id, c.id);
             }
+        }
+        for (UseCaseChunk.SectionScenario s : sections) {
+            for (String ref : s.chunk.includedIds) {
+                UseCaseChunk target = resolve(ref);
+                if (target == null) continue;
+                List<UseCaseChunk.SectionScenario> l = sectionCallersOf.computeIfAbsent(target.id, k -> new ArrayList<>());
+                if (!l.contains(s)) l.add(s);
+            }
+            UseCaseChunk host = hostOf(s);
+            if (host != null && !hostedSection.containsKey(host.id)) hostedSection.put(host.id, s);
         }
     }
 
@@ -162,15 +206,100 @@ public final class UseCaseMeasurer {
         return l == null ? new ArrayList<String>() : new ArrayList<>(l);
     }
 
+    /** v8.0 (P-7.5.7) - Il catalogo degli oggetti di interesse usato nella misura. */
+    public com.cosmic.vpplugin.document.ObjectCatalog objectCatalog() {
+        return objectCatalog;
+    }
+
+    /** v8.0 - Lo scenario di sezione misurato sullo use case {@code id}, o null. */
+    public UseCaseChunk.SectionScenario hostedSectionOf(String id) {
+        return hostedSection.get(id);
+    }
+
+    // ======================================================================
+    // Criteri strutturali (relazioni del modello e testo della tabella, mai i nomi)
+    // ======================================================================
+
+    /** Stesso package: stessa area funzionale del documento. */
+    private static boolean samePackage(UseCaseChunk a, UseCaseChunk b) {
+        String x = a.functionalArea == null ? "" : a.functionalArea;
+        String y = b.functionalArea == null ? "" : b.functionalArea;
+        return x.equalsIgnoreCase(y);
+    }
+
     /**
-     * Registra l'esito di uno use case GIA' noto (non lo si misura): serve alla "Rimisura da VP", dove gli use case non modificati
-     * conservano la loro misura ma il loro ruolo (frammento/astratto) e i loro passi servono ancora a espandere quelli modificati.
+     * true se lo use case e' un punto d'ingresso del suo package (stessa regola di {@code DiagramPlanner.isPackageRoot}, sulle relazioni del
+     * documento): nessuno use case dello stesso package lo include, non estende uno use case dello stesso package, nessuno scenario della
+     * sezione che lo contiene lo richiama.
+     */
+    boolean isPackageEntryPoint(UseCaseChunk c) {
+        for (String inc : includersOf(c.id)) {
+            UseCaseChunk caller = byId.get(inc);
+            if (caller != null && samePackage(caller, c)) return false;
+        }
+        for (UseCaseChunk.ExtendRef er : c.extendsRefs) {
+            UseCaseChunk base = resolve(er.targetId);
+            if (base != null && samePackage(base, c)) return false;
+        }
+        for (UseCaseChunk.SectionScenario s : sectionCallersOf.getOrDefault(c.id, Collections.<UseCaseChunk.SectionScenario>emptyList())) {
+            if (samePackage(s.chunk, c)) return false;
+        }
+        return true;
+    }
+
+    /**
+     * v8.0 - true se lo use case e' un processo funzionale proprio. Non incluso da nessuno: si' (punto d'ingresso o estensione con il proprio
+     * evento scatenante). Incluso: solo se ha un proprio punto di avvio, cioe' e' associato a un attore come punto d'ingresso del suo package
+     * (R15), e l'Entry Condition non dice che si esegue dentro chi lo include. Ospita uno scenario di sezione: si'.
+     */
+    public boolean hasOwnFunctionalProcess(String id) {
+        UseCaseChunk c = byId.get(id);
+        if (c == null) return false;
+        if (hostedSection.containsKey(id)) return true;
+        List<String> includers = includersOf(id);
+        boolean called = !includers.isEmpty() || sectionCallersOf.containsKey(id);
+        if (!called) return true;
+        if (!includers.isEmpty() && ScenarioExpander.isInlineCue(c.meta.entryCondition, includers)) return false;
+        return isPackageEntryPoint(c);
+    }
+
+    /**
+     * Use case che ospita lo scenario della sezione: quello del package con lo stesso id della tabella della sezione; altrimenti il primo use
+     * case richiamato dallo scenario che e' punto d'ingresso del package (contando gli altri richiami ma non quelli dello scenario stesso).
+     */
+    private UseCaseChunk hostOf(UseCaseChunk.SectionScenario s) {
+        if (s.declaredId != null) {
+            for (UseCaseChunk c : chunks) {
+                if (samePackage(c, s.chunk) && ScenarioExpander.normalizeId(c.id).equals(ScenarioExpander.normalizeId(s.declaredId))) return c;
+            }
+        }
+        for (String ref : s.chunk.includedIds) {
+            UseCaseChunk c = resolve(ref);
+            if (c == null || !samePackage(c, s.chunk)) continue;
+            boolean root = true;
+            for (String inc : includersOf(c.id)) {
+                UseCaseChunk caller = byId.get(inc);
+                if (caller != null && samePackage(caller, c)) root = false;
+            }
+            for (UseCaseChunk.ExtendRef er : c.extendsRefs) {
+                UseCaseChunk base = resolve(er.targetId);
+                if (base != null && samePackage(base, c)) root = false;
+            }
+            if (root) return c;
+        }
+        return null;
+    }
+
+    /**
+     * Registra l'esito di uno use case GIA' noto (non lo si misura): serve alla "Rimisura da VP", dove gli use case non modificati conservano
+     * la loro misura ma il loro ruolo e i loro passi servono ancora ai chiamanti. Il corpo si rimisura solo se un chiamante ne ha bisogno.
      */
     public void seed(String id, Role role) {
         UseCaseChunk chunk = byId.get(id);
         if (chunk == null || outcomes.containsKey(id)) return;
         Outcome o = new Outcome(chunk);
         o.role = role;
+        o.seeded = true;
         o.expanded = ScenarioExpander.of(chunk.stepRows());
         outcomes.put(id, o);
     }
@@ -178,6 +307,7 @@ public final class UseCaseMeasurer {
     /** Dimentica l'esito (anche seminato) di {@code id}: la prossima {@link #measure(String)} lo rimisura. */
     public void forget(String id) {
         outcomes.remove(id);
+        bodies.remove(id);
     }
 
     /** L'esito gia' calcolato, o null. */
@@ -202,55 +332,27 @@ public final class UseCaseMeasurer {
         visiting.add(id);
         Outcome o = new Outcome(chunk);
         try {
+            // 1) scenario proprio, con i padri astratti ereditati
             ScenarioExpander.Expanded exp = ScenarioExpander.of(chunk.stepRows());
-
-            // 1) gli use case inclusi: serve sapere se sono frammenti (Caso A) prima di misurare il chiamante
-            Set<String> caseB = new HashSet<>();
-            for (String ref : chunk.includedIds) {
-                UseCaseChunk inc = resolve(ref);
-                if (inc == null || inc.id.equals(id)) continue;
-                if (visiting.contains(inc.id)) {
-                    hooks.onLog(chunk, "include ciclico con [" + inc.id + "]: il legame non viene espanso.");
-                    continue;
-                }
-                Outcome io = measure(inc.id);
-                if (io != null && io.role == Role.FRAGMENT && io.expanded != null) {
-                    exp = ScenarioExpander.inlineFragment(exp, ref, inc.id, io.expanded.rows, io.expanded.origin, inc.name);
-                } else {
-                    caseB.add(ScenarioExpander.normalizeId(inc.id));
-                    caseB.add(ScenarioExpander.normalizeId(ref));
-                }
-            }
-            // 1b) v7.4 - frasi che citano fra parentesi uno use case incluso autonomo (Caso B): sono il punto di include, non un passo da misurare
-            o.notes.addAll(ScenarioExpander.rewriteIncludedReferences(exp, caseB));
-
-            // 2) i padri astratti: i figli concreti ne ereditano i passi
             for (String parentId : parentsOf(id)) {
                 if (visiting.contains(parentId)) {
                     hooks.onLog(chunk, "generalizzazione ciclica con [" + parentId + "]: ignorata.");
                     continue;
                 }
                 Outcome po = measure(parentId);
-                if (po != null && po.expanded != null) {
-                    exp = ScenarioExpander.inheritFrom(po.expanded, parentId, exp);
-                }
-            }
-            // 2b) v7.2 - "executes the main scenario of UC-X" dentro una frase: richiamo di un processo autonomo, non si misura qui
-            o.notes.addAll(ScenarioExpander.rewriteExecuteReferences(exp));
-            o.expanded = exp;
-            for (String f : exp.inlinedFragmentIds) {
-                UseCaseChunk fc = byId.get(f);
-                o.notes.add("Include di frammento (Caso A): i passi di [" + f + "]" + (fc == null ? "" : " " + fc.name)
-                        + " sono misurati qui, al punto di include, perche' da solo non e' un processo funzionale completo.");
+                if (po != null && po.expanded != null) exp = ScenarioExpander.inheritFrom(po.expanded, parentId, exp);
             }
             for (String p : exp.inheritedFromIds) {
                 UseCaseChunk pc = byId.get(p);
                 o.notes.add("Generalizzazione: i passi del genitore astratto [" + p + "]" + (pc == null ? "" : " " + pc.name)
                         + " sono ereditati da questo use case concreto.");
             }
+            // 2) i punti di include scritti dentro una frase diventano righe di include (vi si inseriranno i movimenti dell'incluso)
+            o.notes.addAll(ScenarioExpander.rewriteExecuteReferences(exp));
+            o.notes.addAll(ScenarioExpander.rewriteIncludedReferences(exp, includedNormalizedIds(chunk)));
+            o.expanded = exp;
 
-            // 3) classificazione
-            List<String> includers = includersOf(id);
+            // 3) classificazione strutturale
             if (chunk.meta.abstractUc) {
                 o.role = Role.ABSTRACT;
                 o.notes.add("Use case ASTRATTO: non e' misurabile (nessun CFP); i figli concreti ereditano passi e attori e sono misurati al suo posto.");
@@ -258,80 +360,170 @@ public final class UseCaseMeasurer {
                 outcomes.put(id, o);
                 return o;
             }
-            if (!includers.isEmpty() && ScenarioExpander.isInlineCue(chunk.meta.entryCondition, includers)) {
-                o.role = Role.FRAGMENT;
-                o.notes.add("Frammento incluso (Caso A): l'Entry Condition dice che viene eseguito DENTRO " + includers
-                        + ". Non e' un processo funzionale autonomo: nessun CFP qui, i suoi passi sono contati negli use case che lo includono.");
-                hooks.onLog(chunk, "frammento incluso (Entry Condition): misurato dentro " + includers + ".");
-                outcomes.put(id, o);
-                return o;
+            o.role = hasOwnFunctionalProcess(id) ? Role.CONCRETE : Role.FRAGMENT;
+            if (o.role == Role.FRAGMENT) {
+                List<String> callers = includersOf(id);
+                for (UseCaseChunk.SectionScenario s : sectionCallersOf.getOrDefault(id, Collections.<UseCaseChunk.SectionScenario>emptyList())) {
+                    callers.add(s.chunk.id + " (" + s.chunk.name + ")");
+                }
+                o.notes.add("Raggiungibile solo dentro il flusso di " + callers + " (non e' associato a un attore come punto d'ingresso del suo package): "
+                        + "nessun processo funzionale proprio. Misurato una sola volta; i suoi data movement sono inseriti e contati nei chiamanti.");
+                hooks.onLog(chunk, "nessun FP proprio: misurato una volta e inserito in " + callers + ".");
             }
-
-            // 3b) v7.2 - <<extend>>: ogni estensione (con il suo punto di estensione) e' un processo funzionale DISTINTO, misurato nel proprio
-            //     use case e mai sommato a quello base. Le note rendono esplicita questa scelta nelle due direzioni.
             for (String[] ext : extendersOf.getOrDefault(id, new ArrayList<String[]>())) {
                 UseCaseChunk ec = byId.get(ext[0]);
                 o.notes.add("Estensione <<extend>>: [" + ext[0] + "]" + (ec == null ? "" : " " + ec.name)
                         + (ext[1].isEmpty() ? "" : " (punto di estensione: " + ext[1] + ")")
-                        + " e' un processo funzionale distinto, misurato a parte: i suoi CFP non sono contati in questo use case.");
-            }
-            for (UseCaseChunk.ExtendRef er : chunk.extendsRefs) {
-                UseCaseChunk base = resolve(er.targetId);
-                o.notes.add("Estensione <<extend>> di [" + er.targetId + "]" + (base == null ? "" : " " + base.name)
-                        + (er.extensionPoint.isEmpty() ? "" : " al punto di estensione '" + er.extensionPoint + "'")
-                        + ": e' un processo funzionale distinto, misurato qui e non nello use case base.");
+                        + " e' un processo funzionale distinto, con il proprio evento scatenante: i suoi CFP non sono contati qui.");
             }
 
-            // 4) misura
+            // 4) corpo: prima i corpi degli inclusi (in profondita'), poi la misura LLM dei passi propri, poi l'inserimento dei corpi inclusi
+            for (String ref : chunk.includedIds) {
+                UseCaseChunk inc = resolve(ref);
+                if (inc == null || inc.id.equals(id)) continue;
+                if (visiting.contains(inc.id)) {
+                    hooks.onLog(chunk, "include ciclico con [" + inc.id + "]: il legame non viene espanso.");
+                    continue;
+                }
+                bodyOf(inc.id);
+            }
             try {
-                measureConcrete(o);
+                FunctionalProcess body = measureRows(o, chunk, exp);
+                recordInserted(exp, insertIncluded(chunk, body, o.notes));
+                o.body = body;
+                bodies.put(id, body);
             } catch (IOException e) {
                 o.error = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
                 hooks.onLog(chunk, "ERRORE: " + o.error);
             }
 
-            // 4b) v7.4 - CONTENITORE: tolti i richiami agli use case inclusi autonomi, nessun processo ha un Entry (l'utente apre solo una
-            //     schermata e poi esegue l'altro use case, es. UC-GES-03.4 "Insert a new customer" -> UC-GES-03.4.1). Non c'e' un triggering
-            //     event proprio: non e' un processo funzionale e i suoi movimenti residui (il messaggio finale) non si contano qui.
-            if (!o.failed() && isContainer(o)) {
-                for (FunctionalProcess fp : o.functionalProcesses) {
-                    for (SubProcess sp : fp.subProcesses) {
-                        sp.dataMovementType = null;
-                        sp.dataGroup = null;
-                        sp.objectOfInterest = null;
-                        sp.functionalUser = null;
-                    }
+            // 5) il processo funzionale (solo se e' un FP proprio)
+            if (o.role == Role.CONCRETE && !o.failed() && o.body != null) {
+                UseCaseChunk.SectionScenario sec = hostedSection.get(id);
+                FunctionalProcess fp;
+                if (sec != null) {
+                    fp = measureSection(o, sec);
+                    o.hostedSectionId = sec.chunk.id;
+                } else {
+                    fp = IncludedMovements.copy(o.body);
                 }
-                o.notes.add("Contenitore: senza i richiami agli use case inclusi autonomi " + includedCaseB(o) + " non resta alcun Entry, quindi nessun "
-                        + "triggering event proprio. Non e' un processo funzionale: il processo e' quello dello use case incluso, misurato una sola volta "
-                        + "nel proprio use case (nessun CFP e nessuna violazione qui).");
-                hooks.onLog(chunk, "contenitore di " + includedCaseB(o) + ": nessun CFP proprio.");
-            }
-
-            // 5) Caso A "per misura": incluso da altri e, misurato da solo, non e' una transazione valida
-            boolean incompleteAlone = !includers.isEmpty() && chunk.extendsRefs.isEmpty() && !o.failed() && !o.functionalProcesses.isEmpty()
-                    && !allComplete(o.functionalProcesses, new HashSet<>(o.expanded.inheritedFromIds));
-            if (incompleteAlone && StepAnalyzer.looksLikeTransaction(toRows(o.expanded.rows))) {
-                // v7.2 - il TESTO descrive una transazione (l'utente fornisce dati / chiede qualcosa, il sistema consegna o memorizza un risultato): e' uno use
-                // case AUTONOMO (caso B, misurato nel proprio package e non ricontato negli use case che lo includono). Che la misura sia incompleta e' un
-                // errore di misura da correggere (violazione visibile), non un motivo per farlo sparire dal conteggio.
-                o.notes.add("Use case autonomo (caso B): il testo contiene un passo dell'utente con dati e un risultato del sistema, ma la misura e' incompleta "
-                        + "(serve un Entry e almeno un Write o un Exit): resta misurato qui e va verificato a mano.");
-                hooks.onLog(chunk, "misura incompleta ma il testo e' una transazione: resta autonomo (caso B), verificare.");
-                incompleteAlone = false;
-            }
-            if (incompleteAlone) {
-                o.role = Role.FRAGMENT;
-                o.functionalProcesses.clear();
-                o.notes.add("Frammento incluso (Caso A): misurato da solo non e' un processo funzionale valido (serve un Entry e almeno un Write o "
-                        + "un Exit), ed e' incluso da " + includers + ". I suoi passi sono quindi contati negli use case che lo includono.");
-                hooks.onLog(chunk, "non autonomo: diventa frammento di " + includers + ".");
+                if (fp != null) {
+                    finishProcess(o, fp);
+                    o.functionalProcesses.add(fp);
+                }
             }
             outcomes.put(id, o);
             return o;
         } finally {
             visiting.remove(id);
         }
+    }
+
+    /** Il corpo misurato dello use case {@code id} (misurandolo se serve), o null. */
+    private FunctionalProcess bodyOf(String id) throws InterruptedException {
+        FunctionalProcess b = bodies.get(id);
+        if (b != null) return b;
+        Outcome o = outcomes.get(id);
+        if (o != null && o.seeded && o.role != Role.ABSTRACT) {
+            outcomes.remove(id);                     // seminato dalla Rimisura: il corpo serve a un chiamante, si misura ora
+            o = null;
+        }
+        if (o == null && !visiting.contains(id)) o = measure(id);
+        return o == null ? null : o.body;
+    }
+
+    /** Id (normalizzati) degli use case che {@code chunk} include. */
+    private Set<String> includedNormalizedIds(UseCaseChunk chunk) {
+        Set<String> out = new LinkedHashSet<>();
+        for (String ref : chunk.includedIds) {
+            out.add(ScenarioExpander.normalizeId(ref));
+            UseCaseChunk c = resolve(ref);
+            if (c != null) out.add(ScenarioExpander.normalizeId(c.id));
+        }
+        return out;
+    }
+
+    /** Inserisce nel corpo i corpi (gia' misurati) degli use case richiamati dalle sue righe di include. */
+    private IncludedMovements.Report insertIncluded(final UseCaseChunk chunk, FunctionalProcess body, List<String> notes) throws InterruptedException {
+        final Map<String, FunctionalProcess> resolved = new HashMap<>();
+        for (SubProcess sp : body.subProcesses) {
+            String target = UseCaseChunk.includeTargetOf(sp.description);
+            if (target == null || resolved.containsKey(target)) continue;
+            UseCaseChunk inc = resolve(target);
+            FunctionalProcess b = null;
+            if (inc != null && !inc.id.equals(chunk.id) && !visiting.contains(inc.id)) b = bodyOf(inc.id);
+            else if (inc != null) b = bodies.get(inc.id);     // ospite di uno scenario di sezione: il suo corpo e' gia' pronto
+            resolved.put(target, b);
+        }
+        return IncludedMovements.insert(body, resolved::get, ref -> {
+            UseCaseChunk c = resolve(ref);
+            return c == null ? ref : c.id;
+        }, notes);
+    }
+
+    /** Registra nello scenario (e quindi nel modello, {@code UseCase.inlinedFragmentIds}) gli use case i cui movimenti sono stati inseriti. */
+    private static void recordInserted(ScenarioExpander.Expanded exp, IncludedMovements.Report rep) {
+        if (exp == null || rep == null) return;
+        for (String id : rep.insertedIds) if (!exp.inlinedFragmentIds.contains(id)) exp.inlinedFragmentIds.add(id);
+    }
+
+    /** v8.0 (G-4) - Lo scenario della sezione come processo funzionale: passi propri misurati, corpi degli inclusi inseriti. */
+    private FunctionalProcess measureSection(Outcome host, UseCaseChunk.SectionScenario sec) throws InterruptedException {
+        UseCaseChunk sc = sec.chunk;
+        ScenarioExpander.Expanded exp = ScenarioExpander.of(sc.stepRows());
+        host.notes.addAll(ScenarioExpander.rewriteExecuteReferences(exp));
+        host.notes.addAll(ScenarioExpander.rewriteIncludedReferences(exp, includedNormalizedIds(sc)));
+        for (String ref : sc.includedIds) {
+            UseCaseChunk inc = resolve(ref);
+            if (inc != null && !visiting.contains(inc.id)) bodyOf(inc.id);
+        }
+        Outcome tmp = new Outcome(sc);
+        tmp.expanded = exp;
+        FunctionalProcess fp;
+        try {
+            fp = measureRows(tmp, sc, exp);
+        } catch (IOException e) {
+            host.notes.add("Scenario della sezione [" + sc.id + "] " + sc.name + " non misurato (" + e.getMessage() + "): resta il processo dei passi propri.");
+            hooks.onLog(host.chunk, "scenario della sezione " + sc.id + " non misurato: " + e.getMessage());
+            return IncludedMovements.copy(host.body);
+        }
+        host.sentences += tmp.sentences;
+        host.failedSentences += tmp.failedSentences;
+        host.notes.addAll(tmp.notes);
+        recordInserted(host.expanded, insertIncluded(sc, fp, host.notes));
+        fp.fpName = sc.name;
+        host.notes.add("Processo funzionale \"" + sc.name + "\": e' lo scenario della sezione [" + sc.id + "]" + (sec.declaredId == null ? ""
+                : " (la sua tabella porta l'id " + sec.declaredId + ")") + ", misurato come un'unica unita' con gli use case inclusi espansi ([CosMet] "
+                + "par. 4.3). E' mostrato qui perche' questo e' lo use case del package associato all'attore da cui il flusso parte (R15). Agli altri "
+                + "chiamanti di questo use case si inseriscono solo i movimenti dei suoi passi propri.");
+        hooks.onLog(host.chunk, "ospita lo scenario della sezione " + sc.id + " (" + sc.name + "): un FP con gli inclusi espansi.");
+        return fp;
+    }
+
+    /** Correzioni a livello di PROCESSO (dopo l'inserimento degli inclusi): triggering event, Entry mancante, Exit senza sorgente. */
+    private void finishProcess(Outcome o, FunctionalProcess fp) {
+        List<String> notes = new ArrayList<>();
+        Set<String> own = new HashSet<>();              // i passi inseriti o ereditati sono passi di QUESTO processo (unita' unica)
+        for (SubProcess sp : fp.subProcesses) if (sp.inlinedFrom != null) own.add(sp.inlinedFrom);
+        fp.triggeringEvent = triggeringEventOf(fp);
+        CosmicMicroLoop.repairMissingEntry(fp, own, notes);
+        CosmicMicroLoop.dropUnsourcedExits(fp, notes);
+        CosmicMicroLoop.dropExitsToClock(fp, o.chunk.meta.entryCondition, o.chunk.primaryActors, notes);
+        for (String n : notes) {
+            o.notes.add(n);
+            hooks.onLog(o.chunk, n);
+        }
+    }
+
+    /** Triggering event: il primo sotto-processo che non sia un richiamo di use case ne' una Read implicita (senza punto finale). */
+    static String triggeringEventOf(FunctionalProcess fp) {
+        for (SubProcess sp : fp.subProcesses) {
+            String t = sp.description == null ? "" : sp.description.trim();
+            if (t.isEmpty() || UseCaseChunk.includeTargetOf(t) != null || t.startsWith(CosmicMicroLoop.IMPLICIT_READ_PREFIX)) continue;
+            while (t.endsWith(".")) t = t.substring(0, t.length() - 1).trim();
+            return t;
+        }
+        return fp.triggeringEvent;
     }
 
     /** Righe dello scenario nel formato di {@link StepAnalyzer}. */
@@ -342,115 +534,49 @@ public final class UseCaseMeasurer {
                 @Override public String actor() { return r.actor; }
                 @Override public String text() { return r.text; }
                 @Override public boolean main() { return r.main; }
-                @Override public boolean include() { return com.cosmic.vpplugin.document.UseCaseChunk.includeTargetOf(r.text) != null; }
+                @Override public boolean include() { return UseCaseChunk.includeTargetOf(r.text) != null; }
                 @Override public String label() { return r.label; }
             });
         }
         return out;
     }
 
-    /** Id degli use case inclusi autonomi richiamati dallo scenario espanso (righe "Include UC-..."). */
-    private static List<String> includedCaseB(Outcome o) {
-        List<String> out = new ArrayList<>();
-        if (o.expanded == null) return out;
-        for (StepRow r : o.expanded.rows) {
-            String t = com.cosmic.vpplugin.document.UseCaseChunk.includeTargetOf(r.text);
-            if (t != null && !out.contains(t)) out.add(t);
-        }
-        return out;
-    }
-
-    /** v7.4 - true se lo use case richiama use case inclusi autonomi e nessuno dei suoi processi ha un Entry. */
-    static boolean isContainer(Outcome o) {
-        if (includedCaseB(o).isEmpty() || o.functionalProcesses.isEmpty()) return false;
-        for (FunctionalProcess fp : o.functionalProcesses) {
-            for (SubProcess sp : fp.subProcesses) {
-                String dm = sp.dataMovementType == null ? "" : sp.dataMovementType.trim().toUpperCase(Locale.ROOT);
-                if (dm.equals("E") || dm.equals("ENTRY")) return false;
-            }
-        }
-        return true;
-    }
-
-    private static boolean allComplete(List<FunctionalProcess> fps, Set<String> inheritedFromIds) {
-        for (FunctionalProcess fp : fps) if (!FpNormalizer.isComplete(fp, inheritedFromIds)) return false;
-        return true;
-    }
-
     // ======================================================================
-    // Misura di uno use case concreto: segmentazione -> Split -> micro-loop -> normalizzazione
+    // Misura LLM dei passi di uno scenario: UN processo (Split -> micro-loop)
     // ======================================================================
 
-    private void measureConcrete(Outcome o) throws IOException, InterruptedException {
-        final UseCaseChunk chunk = o.chunk;
-        final List<StepRow> rows = o.expanded.rows;
-        final List<List<String>> segmentLines = new ArrayList<>();
-        final List<String> segmentTriggers = new ArrayList<>();
-        if (rows.isEmpty()) {
-            // nessuna riga riconoscibile (testo libero): un solo processo, come prima della v7.0
-            segmentLines.add(new ArrayList<>(chunk.scenarioLines));
-            segmentTriggers.add(null);
-        } else {
-            hooks.onStage(chunk, "Step 1/3: triggering event");
-            FpSegmenter segmenter = new FpSegmenter(llm, observerFor(chunk, ""));
-            for (FpSegmenter.Segment seg : segmenter.segment(chunk.name, rows)) {
-                segmentLines.add(seg.toScenarioLines());
-                segmentTriggers.add(seg.triggeringEvent);
-            }
-        }
-        final int segCount = segmentLines.size();
-        if (segCount > 1) {
-            hooks.onLog(chunk, segCount + " triggering event individuati: " + segCount + " processi funzionali.");
-        }
+    private FunctionalProcess measureRows(Outcome o, UseCaseChunk chunk, ScenarioExpander.Expanded exp) throws IOException, InterruptedException {
+        List<StepRow> rows = exp.rows;
+        List<String> lines = rows.isEmpty() ? new ArrayList<>(chunk.scenarioLines) : FpSegmenter.wholeUseCase(rows).toScenarioLines();
+        hooks.checkCancelled();
+        UseCaseChunk segChunk = chunk.withScenarioLines(lines);
+        List<String> parts = segChunk.toParts(maxChunkChars);
+        if (parts.size() > 1) hooks.onLog(chunk, "scenario lungo: diviso in " + parts.size() + " parti (stesso processo).");
 
-        List<FunctionalProcess> fps = new ArrayList<>();
-        for (int k = 0; k < segCount; k++) {
+        List<FunctionalProcess> partFps = new ArrayList<>();
+        for (int p = 0; p < parts.size(); p++) {
             hooks.checkCancelled();
-            String segSuffix = segCount > 1 ? " [processo " + (k + 1) + "/" + segCount + "]" : "";
-            UseCaseChunk segChunk = chunk.withScenarioLines(segmentLines.get(k));
-            List<String> parts = segChunk.toParts(maxChunkChars);
-            if (parts.size() > 1) hooks.onLog(chunk, "scenario lungo: diviso in " + parts.size() + " parti (stesso processo)" + segSuffix + ".");
-
-            List<FunctionalProcess> partFps = new ArrayList<>();
-            for (int p = 0; p < parts.size(); p++) {
-                hooks.checkCancelled();
-                String suffix = segSuffix + (parts.size() > 1 ? " (parte " + (p + 1) + "/" + parts.size() + ")" : "");
-                hooks.onStage(chunk, "Step 2/3: split" + suffix);
-                String part = trimNewlines(parts.get(p));
-                String[] split = splitter.split(part);
-                if (split[0] == split[1]) hooks.onLog(chunk, "output dello Split vuoto: uso lo scenario originale per lo Step 3.");
-                hooks.onStage(chunk, "Step 3/3: misura" + suffix);
-                CosmicMicroLoop loop = new CosmicMicroLoop(llm, observerFor(chunk, "Step 3/3: misura" + suffix));
-                CosmicMicroLoop.Result r = loop.measure(chunk.name, split[0], split[1]);
-                o.sentences += r.sentences;
-                o.failedSentences += r.failed.size();
-                o.notes.addAll(r.notes);
-                attachOrigins(r, o.expanded);
-                partFps.add(r.functionalProcess);
-            }
-            FunctionalProcess fp = partFps.size() == 1 ? partFps.get(0) : mergeParts(partFps);
-            String trigger = segmentTriggers.get(k);
-            if (trigger != null && !trigger.trim().isEmpty()) fp.triggeringEvent = trigger;
-            fps.add(fp);
+            String suffix = parts.size() > 1 ? " (parte " + (p + 1) + "/" + parts.size() + ")" : "";
+            hooks.onStage(chunk, "Step 1/2: split" + suffix);
+            String part = trimNewlines(parts.get(p));
+            String[] split = splitter.split(part);
+            if (split[0] == split[1]) hooks.onLog(chunk, "output dello Split vuoto: uso lo scenario originale per la misura.");
+            hooks.onStage(chunk, "Step 2/2: misura" + suffix);
+            CosmicMicroLoop loop = new CosmicMicroLoop(llm, observerFor(chunk, "Step 2/2: misura" + suffix)).withKnownActors(chunk.primaryActors)
+                    .withObjectCatalog(objectCatalog);
+            CosmicMicroLoop.Result r = loop.measure(chunk.name, split[0], split[1]);
+            o.sentences += r.sentences;
+            o.failedSentences += r.failed.size();
+            o.notes.addAll(r.notes);
+            attachOrigins(r, exp);
+            partFps.add(r.functionalProcess);
         }
-
-        List<String> mergeNotes = new ArrayList<>();
-        Set<String> inherited = new HashSet<>(o.expanded.inheritedFromIds);
-        List<FunctionalProcess> normalized = FpNormalizer.mergeIncomplete(fps, mergeNotes, inherited);
-        // v7.3 - ultima rete di sicurezza, DOPO la fusione: un processo ancora senza Entry riceve l'Entry solo da un passo dell'utente che
-        // innesca un trattamento di dati di dominio (mai da Cancel/Continue o dall'apertura di una form vuota)
-        for (FunctionalProcess fp : normalized) CosmicMicroLoop.repairMissingEntry(fp, inherited, mergeNotes);
-        // v7.5 - un Exit prima dell'Entry che avvia il processo, senza Read che ne sia la sorgente, mostra dati di un altro processo
-        for (FunctionalProcess fp : normalized) CosmicMicroLoop.dropUnsourcedExits(fp, mergeNotes);
-        for (String n : mergeNotes) {
-            o.notes.add(n);
-            hooks.onLog(chunk, n);
-        }
-        o.functionalProcesses.addAll(normalized);
+        FunctionalProcess fp = partFps.size() == 1 ? partFps.get(0) : mergeParts(partFps);
         o.unusable = o.sentences > 0 && o.failedSentences == o.sentences;
         if (o.failedSentences > 0) {
             hooks.onLog(chunk, o.failedSentences + "/" + o.sentences + " frasi non misurate (evidenziate nella tab Struttura: correggile a mano).");
         }
+        return fp;
     }
 
     private CosmicMicroLoop.Observer observerFor(final UseCaseChunk chunk, final String stage) {
@@ -472,13 +598,12 @@ public final class UseCaseMeasurer {
     }
 
     // ======================================================================
-    // Origine dei passi (frammento incluso / genitore astratto)
+    // Origine dei passi (genitore astratto)
     // ======================================================================
 
     /**
-     * Segna su ogni sotto-processo il frammento o il genitore da cui proviene la frase. Prima per etichetta (le righe generate hanno
-     * etichette univoche come "7.i1" che lo Split di solito conserva); se lo Split ha rinumerato le righe e nessuna etichetta generata
-     * sopravvive, si ricade sul testo (solo frasi abbastanza lunghe da non confondersi con altre).
+     * Segna su ogni sotto-processo il genitore da cui proviene la frase. Prima per etichetta (lo Split di solito la conserva); se lo Split ha
+     * rinumerato le righe e nessuna etichetta generata sopravvive, si ricade sul testo (solo frasi abbastanza lunghe da non confondersi).
      */
     static void attachOrigins(CosmicMicroLoop.Result r, ScenarioExpander.Expanded expanded) {
         if (expanded.origin.isEmpty()) return;

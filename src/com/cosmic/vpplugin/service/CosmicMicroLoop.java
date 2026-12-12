@@ -144,9 +144,27 @@ public final class CosmicMicroLoop {
     private final Observer observer;
     private final String systemPrompt = CosmicPrompts.systemMicroMeasure();
 
+    /** v8.0 (P-7.5.6) - Celle "attore" note (attori dichiarati dello use case): servono a separarle dal testo del passo. */
+    private final java.util.Set<String> knownActorCells = new java.util.LinkedHashSet<>();
+
     public CosmicMicroLoop(LlmCall llm, Observer observer) {
         this.llm = llm;
         this.observer = observer;
+    }
+
+    /** v8.0 (P-7.5.7) - Catalogo degli oggetti di interesse del documento (archivi nominati): coerenza dei nomi. */
+    private com.cosmic.vpplugin.document.ObjectCatalog objectCatalog;
+
+    /** v8.0 (P-7.5.7) - Oggetti di interesse del documento: i nomi degli OOI vengono ricondotti al catalogo (nessuna deduplica). */
+    public CosmicMicroLoop withObjectCatalog(com.cosmic.vpplugin.document.ObjectCatalog catalog) {
+        this.objectCatalog = catalog;
+        return this;
+    }
+
+    /** v8.0 - Attori dichiarati dello use case (nomi del catalogo), da riconoscere come cella iniziale di una riga dello Split. */
+    public CosmicMicroLoop withKnownActors(java.util.Collection<String> actors) {
+        if (actors != null) for (String a : actors) if (a != null && !a.trim().isEmpty()) knownActorCells.add(a.trim());
+        return this;
     }
 
     // ======================================================================
@@ -166,8 +184,13 @@ public final class CosmicMicroLoop {
     public Result measure(String fpName, String splitText, String originalText) throws IOException, InterruptedException {
         Result result = new Result();
 
-        List<Sentence> sentences = parseSentences(splitText);
         List<Sentence> original = parseSentences(originalText);
+        // v8.0 (P-7.5.6) - le celle "attore" della tabella del documento: se lo Split le incolla al testo con uno spazio, si separano
+        java.util.Set<String> knownCells = new java.util.LinkedHashSet<>();
+        for (Sentence o : original) if (o.actorHint != null) knownCells.add(o.actorHint);
+        knownCells.addAll(knownActorCells);
+        original = parseSentences(originalText, knownCells);
+        List<Sentence> sentences = parseSentences(splitText, knownCells);
         if (sentences.isEmpty() || sentences.size() < original.size()) {
             if (!original.isEmpty()) {
                 result.splitFallback = true;
@@ -179,6 +202,10 @@ public final class CosmicMicroLoop {
         if (sentences.isEmpty()) {
             throw new IOException("nessuna frase individuata nello scenario");
         }
+        // v8.0 (G-2) - le righe "Include UC-X" sono i punti in cui si inseriscono i movimenti degli inclusi: se lo Split le ha riscritte in prosa
+        // (run v7.5, UC-GES-03.4: "Include UC-GES-03.4.1 (Insertion of the new customer details ...)" -> "The system inserts the new customer
+        // details ..."), si ripristinano dal testo originale, cosi' non vengono misurate due volte e il punto di include non si perde
+        sentences = restoreIncludeRows(sentences, original, result.notes);
 
         final int total = sentences.size();
         result.sentences = total;
@@ -194,9 +221,8 @@ public final class CosmicMicroLoop {
             observer.onSentence(s.index, total, s.text);
 
             if (s.isInclude()) {
-                // v7.0 - Caso B (use case incluso autonomo): e' un processo funzionale a se', gia' misurato nel suo use case. Qui non
-                // si conta di nuovo: nessuna chiamata LLM e nessun data movement (il caso A, frammento non autonomo, e' invece stato
-                // SOSTITUITO dai suoi passi PRIMA di arrivare qui).
+                // v8.0 - riga di include: nessuna chiamata LLM e nessun data movement PROPRIO. Lo use case incluso e' misurato una sola volta
+                // e i suoi movimenti vengono inseriti dopo questa riga ({@link IncludedMovements}).
                 SubProcess inc = new SubProcess();
                 inc.step = s.index;
                 inc.description = s.text;
@@ -268,7 +294,7 @@ public final class CosmicMicroLoop {
         }
 
         result.functionalProcess.triggeringEvent = triggeringEventOf(sentences.get(0));
-        sanitizeDomainNames(result, hints, sentences);
+        sanitizeDomainNames(result, hints, sentences, objectCatalog);
         if (IMPLICIT_READ_FOR_PRINT_OR_CALC) addImplicitReads(result, sentences);
         return result;
     }
@@ -281,8 +307,13 @@ public final class CosmicMicroLoop {
      * v7.2 - Per le frasi che STAMPANO o CALCOLANO (UC "Print total bill") la sorgente dei dati e' l'archivio: se nel processo non c'e'
      * gia' una Read dello stesso oggetto, si inserisce una Read IMPLICITA prima dell'Exit. Disattivabile: e' una scelta di misura
      * (la frase dice "usando le informazioni gia' presenti sullo schermo"), dichiarata nel sotto-processo e nelle note del risultato.
+     *
+     * <p>v8.0 (P-8.0.1) - DISATTIVATA: il ground truth la smentisce in tutti i casi in cui scattava. FP62 "Print total bill" (3 CFP: Entry,
+     * Exit del conto, messaggio) non conta alcuna Read per "displays the bill using the information already present on the screen"; FP58
+     * "Telephone bill" (8 CFP) conta solo la Read esplicita "looks up the telephone bill". I dati gia' mostrati dal processo non vengono riletti:
+     * la sorgente e' l'Entry/la Read esplicita del processo stesso.</p>
      */
-    static final boolean IMPLICIT_READ_FOR_PRINT_OR_CALC = true;
+    public static final boolean IMPLICIT_READ_FOR_PRINT_OR_CALC = false;
     /** Prefisso della descrizione dei sotto-processi creati dal programma e non da una frase dello scenario. */
     public static final String IMPLICIT_READ_PREFIX = "[Read implicita] ";
 
@@ -556,6 +587,46 @@ public final class CosmicMicroLoop {
         return dropped;
     }
 
+    /** v8.0 (P-7.5.8) - Entry Condition temporale: il processo e' avviato da un orologio ("At 00:00 every day", "every month", "daily"...). */
+    private static final Pattern TIME_TRIGGER = Pattern.compile(
+            "(?i)\\bat\\s+\\d{1,2}[:.]\\d{2}\\b|\\bat\\s+midnight\\b|\\bevery\\s+(?:\\d+\\s+)?(?:minutes?|hours?|days?|nights?|weeks?|months?|years?"
+                    + "|morning|evening|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\\b|\\b(?:daily|nightly|hourly|weekly|monthly|yearly)\\b");
+
+    /** v8.0 (P-7.5.8) - true se l'Entry Condition esprime un istante o una periodicita' (evento temporale). */
+    public static boolean isTimeTriggered(String entryCondition) {
+        return entryCondition != null && TIME_TRIGGER.matcher(entryCondition).find();
+    }
+
+    /**
+     * v8.0 (P-7.5.8) - Un Functional User OROLOGIO genera solo l'evento scatenante e non riceve dati: nessun Exit verso di lui. L'orologio si
+     * riconosce dalla struttura del documento, non dal nome: lo use case e' avviato da un evento temporale (Entry Condition "At 00:00 every
+     * day") e l'orologio e' il suo attore primario. Un Exit verso quell'attore (o senza destinatario, se l'orologio e' l'unico attore) non e'
+     * un data movement. Verificato sul ground truth: FP24 (Blocked rooms check) ha come Entry "Clock tick / Clock" e il passo "No reservations
+     * have been found ... The flow of events ends" senza movimento.
+     *
+     * @return il numero di Exit declassati
+     */
+    public static int dropExitsToClock(FunctionalProcess fp, String entryCondition, List<String> primaryActors, List<String> notes) {
+        if (!isTimeTriggered(entryCondition) || primaryActors == null || primaryActors.isEmpty()) return 0;
+        java.util.Set<String> clocks = new java.util.HashSet<>();
+        for (String a : primaryActors) if (a != null) clocks.add(a.trim().toLowerCase(java.util.Locale.ROOT));
+        int dropped = 0;
+        for (SubProcess sp : fp.subProcesses) {
+            if (!"X".equals(sp.dataMovementType) || sp.unmeasured || sp.manuallyEdited) continue;
+            String clean = FunctionalUserResolver.cleanActor(sp.functionalUser);       // "user", "the actor", "System": nessun destinatario
+            String fu = clean == null ? "" : clean.trim().toLowerCase(java.util.Locale.ROOT);
+            if (!fu.isEmpty() && !clocks.contains(fu)) continue;
+            notes.add("Passo " + sp.step + " (" + abbreviate(sp.description == null ? "" : sp.description, 60) + "): nessun data movement, "
+                    + "l'Exit sarebbe diretto all'orologio (" + primaryActors + "), che genera solo l'evento scatenante e non riceve dati.");
+            sp.dataMovementType = null;
+            sp.dataGroup = null;
+            sp.objectOfInterest = null;
+            sp.functionalUser = null;
+            dropped++;
+        }
+        return dropped;
+    }
+
     /** Complemento che IDENTIFICA l'elemento su cui il click lavora: "for the given reservation ID", "regarding the given reservation". */
     private static final Pattern ITEM_COMPLEMENT = Pattern.compile(
             "(?i)\\b(?:for|regarding|relating\\s+to|related\\s+to|concerning|about)\\s+(?:the\\s+|a\\s+|an\\s+)?"
@@ -621,6 +692,10 @@ public final class CosmicMicroLoop {
      * Ogni correzione e' annotata nelle note del risultato.
      */
     static void sanitizeDomainNames(Result result, List<Hint> hints, List<Sentence> sentences) {
+        sanitizeDomainNames(result, hints, sentences, null);
+    }
+
+    static void sanitizeDomainNames(Result result, List<Hint> hints, List<Sentence> sentences, com.cosmic.vpplugin.document.ObjectCatalog catalog) {
         List<SubProcess> subs = result.functionalProcess.subProcesses;
         for (int i = 0; i < subs.size(); i++) {
             SubProcess sp = subs.get(i);
@@ -670,6 +745,14 @@ public final class CosmicMicroLoop {
             if (!blank(dg)) {
                 String d2 = withoutStorageMedium(dg, false);
                 if (d2 != null) dg = d2;
+            }
+            // v8.0 (P-7.5.7) - oggetto di interesse dal catalogo del documento: una Read/Write su un archivio nominato nella frase ("in the
+            // Booked rooms file") riguarda quell'oggetto; ogni altro nome che coincide con un oggetto del catalogo (maiuscole, plurali, "file"
+            // a parte) prende la sua grafia canonica. Solo coerenza dei nomi: nessuna deduplica per oggetto (G-5).
+            if (catalog != null && !catalog.isEmpty()) {
+                String named = ("R".equals(type) || "W".equals(type)) ? catalog.archiveIn(text) : null;
+                String canon = named != null ? named : catalog.canonical(ooi);
+                if (canon != null) ooi = canon;
             }
             // v7.5 - SEARCH CRITERIA: l'Entry di una richiesta di ricerca trasporta i criteri, mai i risultati
             if ("E".equals(type) && ooi != null && isSearchRequestWithoutCriteria(text, dg)) {
@@ -892,6 +975,18 @@ public final class CosmicMicroLoop {
      * di continuazione (frase spezzata su piu' righe), "###", intestazioni di sezione.
      */
     static List<Sentence> parseSentences(String text) {
+        return parseSentences(text, Collections.<String>emptySet());
+    }
+
+    /**
+     * v8.0 (P-7.5.6) - Come {@link #parseSentences(String)}, ma se una riga non ha la colonna dell'attore separata da TAB e il testo INIZIA con
+     * una cella attore nota (una cella del documento come "System" o "Hotel Manager, Operator", o una lista di attori noti separati da
+     * virgole), seguita da spazio e da una nuova frase con l'iniziale maiuscola, la cella diventa l'attore della riga. Lo Split del run v7.5
+     * restituiva "9.\tSystem The system shows ..." e "Hotel Manager, Operator The user optionally fills ...": l'attore finiva nel testo del
+     * passo (31 righe del CSV) e il suggerimento utente/sistema di {@link StepAnalyzer} si basava solo sul testo. Il riconoscimento usa
+     * solo gli attori dichiarati, mai la forma delle parole.
+     */
+    static List<Sentence> parseSentences(String text, java.util.Collection<String> knownCells) {
         if (text == null) return Collections.emptyList();
         String cleaned = stripFences(text).replaceFirst("(?is)^\\s*split\\s*:\\s*", "");
 
@@ -919,6 +1014,13 @@ public final class CosmicMicroLoop {
                     String actorCell = rest.substring(0, lastTab).trim();
                     actor = actorCell.isEmpty() ? null : actorCell;
                 }
+                if (actor == null) {
+                    String[] split = splitLeadingActor(sentence, knownCells);
+                    if (split != null) {
+                        actor = split[0];
+                        sentence = split[1];
+                    }
+                }
                 if (!sentence.isEmpty()) rows.add(new String[]{section, actor, sentence, row.group(1)});
                 continue;
             }
@@ -944,6 +1046,144 @@ public final class CosmicMicroLoop {
         int i = 1;
         for (String[] r : rows) out.add(new Sentence(i++, r[2], r[1], r[0], r[3]));
         return out;
+    }
+
+    /**
+     * v8.0 (G-2) - Ripristina nelle frasi dello Split le righe "Include UC-X" dello scenario originale che lo Split ha perso o riscritto. Per ogni
+     * riga di include originale senza una riga di include con lo stesso id nello Split: se una frase dello Split ha lo stesso contenuto (Dice
+     * sulle parole significative &gt;= {@value #INCLUDE_MATCH}) e' la riga riscritta e torna riga di include; altrimenti la riga di include si
+     * inserisce dopo la frase dello Split piu' simile alla riga originale che la precede (in testa se e' la prima). E' la riconciliazione di una
+     * trasformazione dell'LLM con il suo testo di partenza, non una regola sul dominio.
+     */
+    static List<Sentence> restoreIncludeRows(List<Sentence> split, List<Sentence> original, List<String> notes) {
+        if (split == original) return split;
+        List<Sentence> out = new ArrayList<>(split);
+        boolean changed = false;
+        for (int oi = 0; oi < original.size(); oi++) {
+            Sentence inc = original.get(oi);
+            String target = com.cosmic.vpplugin.document.UseCaseChunk.includeTargetOf(inc.text);
+            if (target == null) continue;
+            boolean present = false;
+            for (Sentence x : out) {
+                String t = com.cosmic.vpplugin.document.UseCaseChunk.includeTargetOf(x.text);
+                if (t != null && ScenarioExpander.normalizeId(t).equals(ScenarioExpander.normalizeId(target))) present = true;
+            }
+            if (present) continue;
+            int best = -1;
+            double bestScore = 0;
+            for (int i = 0; i < out.size(); i++) {
+                if (out.get(i).isInclude()) continue;
+                double d = dice(words(includeDescription(inc.text)), words(out.get(i).text));
+                // la frase deve somigliare alla riga di include PIU' che a qualunque riga propria dell'originale (altrimenti e' un passo proprio)
+                boolean ownBetter = false;
+                for (Sentence o : original) {
+                    if (o.isInclude()) continue;
+                    if (dice(words(o.text), words(out.get(i).text)) >= d) { ownBetter = true; break; }
+                }
+                if (!ownBetter && d > bestScore) { bestScore = d; best = i; }
+            }
+            Sentence restored;
+            if (best >= 0 && bestScore >= INCLUDE_MATCH) {
+                Sentence old = out.get(best);
+                restored = new Sentence(old.index, inc.text, inc.actorHint != null ? inc.actorHint : old.actorHint, old.section, old.label);
+                out.set(best, restored);
+                notes.add("Lo Split aveva riscritto la riga di include di [" + target + "] (\"" + abbreviate(old.text, 60) + "\"): ripristinata, "
+                        + "vi si inseriscono i movimenti dell'incluso (nessuna misura propria).");
+            } else {
+                int after = -1;
+                if (oi > 0) {
+                    double s2 = 0;
+                    for (int i = 0; i < out.size(); i++) {
+                        double d = dice(words(original.get(oi - 1).text), words(out.get(i).text));
+                        if (d > s2) { s2 = d; after = i; }
+                    }
+                }
+                restored = new Sentence(0, inc.text, inc.actorHint, inc.section, inc.label);
+                out.add(after + 1, restored);
+                notes.add("Lo Split aveva perso la riga di include di [" + target + "]: reinserita dopo la frase corrispondente del testo originale.");
+            }
+            changed = true;
+        }
+        if (!changed) return split;
+        List<Sentence> renumbered = new ArrayList<>(out.size());
+        int i = 1;
+        for (Sentence x : out) renumbered.add(new Sentence(i++, x.text, x.actorHint, x.section, x.label));
+        return renumbered;
+    }
+
+    /** Soglia di somiglianza fra una riga di include e la sua riscrittura nello Split. */
+    static final double INCLUDE_MATCH = 0.5;
+
+    /** Il contenuto di una riga di include: il testo fra parentesi (o quello dopo l'id). */
+    private static String includeDescription(String includeRow) {
+        String t = com.cosmic.vpplugin.document.UseCaseChunk.normalizeDashes(includeRow);
+        int open = t.indexOf('(');
+        int close = t.lastIndexOf(')');
+        if (open >= 0 && close > open) return t.substring(open + 1, close);
+        return t.replaceFirst("(?i)^\\s*include[sd]?\\s+(?:the\\s+)?(?:use\\s+case\\s+)?UC[-_]?[A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)*[.]?", "");
+    }
+
+    private static final java.util.Set<String> DICE_STOP = new java.util.HashSet<>(java.util.Arrays.asList(
+            "the", "a", "an", "of", "to", "in", "on", "for", "and", "or", "by", "with", "his", "her", "its", "their", "is", "are", "be",
+            "system", "user", "actor", "that", "this", "from", "into", "at", "as"));
+
+    private static java.util.Set<String> words(String s) {
+        java.util.Set<String> out = new java.util.HashSet<>();
+        if (s == null) return out;
+        for (String w : s.toLowerCase(java.util.Locale.ROOT).replaceAll("[^a-z0-9]+", " ").trim().split(" ")) {
+            if (w.length() < 2 || DICE_STOP.contains(w)) continue;
+            String st = w.length() > 4 && w.endsWith("ion") ? w.substring(0, w.length() - 3)
+                    : w.length() > 3 && w.endsWith("s") && !w.endsWith("ss") ? w.substring(0, w.length() - 1) : w;
+            if (st.length() > 5 && st.endsWith("e")) st = st.substring(0, st.length() - 1);
+            out.add(st);
+        }
+        return out;
+    }
+
+    private static double dice(java.util.Set<String> a, java.util.Set<String> b) {
+        if (a.isEmpty() || b.isEmpty()) return 0;
+        int inter = 0;
+        for (String x : a) if (b.contains(x)) inter++;
+        return 2.0 * inter / (a.size() + b.size());
+    }
+
+    /**
+     * v8.0 (P-7.5.6) - {cella attore, frase} se {@code sentence} inizia con una cella attore nota seguita da spazio e da una frase che comincia
+     * con la maiuscola; null altrimenti. Una cella e' nota se coincide (maiuscole a parte) con una cella del documento, oppure se e' una lista
+     * di nomi noti separati da virgola / "and" / "or".
+     */
+    static String[] splitLeadingActor(String sentence, java.util.Collection<String> knownCells) {
+        if (sentence == null || knownCells == null || knownCells.isEmpty()) return null;
+        java.util.Set<String> names = new java.util.HashSet<>();
+        for (String c : knownCells) {
+            if (c == null) continue;
+            names.add(c.trim().toLowerCase(java.util.Locale.ROOT));
+            for (String part : c.split("\\s*(?:,|\\band\\b|\\bor\\b)\\s*")) {
+                if (!part.trim().isEmpty()) names.add(part.trim().toLowerCase(java.util.Locale.ROOT));
+            }
+        }
+        String best = null;
+        String[] words = sentence.trim().split(" ");
+        StringBuilder prefix = new StringBuilder();
+        for (int k = 0; k < words.length - 1 && k < 8; k++) {
+            prefix.append(k == 0 ? "" : " ").append(words[k]);
+            String cell = prefix.toString().replaceAll("[,]+$", "").trim();
+            String next = words[k + 1];
+            if (next.isEmpty() || !Character.isUpperCase(next.charAt(0))) continue;
+            if (isKnownCell(cell, names)) best = cell;
+        }
+        if (best == null) return null;
+        String rest = sentence.trim().substring(best.length()).replaceFirst("^[,\\s]+", "").trim();
+        return rest.isEmpty() ? null : new String[]{best, rest};
+    }
+
+    private static boolean isKnownCell(String cell, java.util.Set<String> names) {
+        String low = cell.toLowerCase(java.util.Locale.ROOT);
+        if (names.contains(low)) return true;
+        String[] parts = low.split("\\s*(?:,|\\band\\b|\\bor\\b)\\s*");
+        if (parts.length < 2) return false;
+        for (String p : parts) if (p.isEmpty() || !names.contains(p)) return false;
+        return true;
     }
 
     // ======================================================================

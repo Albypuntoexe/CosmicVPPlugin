@@ -1,5 +1,6 @@
 package com.cosmic.vpplugin.generator;
 
+import com.cosmic.vpplugin.calculator.CosmicCalculator;
 import com.cosmic.vpplugin.calculator.CosmicCalculator.CosmicReport;
 import com.cosmic.vpplugin.calculator.CosmicCalculator.UseCaseReport;
 import com.cosmic.vpplugin.model.CosmicJsonModel;
@@ -9,14 +10,38 @@ import com.vp.plugin.ApplicationManager;
 import com.vp.plugin.model.IModelElement;
 import com.vp.plugin.model.IProject;
 import com.vp.plugin.model.IStereotype;
+import com.vp.plugin.model.ITaggedValue;
+import com.vp.plugin.model.ITaggedValueContainer;
 import com.vp.plugin.model.IUseCase;
+import com.vp.plugin.model.factory.IModelElementFactory;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
 
+/**
+ * Feedback visivo della misura sugli use case di Visual Paradigm.
+ *
+ * <h3>v8.0 (P-7.5.12, opzione B)</h3>
+ * In UML uno stereotipo CLASSIFICA un elemento, mentre i valori misurati vanno nei TAGGED VALUE. Fino alla v7.5 il plugin scriveva lo stereotipo
+ * {@code <<CFP:N>>}: uno stereotipo diverso per ogni valore (CFP:2 ... CFP:18), nato nel luglio 2026 da una confusione fra stereotipo e tagged
+ * value e mai chiesto dal professore. I paper del gruppo del professore usano gli stereotipi solo per classificare ({@code <<entry>>},
+ * {@code <<datastore>>}...). Ora:
+ * <ul>
+ *   <li>un solo stereotipo di classificazione {@value #CLASSIFIER_STEREOTYPE} sugli use case misurati;</li>
+ *   <li>i tagged value {@code cfp}, {@code E}, {@code X}, {@code R}, {@code W} con i valori della misura, mostrati sulla forma (master view);</li>
+ *   <li>{@code <<Violation>>} resta uno stereotipo (classifica lo use case come non conforme);</li>
+ *   <li>nessun valore sugli elementi non misurabili (astratti, raggiungibili solo tramite include);</li>
+ *   <li>idempotenza: i vecchi stereotipi {@code CFP:n} vengono tolti dagli use case e cancellati dal modello.</li>
+ * </ul>
+ */
 public final class VisualFeedbackApplier {
 
-    private static final String CFP_STEREOTYPE_PREFIX = "CFP:";
+    /** Stereotipo di classificazione degli use case misurati (v8.0). */
+    public static final String CLASSIFIER_STEREOTYPE = DiagramPlanner.MEASURE_STEREOTYPE;
+    /** Tagged value della misura, nell'ordine in cui compaiono sulla forma. */
+    public static final String[] MEASURE_TAGS = DiagramPlanner.MEASURE_TAGS;
+    /** Prefisso degli stereotipi con il valore dentro delle versioni fino alla v7.5 (da eliminare). */
+    private static final String LEGACY_CFP_STEREOTYPE_PREFIX = "CFP:";
     private static final String VIOLATION_STEREOTYPE_PREFIX = "Violation";
 
     private VisualFeedbackApplier() { }
@@ -65,8 +90,7 @@ public final class VisualFeedbackApplier {
             // quando non c'e' un report), cosi' un vecchio <<CFP:0>> / <<Violation>> lasciato da una versione precedente sparisce.
             clearMeasurementStereotypes(ucModel);
         } else {
-            int cfp = (cfpReport != null) ? cfpReport.totalCfp : 0;
-            applyCfpStereotype(ucModel, cfp);                       // scrive solo cfp > 0; altrimenti toglie ogni <<CFP:..>>
+            applyMeasure(ucModel, cfpReport);                       // v8.0: <<COSMIC FP>> + tagged value solo se cfp > 0
             applyViolationStereotype(ucModel, ucDto.violation);
         }
         syncDescription(ucModel, ucDto);
@@ -89,9 +113,18 @@ public final class VisualFeedbackApplier {
             if (stereotypes != null) {
                 for (IStereotype st : stereotypes) {
                     String n = st == null ? null : st.getName();
-                    if (n != null && (n.startsWith(CFP_STEREOTYPE_PREFIX) || n.startsWith(VIOLATION_STEREOTYPE_PREFIX)) && st.getId() != null) {
+                    if (n != null && (n.equals(CLASSIFIER_STEREOTYPE) || n.startsWith(LEGACY_CFP_STEREOTYPE_PREFIX)
+                            || n.startsWith(VIOLATION_STEREOTYPE_PREFIX)) && st.getId() != null) {
                         ids.add(st.getId());
                     }
+                }
+            }
+            java.util.List<String> tagIds = new java.util.ArrayList<>();
+            ITaggedValueContainer tags = ucModel.getTaggedValues();
+            if (tags != null) {
+                for (String name : MEASURE_TAGS) {
+                    ITaggedValue tv = tags.getTaggedValueByName(name);
+                    if (tv != null && tv.getId() != null) tagIds.add(tv.getId());
                 }
             }
             com.vp.plugin.diagram.IDiagramElement[] views = ucModel.getDiagramElements();
@@ -102,8 +135,18 @@ public final class VisualFeedbackApplier {
                 if (!(view instanceof com.vp.plugin.diagram.IShapeUIModel)) {
                     continue;
                 }
-                ((com.vp.plugin.diagram.IShapeUIModel) view).setHiddenStereotypeIds(
-                        view.isMasterView() ? new String[0] : ids.toArray(new String[0]));
+                com.vp.plugin.diagram.IShapeUIModel shape = (com.vp.plugin.diagram.IShapeUIModel) view;
+                shape.setHiddenStereotypeIds(view.isMasterView() ? new String[0] : ids.toArray(new String[0]));
+                // v8.0 - i tagged value della misura si leggono solo sulla master view (stessa regola degli stereotipi)
+                try {
+                    shape.setShowTaggedValues(com.vp.plugin.diagram.IShapeUIModel.SHOW_TAGGED_VALUES_CUSTOMIZED);
+                    shape.setHiddenTaggedValueIds(view.isMasterView() ? new String[0] : tagIds.toArray(new String[0]));
+                    if (view.isMasterView() && !tagIds.isEmpty() && view.getDiagramUIModel() != null) {
+                        view.getDiagramUIModel().setShowTaggedValues(true);
+                    }
+                } catch (Exception tvEx) {
+                    System.out.println("[COSMIC AI][visual] Impossibile impostare la visibilita' dei tagged value: " + tvEx);
+                }
             }
         } catch (Exception ex) {
             System.out.println("[COSMIC AI][visual] Impossibile nascondere le etichette di misura sulle viste ausiliarie: " + ex);
@@ -120,22 +163,99 @@ public final class VisualFeedbackApplier {
             return;
         }
         try {
-            removeStereotypesWithPrefix(ucModel, CFP_STEREOTYPE_PREFIX);
+            removeStereotypesWithPrefix(ucModel, LEGACY_CFP_STEREOTYPE_PREFIX);
+            removeStereotypesWithPrefix(ucModel, CLASSIFIER_STEREOTYPE);
             removeStereotypesWithPrefix(ucModel, VIOLATION_STEREOTYPE_PREFIX);
+            removeMeasureTags(ucModel);
         } catch (Exception ex) {
             System.out.println("[COSMIC AI][visual] Impossibile ripulire le etichette di misura: " + ex);
         }
     }
 
-    private static void applyCfpStereotype(IUseCase ucModel, int cfp) {
+    /** I valori dei tagged value per un report: {cfp, E, X, R, W} sommati sui processi funzionali dello use case. */
+    public static int[] measureValues(UseCaseReport r) {
+        int[] v = new int[5];
+        if (r == null) return v;
+        v[0] = r.totalCfp;
+        for (CosmicCalculator.FunctionalProcessReport f : r.functionalProcesses) {
+            v[1] += f.entryCount;
+            v[2] += f.exitCount;
+            v[3] += f.readCount;
+            v[4] += f.writeCount;
+        }
+        return v;
+    }
+
+    /** v8.0 - {@code <<COSMIC FP>>} + tagged value cfp/E/X/R/W se cfp &gt; 0; altrimenti nessuna etichetta e nessun valore. */
+    private static void applyMeasure(IUseCase ucModel, UseCaseReport report) {
         try {
-            removeStereotypesWithPrefix(ucModel, CFP_STEREOTYPE_PREFIX);
-            if (cfp > 0) {                                           // mai <<CFP:0>>: senza CFP non si scrive alcuna etichetta
-                ucModel.addStereotype(CFP_STEREOTYPE_PREFIX + cfp);
+            removeStereotypesWithPrefix(ucModel, LEGACY_CFP_STEREOTYPE_PREFIX);
+            int[] v = measureValues(report);
+            if (v[0] <= 0) {                                         // mai "0 CFP": senza CFP non si scrive nulla
+                removeStereotypesWithPrefix(ucModel, CLASSIFIER_STEREOTYPE);
+                removeMeasureTags(ucModel);
+                return;
+            }
+            if (!hasStereotype(ucModel, CLASSIFIER_STEREOTYPE)) ucModel.addStereotype(CLASSIFIER_STEREOTYPE);
+            ITaggedValueContainer tags = ucModel.getTaggedValues();
+            if (tags == null) {
+                tags = IModelElementFactory.instance().createTaggedValueContainer();
+                ucModel.setTaggedValues(tags);
+            }
+            for (int i = 0; i < MEASURE_TAGS.length; i++) {
+                ITaggedValue tv = tags.getTaggedValueByName(MEASURE_TAGS[i]);
+                if (tv == null) {
+                    tv = tags.createTaggedValue();
+                    tv.setName(MEASURE_TAGS[i]);
+                    tv.setType(ITaggedValue.TYPE_INTEGER);
+                }
+                tv.setValue(v[i]);
             }
         } catch (Exception ex) {
-            System.out.println("[COSMIC AI][visual] Impossibile applicare l'etichetta CFP: " + ex);
+            System.out.println("[COSMIC AI][visual] Impossibile applicare la misura (stereotipo/tagged value): " + ex);
         }
+    }
+
+    private static void removeMeasureTags(IModelElement element) {
+        ITaggedValueContainer tags = element.getTaggedValues();
+        if (tags == null) return;
+        for (String name : MEASURE_TAGS) {
+            ITaggedValue tv = tags.getTaggedValueByName(name);
+            if (tv != null) tags.removeTaggedValue(tv);
+        }
+    }
+
+    private static boolean hasStereotype(IModelElement element, String name) {
+        IStereotype[] existing = element.toStereotypeModelArray();
+        if (existing == null) return false;
+        for (IStereotype st : existing) if (st != null && name.equals(st.getName())) return true;
+        return false;
+    }
+
+    /**
+     * v8.0 (P-7.5.12) - Idempotenza: cancella dal MODELLO gli stereotipi {@code CFP:n} creati fino alla v7.5 (uno per valore) e non piu' applicati
+     * ad alcun elemento. Va chiamato a fine analisi, dopo che tutti gli use case sono stati aggiornati.
+     *
+     * @return quanti stereotipi sono stati cancellati
+     */
+    public static int purgeLegacyCfpStereotypes() {
+        IProject project = ApplicationManager.instance().getProjectManager().getProject();
+        if (project == null) return 0;
+        int deleted = 0;
+        try {
+            IModelElement[] all = project.toAllLevelModelElementArray(IModelElementFactory.MODEL_TYPE_STEREOTYPE);
+            if (all == null) return 0;
+            for (IModelElement e : all) {
+                String n = e == null ? null : e.getName();
+                if (n != null && n.matches("CFP:\\s*\\d+")) {
+                    e.delete();
+                    deleted++;
+                }
+            }
+        } catch (Exception ex) {
+            System.out.println("[COSMIC AI][visual] Impossibile cancellare i vecchi stereotipi CFP:n: " + ex);
+        }
+        return deleted;
     }
 
     private static void applyViolationStereotype(IUseCase ucModel, String violationMessage) {

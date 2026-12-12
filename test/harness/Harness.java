@@ -124,7 +124,7 @@ public class Harness {
             @Override public void onLog(UseCaseChunk c, String m) { }
             @Override public void checkCancelled() { }
         };
-        UseCaseMeasurer measurer = new UseCaseMeasurer(cr.chunks, Harness::sloppyLlm, part -> new String[]{part, part}, hooks, 1_000_000);
+        UseCaseMeasurer measurer = new UseCaseMeasurer(cr.chunks, cr.sectionScenarios, Harness::sloppyLlm, part -> new String[]{part, part}, hooks, 1_000_000);
         int ucs = 0, measuredUc = 0, fps = 0, cfp = 0, genericFu = 0, nullFu = 0, widgetDg = 0, controlEntries = 0, fpNoEntry = 0, msgOnly = 0;
         Map<String, Integer> fpPerUc = new LinkedHashMap<>();
         PrintWriter detail = new PrintWriter(new File(args[1]), "UTF-8");

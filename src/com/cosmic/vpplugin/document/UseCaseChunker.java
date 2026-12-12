@@ -120,18 +120,26 @@ public final class UseCaseChunker {
         public final List<SectionInfo> sections;
         /** v7.1 - Attori del documento: nomi canonici e gerarchia di specializzazione (mai null). */
         public final ActorCatalog actors;
+        /**
+         * v8.0 (G-4) - Scenari PROPRI delle sezioni (package) che hanno una tabella con uno scenario ("F-PRE-00: Book a room"): non sono use
+         * case (non compaiono in {@link #chunks} e non diventano ovali), ma si misurano come processo funzionale con gli inclusi espansi.
+         */
+        public final List<UseCaseChunk.SectionScenario> sectionScenarios;
 
         ChunkingResult(List<UseCaseChunk> chunks, String strategy, List<String> warnings) {
-            this(chunks, strategy, warnings, Collections.<SectionInfo>emptyList(), new ActorCatalog());
+            this(chunks, strategy, warnings, Collections.<SectionInfo>emptyList(), new ActorCatalog(),
+                    Collections.<UseCaseChunk.SectionScenario>emptyList());
         }
 
         ChunkingResult(List<UseCaseChunk> chunks, String strategy, List<String> warnings,
-                       List<SectionInfo> sections, ActorCatalog actors) {
+                       List<SectionInfo> sections, ActorCatalog actors, List<UseCaseChunk.SectionScenario> sectionScenarios) {
             this.chunks = Collections.unmodifiableList(chunks);
             this.strategy = strategy;
             this.warnings = Collections.unmodifiableList(warnings);
             this.sections = Collections.unmodifiableList(sections);
             this.actors = actors == null ? new ActorCatalog() : actors;
+            this.sectionScenarios = Collections.unmodifiableList(new ArrayList<>(sectionScenarios == null
+                    ? Collections.<UseCaseChunk.SectionScenario>emptyList() : sectionScenarios));
         }
     }
 
@@ -223,7 +231,46 @@ public final class UseCaseChunker {
             warnings.add(withoutArea + " use case senza area funzionale riconosciuta: finiscono nell'area '"
                     + com.cosmic.vpplugin.model.CosmicJsonModel.DEFAULT_AREA_NAME + "'.");
         }
-        return new ChunkingResult(chunks, strategy, warnings, structure.sections, catalog);
+        return new ChunkingResult(chunks, strategy, warnings, structure.sections, catalog, sectionScenarios(structure, catalog, chunks));
+    }
+
+    /**
+     * v8.0 (G-4) - Gli scenari propri delle sezioni: per ogni blocco-sezione con "MAIN SCENARIO" si costruisce un chunk con lo stesso parsing
+     * degli use case (tabella, include, attori), identificato dal codice della sezione ("F-PRE-00") e appartenente all'area che la sezione
+     * stessa definisce. Solo se lo scenario richiama almeno uno use case del documento (altrimenti e' testo descrittivo copiato).
+     */
+    private static List<UseCaseChunk.SectionScenario> sectionScenarios(Structure structure, ActorCatalog catalog, List<UseCaseChunk> chunks) {
+        List<UseCaseChunk.SectionScenario> out = new ArrayList<>();
+        Set<String> known = new HashSet<>();
+        for (UseCaseChunk c : chunks) known.add(c.id.toUpperCase());
+        for (RawBlock b : structure.sectionBlocks) {
+            if (b.scenarioStart < 0) continue;
+            String[] parsed = parseAreaTitle(b.headingTitle);
+            RawBlock copy = new RawBlock();
+            copy.headingTitle = b.headingTitle;
+            copy.idFromTitle = b.idFromTitle;
+            copy.nameFromTitle = b.nameFromTitle;
+            copy.subsystem = b.subsystem;
+            copy.level = b.level;
+            copy.chain = b.chain;
+            copy.areaRef = parsed[0];
+            copy.areaName = parsed[1];
+            copy.lines.addAll(b.lines);
+            copy.scenarioStart = b.scenarioStart;
+            List<UseCaseChunk> one = finalizeBlocks(Collections.singletonList(copy), "heading+table", new ArrayList<String>(), catalog);
+            if (one.isEmpty()) continue;
+            UseCaseChunk c = one.get(0);
+            boolean callsKnown = false;
+            for (String inc : c.includedIds) if (known.contains(UseCaseChunk.normalizeDashes(inc).toUpperCase())) callsKnown = true;
+            if (!callsKnown) continue;
+            String declared = rowIdOf(b);
+            String id = parsed[0] != null ? parsed[0] : (b.idFromTitle != null ? b.idFromTitle : c.id);
+            String name = parsed[1] != null ? parsed[1] : c.name;
+            UseCaseChunk sc = new UseCaseChunk(0, id, name, declared, b.subsystem, parsed[0], parsed[1], c.primaryActors, c.includedIds,
+                    Collections.<String>emptyList(), Collections.<UseCaseChunk.ExtendRef>emptyList(), c.scenarioLines, c.meta);
+            out.add(new UseCaseChunk.SectionScenario(sc, declared));
+        }
+        return out;
     }
 
     // ------------------------------------------------------------------ v7.1: catalogo attori
@@ -430,7 +477,8 @@ public final class UseCaseChunker {
                 structure.sections.add(new SectionInfo(b.headingTitle, b.idFromTitle != null ? b.idFromTitle : parsed[0],
                         b.nameFromTitle != null ? b.nameFromTitle : parsed[1], b.subsystem, b.level, true));
                 warnings.add("'" + b.headingTitle + "' contiene altri use case e non dichiara 'Generalization of': e' una SEZIONE (package), "
-                        + "non uno use case; la sua tabella/scenario non genera un use case.");
+                        + "non uno use case; il suo scenario, se richiama use case del documento, si misura come processo funzionale "
+                        + "(v8.0, G-4) sullo use case del package che lo ospita.");
                 continue;
             }
             ucs.add(b);

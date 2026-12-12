@@ -11,8 +11,8 @@ package com.cosmic.vpplugin.service;
  *
  * <h3>Prompt v7.0 realmente usati dalla pipeline</h3>
  * <ul>
- *   <li>{@link #SYSTEM_SEGMENT_FP} (Step 1b): trova i TRIGGERING EVENT di uno use case, cioe' dove inizia ciascun processo funzionale.
- *       Un use case puo' avere piu' FP (non piu' la relazione 1:1); la proposta e' validata dal codice Java.</li>
+ *   <li>v8.0 (G-1): il prompt di SEGMENTAZIONE in piu' processi funzionali (Step 1b della v7.0) e' stato RIMOSSO. Uno use case e' UN
+ *       processo funzionale ([CosMet] par. 4.3, ground truth: nessuno use case diviso in piu' FP).</li>
  *   <li>{@link #SYSTEM_MICRO_MEASURE_V7} (Step 2, una frase per chiamata): procedura decisionale numerata per un modello da 20B, con
  *       regole esplicite per click, form vuote, righe "Include" e messaggi. Sostituisce l'invio dei few-shot del professore, il cui
  *       quarto esempio ("Search for ships") metteva sei triggering event in un solo processo.</li>
@@ -810,132 +810,6 @@ public final class CosmicPrompts {
     public static String systemMicroMeasure() {
         return SYSTEM_MICRO_MEASURE_V7;
     }
-
-    // ---------------------------------------------------------------- v7.0: STEP 1b - Triggering Event / Functional Process
-
-    /**
-     * v7.0 - Prompt di sistema della SEGMENTAZIONE: trova i triggering event di uno use case, cioe' dove inizia ciascun processo
-     * funzionale COSMIC. Prima ogni use case produceva sempre UN solo FP (relazione 1:1 imposta dal codice e dagli esempi); ora un use
-     * case puo' avere piu' FP, uno per ogni evento scatenante (esempio "Reserve rooms": tre FP). La risposta dell'LLM e' solo una
-     * PROPOSTA: il codice Java la valida (il primo FP parte dal passo 1, un confine puo' stare solo su un passo di un attore, mai su
-     * un "Include", mai in un flusso alternativo) e, dopo la misura, fonde i processi che non sono completi (senza Entry o senza
-     * Write/Exit). Con risposta assente o non valida si ricade su UN solo FP.
-     */
-    public static final String SYSTEM_SEGMENT_FP =
-            "You are an expert COSMIC (ISO/IEC 19761) functional size measurer. Your ONLY task: find the TRIGGERING EVENTS of ONE use case scenario, that is, the steps where each FUNCTIONAL PROCESS starts. You do NOT measure data movements.\n" +
-            "\n" +
-            "DEFINITIONS\n" +
-            "- A functional process (FP) is ONE complete transaction. It starts when a functional user (a person, a device, another system or a timer) performs a TRIGGERING EVENT. It ends when the software has finished answering that event (it has shown a result or a message, or it has stored data) and waits for the next event.\n" +
-            "- Each FP has exactly ONE triggering event. A use case contains one FP or several.\n" +
-            "\n" +
-            "INPUT\n" +
-            "The numbered steps of the use case, written as \"label<TAB>actor<TAB>sentence\". Alternative flows and exceptions have labels like 5.a1: they belong to the step with the same number.\n" +
-            "\n" +
-            "RULES\n" +
-            "1. Step 1 is ALWAYS the triggering event of the first FP.\n" +
-            "2. A later step starts a NEW FP only if ALL these conditions hold:\n" +
-            "   (a) the step is performed by a functional user, NEVER by \"System\" (the user presses, clicks, selects, submits, confirms; a timer or an external system sends something);\n" +
-            "   (b) the previous FP is already COMPLETE: before this step the system has ALREADY delivered a RESULT to the user (it displayed or listed data coming from storage, or showed a confirmation/error message) or it has stored data;\n" +
-            "   (c) the step sends a NEW, INDEPENDENT set of data or request: the user ENTERS a new data set (types/fills in new values) or asks for something that does NOT depend on the result just shown.\n" +
-            "3. These are NOT results, so they do not complete an FP: an empty or blank form, a form with editable fields or filters to fill in, static drop-down lists, a message that asks the user to confirm, a screen layout. After a step that only opens a form there is NO new FP until a result has been delivered.\n" +
-            "4. These steps NEVER start a new FP: filling in or correcting the fields of the form just shown, choosing options of that same form, pressing Save/Search/Confirm after filling in the form, closing, cancelling, undoing, browsing the results, \"the flow of events resumes/ends\", and every step of an alternative flow or exception.\n" +
-            "4b. SELECTING an item from the list or details the system has JUST shown (\"selects a room code\", \"presses 'Reservation' relating to the reservation of his interest\", \"clicks the row of the customer\") does NOT start a new FP: the choice depends on that answer and continues the SAME transaction. The same holds for the item chosen from the result of an included use case, and for the FINAL confirmation of the data already entered (\"confirms\", \"presses Save\", \"clicks Continue\").\n" +
-            "5. A step \"Include UC-...\" is NOT a triggering event: the included use case is a separate process measured elsewhere. A user step that comes AFTER an include starts a new FP only if rules 2-4 allow it.\n" +
-            "6. When in doubt, DO NOT split: one FP is the default.\n" +
-            "\n" +
-            "OUTPUT\n" +
-            "ONE JSON object and nothing else: {\"processes\": [{\"triggeringStep\": \"<label of the step that triggers the FP>\", \"triggeringEvent\": \"<that sentence, shortened>\"}]}\n" +
-            "The processes are listed in step order, the first one is step 1, and every triggeringStep is a label that appears in the input.\n" +
-            "\n" +
-            "EXAMPLES\n" +
-            "\n" +
-            "Example 1 - use case \"Search for rooms\" (one FP)\n" +
-            "1\tHotel manager\tThe hotel manager selects the sub-option \"Rooms\"\n" +
-            "2\tSystem\tThe system shows a form to search rooms by code\n" +
-            "3\tHotel manager\tThe user optionally fills in the room code to filter the results.\n" +
-            "4\tHotel manager\tThe user executes the search.\n" +
-            "5\tSystem\tThe system searches for rooms that meet the search criteria\n" +
-            "6\tSystem\tThe system displays the list of rooms that meet the search criteria\n" +
-            "7\tHotel manager\tThe Hotel Manager browses the results.\n" +
-            "Exceptions\n" +
-            "5.a1\tSystem\tThe system shows an error message stating that no results match the search criteria.\n" +
-            "Answer: {\"processes\": [{\"triggeringStep\": \"1\", \"triggeringEvent\": \"The hotel manager selects the sub-option \\\"Rooms\\\"\"}]}\n" +
-            "(Steps 3 and 4 only continue the form shown in step 2: an empty form is not a result.)\n" +
-            "\n" +
-            "Example 2 - use case \"Cancel reservation\" (one FP)\n" +
-            "1\tHotel manager\tThe user clicks the \"Cancel\" button for the given reservation ID\n" +
-            "2\tSystem\tThe system asks the user to confirm\n" +
-            "3\tHotel manager\tThe user confirms the operation\n" +
-            "4\tSystem\tThe system removes the reservation.\n" +
-            "5\tSystem\tThe system shows a confirmation message.\n" +
-            "Alternative flow no. 1\n" +
-            "3.a1\tHotel manager\tThe user does not confirm the operation. The flow of events ends.\n" +
-            "Answer: {\"processes\": [{\"triggeringStep\": \"1\", \"triggeringEvent\": \"The user clicks the \\\"Cancel\\\" button for the given reservation ID\"}]}\n" +
-            "(Step 3 only answers the confirmation request of step 2: no result had been delivered yet.)\n" +
-            "\n" +
-            "Example 3 - use case \"Reserve rooms\" (two FPs)\n" +
-            "1\tOperator\tThe actor clicks the \"Reserve rooms\" relating to the rooms of his interest.\n" +
-            "2\tSystem\tThe system reads from persistent storage the room details and searches for the requestable room services for the selected rooms.\n" +
-            "3\tSystem\tThe system lists the selected rooms. For each room, the system lists the requestable services.\n" +
-            "4\tOperator\tThe user presses \"Reservation\" relating to the reservation details of his interest.\n" +
-            "5\tSystem\tThe system searches for supplements in Configured season file.\n" +
-            "6\tSystem\tThe system lists the reservation details and shows a blank formatted screen to insert the customer's details.\n" +
-            "7\tOperator\tThe user optionally enters the customer's details and fills in the selection for the reservation details.\n" +
-            "8\tSystem\tThe system stores the reservation header.\n" +
-            "9\tSystem\tThe system shows a confirmation message\n" +
-            "Answer: {\"processes\": [{\"triggeringStep\": \"1\", \"triggeringEvent\": \"The actor clicks the \\\"Reserve rooms\\\" relating to the rooms of his interest\"}, {\"triggeringStep\": \"7\", \"triggeringEvent\": \"The user enters the customer's details and fills in the selection for the reservation details\"}]}\n" +
-            "(Step 4 only SELECTS one of the items listed in step 3 (rule 4b): same transaction. Step 7 ENTERS a new data set, the customer's details, after the system answered in step 6: new triggering event.)\n" +
-            "\n" +
-            "Example 4 - use case \"Room change\" (two FPs)\n" +
-            "1\tHotel manager\tThe user clicks the \"Change room\" link for the given customer\n" +
-            "2\tSystem\tThe system searches for all rooms of the given type to accommodate the number of guests.\n" +
-            "3\tSystem\tFor each room, the system checks if it is in the Commission file or in the Booked Room file in the given date interval.\n" +
-            "4\tSystem\tThe system lists the available rooms.\n" +
-            "5\tHotel manager\tThe user selects a new room code for the customer and clicks the \"search services\" button.\n" +
-            "6\tSystem\tThe system searches for the assigned services of the new room and looks up the requested services for the old customer's room.\n" +
-            "7\tSystem\tThe system shows the selected room details and lists the requested services for the old customer's room.\n" +
-            "8\tHotel manager\tThe user optionally enters the requestable services for the new room\n" +
-            "9\tSystem\tThe system changes the currently occupied room code to the selected room code and updates the booked rooms for the given reservation.\n" +
-            "10\tSystem\tThe system shows a confirmation message.\n" +
-            "Alternative flow no. 1\n" +
-            "5.a1\tHotel manager\tThe user presses the \"Close\" button. The flow of events ends.\n" +
-            "Answer: {\"processes\": [{\"triggeringStep\": \"1\", \"triggeringEvent\": \"The user clicks the \\\"Change room\\\" link for the given customer\"}, {\"triggeringStep\": \"8\", \"triggeringEvent\": \"The user optionally enters the requestable services for the new room\"}]}\n" +
-            "(Step 5 SELECTS one of the rooms listed in step 4 (rule 4b): it continues the first transaction. Step 8 ENTERS a new data set, the services of the new room, after the answer of step 7: new triggering event.)\n" +
-            "\n" +
-            "Example 5 - use case \"Edit reservation\" (one FP: choices from shown results and confirmations are not new events)\n" +
-            "1\tOperator\tThe user selects the \"Edit reservation details\".\n" +
-            "2\tSystem\tThe system displays a form containing the reservation filters.\n" +
-            "3\tOperator\tThe user fills in the filters.\n" +
-            "4\tOperator\tInclude UC-PRE-01 (Search for available rooms)\n" +
-            "5\tOperator\tThe actor presses \"Reserve rooms\" relating to the rooms of his interest.\n" +
-            "6\tSystem\tThe system reads from persistent storage the room details and searches for the requestable room services for the selected rooms.\n" +
-            "7\tSystem\tThe system lists the selected rooms. For each room, the system lists the requestable services.\n" +
-            "8\tOperator\tThe user presses \"Reservation\" relating to the reservation details of his interest and confirms.\n" +
-            "9\tSystem\tThe system updates the customer's details and stores the Reservation header.\n" +
-            "10\tSystem\tThe system displays a confirmation message\n" +
-            "Answer: {\"processes\": [{\"triggeringStep\": \"1\", \"triggeringEvent\": \"The user selects the \\\"Edit reservation details\\\"\"}]}\n" +
-            "(Step 3 only fills in the form shown in step 2. Step 5 selects rooms from the result of the included use case and step 8 selects a listed item and confirms (rule 4b): no step enters a new, independent data set, so there is ONE FP.)\n" +
-            "\n" +
-            "Example 6 - use case \"Book a room\" (one FP, includes are separate processes)\n" +
-            "1\tOperator\tThe user selects the \"Book a room\" Link\n" +
-            "2\tSystem\tThe system displays a form containing the room filters.\n" +
-            "3\tOperator\tThe user fills in the filters.\n" +
-            "4\tOperator\tInclude UC-PRE-01 (Search for available rooms)\n" +
-            "5\tOperator\tInclude UC-PRE-02 (Reserve rooms)\n" +
-            "Alternative flow no. 1\n" +
-            "4.a1\tOperator\tThe user selects one or more children.\n" +
-            "5.a1\tSystem\tThe system presents drop-down lists to specify every child's age.\n" +
-            "Answer: {\"processes\": [{\"triggeringStep\": \"1\", \"triggeringEvent\": \"The user selects the \\\"Book a room\\\" Link\"}]}\n";
-
-    /** Messaggio utente della segmentazione: nome dello use case e passi numerati (etichetta, attore, frase). */
-    public static String userSegment(String ucName, String numberedSteps) {
-        return "Use case \"" + ucName + "\":\n" + numberedSteps + "\n\nAnswer with the JSON object only.";
-    }
-
-    /** Promemoria del secondo tentativo della segmentazione. */
-    public static final String USER_SEGMENT_STRICT_SUFFIX =
-            "\n\nIMPORTANT: your previous reply could not be parsed. Reply with the JSON object ONLY, starting with '{' and ending with '}', " +
-            "in the form {\"processes\": [{\"triggeringStep\": \"1\", \"triggeringEvent\": \"...\"}]}.";
 
     /**
      * Messaggio utente del Micro-Loop. Ordine voluto: la parte variabile sta in fondo, cosi' il prefisso

@@ -180,6 +180,14 @@ public final class UseCaseDiagramGenerator {
     private int connectorsFailed;
     /** v7.5 - Etichette di connettore gia' registrate nel log di diagnostica in questa esecuzione. */
     private int captionDiagnostics;
+    /**
+     * v8.0 (P-7.5.1) - Connettori con etichetta del run, per diagramma: la richiesta di ricalcolo si ripete come ULTIMA operazione del disegno,
+     * dopo le note ancorate, gli extension point riconciliati e la proprieta' delle forme ristabilita (tutte modifiche successive alla prima
+     * richiesta, che VP potrebbe annullare).
+     */
+    private final Map<String, List<IDiagramElement>> captionConnectors = new LinkedHashMap<>();
+    /** v8.0 - Richieste di etichetta del diagramma in costruzione: eseguite dopo le ancore delle note. */
+    private final List<Object[]> pendingCaptions = new ArrayList<>();
     private int packageLinksAsDependency;
     private int retiredInlineAreas;
     private boolean abstractWarned;
@@ -248,6 +256,8 @@ public final class UseCaseDiagramGenerator {
         connectorsCreated = 0;
         connectorsFailed = 0;
         captionDiagnostics = 0;
+        captionConnectors.clear();
+        pendingCaptions.clear();
         packageLinksAsDependency = 0;
         retiredInlineAreas = 0;
         abstractWarned = false;
@@ -365,11 +375,15 @@ public final class UseCaseDiagramGenerator {
                 }
             }
         }
+        // v8.0 (P-7.5.1) - riconciliazione degli extension point e proprieta' delle forme modificano il MODELLO dopo i connettori: si ripete la
+        // richiesta di etichetta su tutti i connettori del run (stesso meccanismo differito, mai resetCaption() immediato ne' setBounds)
+        reissueCaptionRequests();
         if (firstDiagram != null) {
             try {
                 diagramManager.openDiagram(firstDiagram);
             } catch (RuntimeException ignored) { }
         }
+        scheduleCaptionCheck();
 
         int areaDiagrams = 0;
         for (Plan p : diagrams.keySet()) if (p.kind == DiagramPlanner.Kind.AREA) areaDiagrams++;
@@ -1438,8 +1452,18 @@ public final class UseCaseDiagramGenerator {
         }
         for (Map.Entry<NoteBox, IDiagramElement> e : noteViews.entrySet()) {
             IDiagramElement target = connectors.get(e.getKey().link);
-            anchor(diagram, e.getValue(), target != null ? target : views.get(e.getKey().link.from));
+            // v8.0 (P-7.5.3): l'ancora segue il segmento pianificato (bordo della nota -> punto del connettore vicino all'estensione)
+            double[][] seg = target != null ? DiagramPlanner.anchorSegment(plan, e.getKey()) : null;
+            anchor(diagram, e.getValue(), target != null ? target : views.get(e.getKey().link.from), seg);
         }
+        // v8.0 (P-7.5.1) - le richieste di etichetta sono l'ULTIMA operazione sul diagramma: un'ancora di nota creata sul connettore dopo la
+        // richiesta poteva farla decadere (nei due diagrammi senza etichette del run v7.5 c'era una nota ancorata a un <<extend>>)
+        List<IDiagramElement> withCaption = captionConnectors.computeIfAbsent(plan.name, k -> new ArrayList<>());
+        for (Object[] pc : pendingCaptions) {
+            requestCaption(plan, (Link) pc[0], (IDiagramElement) pc[1], (Box) pc[2], (Box) pc[3]);
+            withCaption.add((IDiagramElement) pc[1]);
+        }
+        pendingCaptions.clear();
         return sysView;
     }
 
@@ -1544,7 +1568,7 @@ public final class UseCaseDiagramGenerator {
         }
         connectorsCreated++;
         if (caption) {
-            requestCaption(plan, l, c, boxA, boxB);
+            pendingCaptions.add(new Object[]{l, c, boxA, boxB});    // v8.0: richiesta DOPO le ancore delle note (vedi materialize)
         }
         return c;
     }
@@ -1575,13 +1599,17 @@ public final class UseCaseDiagramGenerator {
     }
 
     /** Ancora (linea tratteggiata) dalla nota di condizione al connettore {@code <<extend>>}; se VP non l'accetta, all'ovale dell'estensione. */
-    private void anchor(IUseCaseDiagramUIModel diagram, IDiagramElement noteView, IDiagramElement target) {
+    private void anchor(IUseCaseDiagramUIModel diagram, IDiagramElement noteView, IDiagramElement target, double[][] segment) {
         if (noteView == null || target == null) return;
         IAnchor a = IModelElementFactory.instance().createAnchor();
         a.setFrom(noteView.getModelElement());
         a.setTo(target.getModelElement());
+        Point[] points = segment == null ? null : new Point[]{
+                new Point((int) Math.round(segment[0][0]), (int) Math.round(segment[0][1])),
+                new Point((int) Math.round(segment[1][0]), (int) Math.round(segment[1][1]))};
         try {
-            if (diagramManager.createConnector(diagram, a, noteView, target, null) != null) return;
+            if (diagramManager.createConnector(diagram, a, noteView, target, points) != null) return;
+            if (points != null && diagramManager.createConnector(diagram, a, noteView, target, null) != null) return;
         } catch (RuntimeException ignored) { /* si elimina sotto */ }
         quietly(a::delete);
         logSink.accept("Nota di condizione: ancora non creata da VP (la condizione resta comunque nell'IExtend del modello).");
@@ -1974,6 +2002,46 @@ public final class UseCaseDiagramGenerator {
         } catch (RuntimeException e) {
             refreshCaption(connector);                // edizione di VP senza la richiesta: ricalcolo immediato come nella v7.4
         }
+    }
+
+    /** v8.0 (P-7.5.1) - Ripete la richiesta differita di ricalcolo su tutte le etichette del run. */
+    private void reissueCaptionRequests() {
+        int n = 0;
+        for (List<IDiagramElement> list : captionConnectors.values()) {
+            for (IDiagramElement c : list) {
+                try {
+                    c.setRequestResetCaptionSize(true);
+                    c.setRequestResetCaption(true);
+                    n++;
+                } catch (RuntimeException ignored) { /* connettore rimosso */ }
+            }
+        }
+        if (n > 0) logSink.accept("Etichette <<include>>/<<extend>>: richiesta di ricalcolo ripetuta su " + n + " connettori a fine disegno.");
+    }
+
+    /**
+     * v8.0 (P-7.5.1) - Diagnostica per il run reale: dopo che VP ha elaborato gli eventi in coda, conta per ogni diagramma le etichette ancora
+     * senza geometria (0x0). Un diagramma con etichette 0x0 dopo l'apertura e' quello in cui la richiesta non e' stata eseguita.
+     */
+    private void scheduleCaptionCheck() {
+        final Map<String, List<IDiagramElement>> snapshot = new LinkedHashMap<>(captionConnectors);
+        final java.util.function.Consumer<String> sink = logSink;
+        javax.swing.SwingUtilities.invokeLater(() -> javax.swing.SwingUtilities.invokeLater(() -> {
+            List<String> pending = new ArrayList<>();
+            for (Map.Entry<String, List<IDiagramElement>> e : snapshot.entrySet()) {
+                int zero = 0;
+                for (IDiagramElement c : e.getValue()) {
+                    try {
+                        ICaptionUIModel cap = c.getCaptionUIModel();
+                        if (cap != null && cap.getWidth() <= 0 && cap.getHeight() <= 0) zero++;
+                    } catch (RuntimeException ignored) { }
+                }
+                if (zero > 0) pending.add(e.getKey() + " " + zero + "/" + e.getValue().size());
+            }
+            sink.accept(pending.isEmpty() ? "Diagnostica etichette: tutte le etichette hanno una geometria calcolata da VP."
+                    : "Diagnostica etichette: etichette ancora senza geometria (0x0) dopo il disegno (diagramma etichette/totale): " + pending
+                    + ". Aprire il diagramma le fa calcolare; se restano 0x0 la richiesta non e' stata eseguita.");
+        }));
     }
 
     private enum InvocationResult { NOT_FOUND, INVOKED_NULL }

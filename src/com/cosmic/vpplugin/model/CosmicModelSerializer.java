@@ -88,6 +88,11 @@ public final class CosmicModelSerializer {
      * ({@code UseCaseChunk}) non viene toccato.
      */
     public static String toJson(CosmicJsonModel m, List<UseCaseChunk> requirements) {
+        return toJson(m, requirements, Collections.<UseCaseChunk.SectionScenario>emptyList());
+    }
+
+    /** v8.0 (G-4) - Come sopra, con gli scenari propri delle sezioni (package) misurati come processo funzionale sullo use case ospite. */
+    public static String toJson(CosmicJsonModel m, List<UseCaseChunk> requirements, List<UseCaseChunk.SectionScenario> sections) {
         StringBuilder sb = new StringBuilder(64 * 1024);
         sb.append("{\n");
         field(sb, 1, "schemaVersion", SCHEMA_VERSION).append(",\n");
@@ -111,7 +116,21 @@ public final class CosmicModelSerializer {
             sb.append(i == 0 ? "\n" : ",\n");
             writeChunk(sb, reqs.get(i));
         }
-        sb.append(reqs.isEmpty() ? "]\n" : "\n  ]\n");
+        sb.append(reqs.isEmpty() ? "],\n" : "\n  ],\n");
+
+        // --- v8.0: scenari delle sezioni ---
+        indent(sb, 1).append("\"sectionScenarios\": [");
+        List<UseCaseChunk.SectionScenario> secs = sections == null ? Collections.<UseCaseChunk.SectionScenario>emptyList() : sections;
+        for (int i = 0; i < secs.size(); i++) {
+            sb.append(i == 0 ? "\n" : ",\n");
+            indent(sb, 2).append("{\n");
+            field(sb, 3, "declaredId", secs.get(i).declaredId).append(",\n");
+            indent(sb, 3).append("\"scenario\":\n");
+            writeChunk(sb, secs.get(i).chunk);
+            sb.append("\n");
+            indent(sb, 2).append("}");
+        }
+        sb.append(secs.isEmpty() ? "]\n" : "\n  ]\n");
         sb.append("}\n");
         return sb.toString();
     }
@@ -432,8 +451,25 @@ public final class CosmicModelSerializer {
      */
     public static List<UseCaseChunk> chunksFromJson(String json) {
         Map<String, Object> root = MiniJsonParser.parseObject(json);
+        return chunksFrom(list(root.get("requirements")));
+    }
+
+    /** v8.0 (G-4) - Scenari delle sezioni salvati con il modello; lista vuota per i file precedenti alla v8.0. */
+    public static List<UseCaseChunk.SectionScenario> sectionScenariosFromJson(String json) {
+        Map<String, Object> root = MiniJsonParser.parseObject(json);
+        List<UseCaseChunk.SectionScenario> out = new ArrayList<>();
+        for (Object o : list(root.get("sectionScenarios"))) {
+            Map<String, Object> e = map(o);
+            if (e == null) continue;
+            List<UseCaseChunk> one = chunksFrom(java.util.Collections.singletonList(e.get("scenario")));
+            if (!one.isEmpty()) out.add(new UseCaseChunk.SectionScenario(one.get(0), str(e.get("declaredId"), null)));
+        }
+        return out;
+    }
+
+    private static List<UseCaseChunk> chunksFrom(List<Object> items) {
         List<UseCaseChunk> out = new ArrayList<>();
-        for (Object o : list(root.get("requirements"))) {
+        for (Object o : items) {
             Map<String, Object> c = map(o);
             if (c == null) continue;
             String id = str(c.get("id"), null);
