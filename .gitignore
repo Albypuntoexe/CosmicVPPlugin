@@ -30,4 +30,5 @@ bin/
 codebase.md
 lib/
 ground_truth/
-test/run_tests.sh
+### Test, harness, script e output degli LLM (mai nel repository) ###
+test/

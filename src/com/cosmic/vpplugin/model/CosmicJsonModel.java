@@ -410,6 +410,21 @@ public final class CosmicJsonModel {
             useCases.add(uc);
         }
 
+        /**
+         * v8.2 - Sostituisce lo use case con lo stesso id (stessa posizione nell'area), o lo aggiunge se manca. Serve al disegno progressivo:
+         * lo scheletro dal documento viene sostituito dallo use case misurato.
+         *
+         * @return lo use case sostituito, o null se e' stato aggiunto
+         */
+        public UseCase replaceUseCase(UseCase uc) {
+            uc.areaId = id;
+            for (int i = 0; i < useCases.size(); i++) {
+                if (useCases.get(i).id != null && useCases.get(i).id.equals(uc.id)) return useCases.set(i, uc);
+            }
+            useCases.add(uc);
+            return null;
+        }
+
         /** Aggiunge l'attore all'area e ne imposta {@code areaId}. */
         public void addActor(Actor a) {
             a.areaId = id;

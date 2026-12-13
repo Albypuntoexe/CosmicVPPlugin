@@ -125,6 +125,28 @@ public final class ModelAssembler {
         return uc;
     }
 
+    /** v8.2 - Testo del processo funzionale di uno use case misurabile non ancora misurato (scheletro dal documento). */
+    public static final String NOT_YET_MEASURED = "(non ancora misurato)";
+
+    /**
+     * v8.2 (P-8.1.5) - Lo use case come lo descrive il DOCUMENTO, prima di qualunque misura: identita', relazioni (include, extend,
+     * generalizzazione), attori dichiarati e ruolo strutturale ({@link UseCaseMeasurer#structuralRole}). Nessun data movement: uno use case
+     * misurabile ha un solo processo funzionale vuoto, "{@value #NOT_YET_MEASURED}", come uno use case la cui misura e' fallita. E' la base
+     * da cui si pianificano e disegnano i diagrammi all'inizio dell'analisi; la misura sostituira' l'elemento quando arriva.
+     *
+     * <p>Unica differenza strutturale possibile rispetto allo use case misurato: se il documento non dichiara alcun attore, l'attore viene
+     * dal Functional User del primo Entry misurato ({@link #buildUseCase}); lo scheletro non ne ha. Il generatore lo rileva a fine analisi
+     * (piano diverso) e ridisegna quel diagramma.</p>
+     */
+    public static UseCase buildSkeleton(CosmicJsonModel model, UseCaseChunk chunk, UseCaseMeasurer.Role role, FunctionalArea area,
+                                        List<UseCaseChunk> allChunks, Set<String> knownUseCaseIds, ActorCatalog catalog) {
+        UseCaseMeasurer.Outcome o = new UseCaseMeasurer.Outcome(chunk);
+        o.role = role == null ? UseCaseMeasurer.Role.CONCRETE : role;
+        UseCase uc = buildUseCase(model, chunk, o, area, allChunks, knownUseCaseIds, catalog);
+        for (FunctionalProcess fp : uc.functionalProcesses) fp.triggeringEvent = NOT_YET_MEASURED;
+        return uc;
+    }
+
     private static boolean containsIgnoreCase(List<String> list, String value) {
         for (String s : list) if (s.equalsIgnoreCase(value)) return true;
         return false;

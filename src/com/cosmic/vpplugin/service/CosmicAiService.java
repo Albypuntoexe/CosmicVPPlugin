@@ -98,11 +98,18 @@ import java.util.function.Consumer;
  * Ogni chiamata contiene un solo use case (in media ~1.300 caratteri): niente piu' "Context Window Exceeded".
  *
  * <h3>Threading</h3>
- * Il thread di lavoro ({@code cosmic-ai-pipeline}) fa solo I/O (parsing, HTTP verso LM Studio). Tutto cio' che
- * tocca Visual Paradigm o Swing (modello, diagrammi, stereotipi, UI) gira sull'Event Dispatch Thread, UN use
- * case alla volta ({@code invokeAndWait}, che da' anche back-pressure): dopo ogni use case misurato il suo
- * diagramma viene aggiornato e i CFP ricalcolati, e tra due use case l'EDT e' libero di ridisegnare. Nessun
- * blocco da centinaia di elementi: l'IDE non si congela e il diagramma cresce sotto gli occhi dell'utente.
+ * Il thread di lavoro ({@code cosmic-ai-pipeline}) fa solo I/O (parsing, HTTP verso LM Studio). Tutto cio' che tocca Visual Paradigm o
+ * Swing (modello, diagrammi, stereotipi, UI) gira sull'Event Dispatch Thread, UN passo alla volta ({@code invokeAndWait}, che da' anche
+ * back-pressure); fra due passi l'EDT e' libero di ridisegnare. Il ciclo e le sue vie d'uscita sono in {@link PipelineDriver}.
+ * <p>v8.2 (P-8.1.5) - Cosa vede l'utente durante "Analizza":</p>
+ * <ol>
+ *   <li>al primo use case misurato (prima VP non si tocca, v6.0) il modello riceve TUTTI gli use case del documento e i diagrammi si
+ *       disegnano subito in posizione definitiva, uno per task EDT (dalla v7.4 alla v8.1 si disegnavano tutti insieme a fine analisi, in un
+ *       solo blocco: pagine vuote per tutta l'analisi);</li>
+ *   <li>poi, a ogni use case misurato, la sua forma riceve {@code <<COSMIC FP>>} e {@code {cfp = N}}: nessuna forma si sposta;</li>
+ *   <li>a fine analisi (o a un'interruzione) si ridisegnano solo i diagrammi il cui piano e' cambiato con la misura (riga
+ *       {@code <<Violation>>}, attore ricavato dalla misura).</li>
+ * </ol>
  */
 public final class CosmicAiService {
 
@@ -258,7 +265,12 @@ public final class CosmicAiService {
 
     public boolean isAnalysisRunning() { return analysisRunning.get(); }
 
-    /** Interrompe l'analisi in corso: gli use case gia' elaborati e disegnati restano (e sono esportabili). */
+    /**
+     * Interrompe l'analisi in corso (la misura si ferma al prossimo controllo; un passo gia' in corso sull'EDT finisce). v8.2: i diagrammi,
+     * gia' disegnati dal documento, restano; gli use case gia' misurati restano con la loro misura (nel modello, sulla forma e nel
+     * .cosmic.json); quelli non raggiunti restano nel modello e nei diagrammi senza misura. La sessione si chiude come una fine normale
+     * ({@code finishSession}), e il riepilogo nel log elenca gli use case non raggiunti.
+     */
     public void cancelAnalysis() {
         if (!analysisRunning.get()) return;
         cancelRequested.set(true);
@@ -421,6 +433,10 @@ public final class CosmicAiService {
         return true;
     }
 
+    /**
+     * Errore PRIMA della sessione (lettura del documento, LLM irraggiungibile) o della Rimisura: nulla da chiudere. v8.2: un errore imprevisto
+     * DOPO l'avvio della sessione non arriva qui, lo cattura {@link PipelineDriver} e la sessione si chiude con {@code finishSession}.
+     */
     private void failRun(CosmicAnalysisListener listener, Throwable ex) {
         Thread.interrupted(); // se il thread era stato interrotto dall'annullamento, non bloccare le notifiche
         analysisRunning.set(false);
@@ -461,19 +477,6 @@ public final class CosmicAiService {
     // Il loop principale (thread di lavoro)
     // ----------------------------------------------------------------------
 
-    /** Uno use case misurato ma non ancora scritto nel modello/su VP (la sessione parte solo al primo use case misurato davvero). */
-    private static final class DeferredCommit {
-        final int index;
-        final UseCaseChunk chunk;
-        final UseCaseMeasurer.Outcome measured;
-
-        DeferredCommit(int index, UseCaseChunk chunk, UseCaseMeasurer.Outcome measured) {
-            this.index = index;
-            this.chunk = chunk;
-            this.measured = measured;
-        }
-    }
-
     private void runPipeline(String text, String projectName, CosmicAnalysisListener ui) throws Exception {
         final long t0 = System.currentTimeMillis();
 
@@ -502,17 +505,6 @@ public final class CosmicAiService {
         String unreachable = preflightLlm();
         if (unreachable != null) throw new LlmUnreachableException(unreachable);
 
-        final CosmicCalculator calculator = new CosmicCalculator();
-        int processed = 0;
-        int failures = 0;
-        int consecutiveFailures = 0;
-        boolean aborted = false;
-        boolean sessionStarted = false;
-        String abortReason = null;
-        String firstError = null;
-        List<String> failedIds = new ArrayList<>();
-        List<DeferredCommit> deferred = new ArrayList<>();
-
         // v7.0 - il motore decide COME misurare ogni use case (processi funzionali multipli, include di frammenti, generalizzazione) e
         // risolve le dipendenze in profondita': gli use case inclusi / i padri astratti si misurano PRIMA di chi li usa, ma gli use
         // case vengono scritti su VP nell'ordine del documento, come prima.
@@ -524,104 +516,45 @@ public final class CosmicAiService {
         }
         final UseCaseMeasurer measurer = newMeasurer(chunks, progress);
 
-        try {
-            for (int i = 0; i < total; i++) {
-                checkCancelled();
-                final UseCaseChunk chunk = chunks.get(i);
-                final int doneBefore = i;
-                progress.begin(doneBefore, estimate(t0, i, total));
+        // v8.2 (P-8.1.5) - il ciclo e tutte le sue vie d'uscita sono in PipelineDriver (testato senza VP); qui solo i passi
+        final int[] diagramCount = {0};
+        final int[] index = {0};
+        PipelineDriver.Result result = PipelineDriver.run(chunks, MAX_CONSECUTIVE_FAILURES, new PipelineDriver.Steps() {
+            @Override public UseCaseMeasurer.Outcome measure(UseCaseChunk chunk) throws Exception {
+                int i = index[0]++;
+                progress.begin(i, estimate(t0, i, total));
                 progress.onStage(chunk, "Step 1/2: split");
-
-                UseCaseMeasurer.Outcome measured;
-                boolean failed = false;
-                try {
-                    measured = measurer.measure(chunk.id);
-                    if (measured == null) throw new IOException("use case non trovato nel motore di misura");
-                    if (measured.unusable) {
-                        // l'LLM risponde ma mai nel formato atteso: conta come use case fallito (le frasi restano, da correggere a mano)
-                        failed = true;
-                        if (firstError == null) firstError = "l'LLM risponde ma non nel formato atteso";
-                    } else if (measured.error != null) {
-                        failed = true;
-                        if (firstError == null) firstError = measured.error;
-                    }
-                } catch (AnalysisCancelled | InterruptedException c) {
-                    throw c;
-                } catch (Exception e) {
-                    measured = new UseCaseMeasurer.Outcome(chunk);
-                    measured.error = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
-                    failed = true;
-                    if (firstError == null) firstError = measured.error;
-                    postLog(ui, "ERRORE su [" + chunk.id + "] " + chunk.name + ": " + measured.error
-                            + (sessionStarted ? " (use case registrato senza misura, si prosegue)."
-                                              : " (nessuna modifica a VP finche' un use case non viene misurato)."));
-                }
-                if (failed) {
-                    failures++;
-                    consecutiveFailures++;
-                    failedIds.add(chunk.id);
-                } else {
-                    consecutiveFailures = 0;
-                }
-
-                // v6.0 - sessione "lazy": il modello, i diagrammi di VP e il sidecar si toccano solo dopo il primo use case
-                // misurato con successo. Finche' tutti falliscono (LLM irraggiungibile) i risultati restano in attesa.
-                if (!sessionStarted) {
-                    if (failed) {
-                        deferred.add(new DeferredCommit(i, chunk, measured));
-                        if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
-                            aborted = true;
-                            abortReason = MAX_CONSECUTIVE_FAILURES + " use case consecutivi non misurabili: l'LLM non risponde o "
-                                    + "e' mal configurato (LM Studio avviato? modello caricato? context length sufficiente?).";
-                            break;
-                        }
-                        continue;
-                    }
-                    onEdtAndWait(() -> beginSession(projectName, chunks, ui));
-                    sessionStarted = true;
-                    for (DeferredCommit d : deferred) {       // gli use case falliti prima del primo successo, nell'ordine del documento
-                        final DeferredCommit dc = d;
-                        onEdtAndWait(() -> commitUseCase(dc.chunk, dc.measured, dc.index + 1, total, ui));
-                    }
-                    deferred.clear();
-                }
-
-                final int doneAfter = i + 1;
-                final UseCaseMeasurer.Outcome fMeasured = measured;
-                onEdtAndWait(() -> commitUseCase(chunk, fMeasured, doneAfter, total, ui));
-                processed = doneAfter;
-
-                if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
-                    aborted = true;
-                    abortReason = MAX_CONSECUTIVE_FAILURES + " use case consecutivi non misurabili: l'LLM non risponde o "
-                            + "e' mal configurato (LM Studio avviato? modello caricato? context length sufficiente?).";
-                    break;
-                }
+                return measurer.measure(chunk.id);
             }
-        } catch (AnalysisCancelled | InterruptedException c) {
-            Thread.interrupted();
-            aborted = true;
-            abortReason = "interrotta dall'utente";
-        }
+            @Override public UseCaseMeasurer.Role structuralRole(UseCaseChunk chunk) { return measurer.structuralRole(chunk.id); }
+            @Override public boolean isCancellation(Throwable t) { return t instanceof AnalysisCancelled || t instanceof InterruptedException; }
+            @Override public void checkCancelled() { CosmicAiService.this.checkCancelled(); }
+            @Override public void beginSession() throws Exception {
+                onEdtAndWait(() -> diagramCount[0] = CosmicAiService.this.beginSession(projectName, chunks, measurer, ui));
+            }
+            @Override public int diagramCount() { return diagramCount[0]; }
+            @Override public void drawDiagram(int i) throws Exception {
+                postProgress(ui, 0, total, "Disegno del diagramma " + (i + 1) + "/" + diagramCount[0] + " (dal documento)...");
+                onEdtAndWait(() -> drawSessionDiagram(i));
+            }
+            @Override public void completeDrawing() throws Exception { onEdtAndWait(CosmicAiService.this::completeSessionDrawing); }
+            @Override public void commit(UseCaseChunk chunk, UseCaseMeasurer.Outcome o, int processed, int tot) throws Exception {
+                onEdtAndWait(() -> commitUseCase(chunk, o, processed, tot, ui));
+            }
+            @Override public void log(String message) { postLog(ui, message); }
+        });
+        Thread.interrupted();             // l'annullamento puo' aver interrotto il thread: le notifiche seguenti non devono fallire
 
         // --- Nessun use case misurato: niente da scrivere. Modello in memoria, diagrammi VP e sidecar restano com'erano ---
-        if (!sessionStarted) {
-            final boolean cancelled = aborted && "interrotta dall'utente".equals(abortReason);
-            final String reason = abortReason != null ? abortReason
-                    : "nessuno dei " + total + " use case e' stato misurato" + (firstError == null ? "" : " (" + firstError + ")");
+        if (!result.sessionStarted) {
             analysisRunning.set(false);
-            SwingUtilities.invokeLater(() -> finishWithoutSession(ui, cancelled, reason, t0));
+            SwingUtilities.invokeLater(() -> finishWithoutSession(ui, result.cancelled, result.reason, t0));
             return;
         }
 
-        // --- Chiusura (non bloccante: se il thread e' stato interrotto invokeAndWait fallirebbe) ---
-        final boolean fAborted = aborted;
-        final String fReason = abortReason;
-        final int fProcessed = processed;
-        final int fFailures = failures;
-        final List<String> fFailedIds = failedIds;
+        // --- Chiusura: la STESSA per ogni via d'uscita con la sessione avviata (non bloccante: invokeLater) ---
         analysisRunning.set(false);
-        SwingUtilities.invokeLater(() -> finishSession(ui, fProcessed, total, fFailures, fFailedIds, fAborted, fReason, t0));
+        SwingUtilities.invokeLater(() -> finishSession(ui, result, total, t0));
     }
 
     /** L'endpoint dell'LLM rifiuta le connessioni: si e' fermato prima di toccare qualunque cosa. */
@@ -790,35 +723,12 @@ public final class CosmicAiService {
      * v6.2 - Versione del plugin e riepilogo dei comportamenti attesi, scritti nel log di ogni Analizza / Rimisura e nel
      * messaggio di caricamento: e' l'unico modo di sapere QUALE jar sta girando su VP (se manca, e' una build precedente).
      */
-    public static final String PLUGIN_VERSION = "8.0";
-    public static final String BUILD_FEATURES = "v8.0 = riallineamento alla misura esperta: uno use case = un processo funzionale (nessuna segmentazione), use case inclusi misurati una sola volta e i loro movimenti inseriti nei chiamanti, FP proprio per un incluso solo se e' "
-            + "punto d'ingresso del suo package (R15), scenario della sezione Book a room misurato come un FP sullo use case che lo ospita, deduplica "
-            + "solo dei messaggi e delle Entry consecutive della stessa form, nessun Exit verso un orologio, attore separato dal testo dello Split, "
-            + "catalogo degli oggetti di interesse dal documento, stereotipo <<COSMIC FP>> con tagged value cfp/E/X/R/W; "
-            + "v7.4 = diagrammi PIANIFICATI prima del disegno (DiagramPlanner: struttura + geometria completa in Java puro, poi materializzazione su VP senza spostare nulla), un solo ISystem globale per diagramma con i package annidati come forme contenitore, viste ausiliarie dentro il loro package senza <<CFP>>, note di condizione UML sugli <<extend>>, nessuna linea attraverso ovali/note; COSMIC: id con trattini tipografici riconosciuti (righe Include mai misurate), frasi che citano un incluso autonomo (UC-X) trattate come richiamo Caso B, use case contenitore senza CFP, triggering event mai su un richiamo, regola di formato in testa a ogni prompt di sistema, data group multi-campo per i criteri di ricerca; "
-            + "v7.3 = extension point segnaposto 'ExtensionPoint' eliminati dal modello (letti come figli dello "
-            + "use case), gerarchie di attori solo da dichiarazioni esplicite anche nel testo introduttivo e sottotipi mostrati solo nelle aree che "
-            + "li coinvolgono, colonne di use case a gradini, etichette <<include>>/<<extend>> fra i bordi degli ovali e dentro il boundary, "
-            + "margine sinistro degli attori; COSMIC: pulsanti di controllo (Continue/Cancel/Back...) mai Entry, nuovo FP solo per un nuovo "
-            + "insieme di dati o una richiesta indipendente (non per la scelta dall'elenco appena mostrato), fusione degli FP Entry+Messaggi, "
-            + "Entry mancante ricostruito solo con prove, data group/OOI del dominio (mai widget), FU canonico anche sugli Exit; "
-            + "v7.2 = misura COSMIC: nessuna Entry forzata (un click che apre solo una schermata/form non e' un data movement; "
-            + "l'Entry e' l'invio dei dati o il click che porta un identificativo/richiesta), regole di prompt.py applicate anche in Java (suggerimenti + "
-            + "controlli che correggono senza inventare), processi funzionali multipli solo dopo un risultato consegnato, include Caso A/B ed extend "
-            + "separati, deduplicazione rigorosa per (tipo, data group, oggetto), Read implicita per stampa/calcolo, Functional User risolto sugli attori "
-            + "reali, CSV senza righe vuote ne' CFP:0, catalogo attori senza inferenza dai nomi; "
-            + "v7.1 = UML/rendering: sezioni del documento (es. 'Book a room') come package e non come use case, "
-            + "generalizzazione di attori (IGeneralization) end-to-end con nomi attore normalizzati, ogni <<extend>> con entrambi i capi sul "
-            + "diagramma e extension point col nome vero dello use case che estende, generalizzazioni fra use case con IGeneralization diretto, "
-            + "ISystem unico col nome pulito, nessun diagramma tagliato (normalizzazione delle coordinate dopo il layout); "
-            + "v7.0 = ISystem UNICO per tutto il software (package solo come raggruppamento logico, mai come "
-            + "boundary), boundary riusato da ogni diagramma di package e use case condivisi DENTRO il boundary; "
-            + "processi funzionali multipli per use case (triggering event individuati da LLM + validazione Java, fusione dei processi incompleti); "
-            + "include Caso A (frammento non autonomo: passi sostituiti nel chiamante) / Caso B (autonomo: non ricontato); "
-            + "ogni <<extend>> con il suo extension point misurato a parte; use case astratti e generalizzazione (nessun CFP all'astratto, "
-            + "passi/attori ereditati dai figli); nessuna etichetta <<CFP:0>> per gli elementi non misurabili; "
-            + "etichette dei connettori senza sovrapposizioni; prompt per modelli piccoli (20B); "
-            + "restano le correzioni v6.5 (IExtend from=base/to=estensione, area da IModel, sync a mano, rimisura con preflight LLM)";
+    public static final String PLUGIN_VERSION = "8.2";
+    /**
+     * Una riga sulle novita' di QUESTA versione (dalla v8.1 niente storico nel log, P-8.0.4). Lo storico delle versioni e' nel DIARIO_TESI.
+     */
+    public static final String BUILD_FEATURES = "novita': diagrammi disegnati all'inizio dal documento e misura che compare "
+            + "use case per use case, package senza sovrapposizioni, nessun giro di diagnostica a fine analisi";
 
     /** v6.2 - "Spazi" esotici che l'LLM copia dal .docx: NBSP, U+202F (stretto), spazi larghi, ideografico. */
     private static final java.util.regex.Pattern EXOTIC_SPACES = java.util.regex.Pattern.compile(
@@ -857,7 +767,15 @@ public final class CosmicAiService {
     // Sessione di analisi (EDT)
     // ----------------------------------------------------------------------
 
-    private void beginSession(String projectName, List<UseCaseChunk> chunks, CosmicAnalysisListener ui) {
+    /**
+     * EDT. Avvia la sessione al primo use case misurato (v6.0: prima VP non si tocca). v8.2 (P-8.1.5): registra nel modello TUTTI gli use
+     * case del documento come scheletri (identita', relazioni, attori dichiarati, ruolo strutturale; nessuna misura), toglie dalle forme le
+     * misure di un'analisi precedente e pianifica i diagrammi.
+     *
+     * @return quanti diagrammi disegnare ({@link #drawSessionDiagram})
+     */
+    private int beginSession(String projectName, List<UseCaseChunk> chunks, UseCaseMeasurer measurer, CosmicAnalysisListener ui) {
+        VisualFeedbackApplier.setLogSink(ui::onLog);          // v8.1: diagnostica dei tagged value nel log del plugin
         IProject project = ApplicationManager.instance().getProjectManager().getProject();
         // v6.0 - il modello precedente dello STESSO progetto serve al generatore per riconoscere package, boundary,
         // diagrammi e use case gia' su VP (rilanciare "Analizza" non deve duplicarli).
@@ -897,8 +815,51 @@ public final class CosmicAiService {
         }
         ui.onLog("[COSMIC AI] plugin v" + PLUGIN_VERSION + " (" + BUILD_FEATURES + ").");
         ui.onLog("Pipeline (triggering event + Split + Measure) su " + chunks.size() + " use case, uno alla volta. "
-                + "Il modello si aggiorna man mano; i diagrammi si pianificano e disegnano tutti alla fine, in posizione definitiva."
+                + "I diagrammi si disegnano ORA dal documento, in posizione definitiva; durante la misura ogni use case misurato riceve "
+                + "<<COSMIC FP>> e {cfp = N} sulla sua forma."
                 + (previous != null ? " Gli elementi gia' presenti su VP vengono riusati, non duplicati." : ""));
+        int plans;
+        suppressSync.incrementAndGet();
+        try {
+            for (UseCaseChunk c : chunks) {
+                FunctionalArea area = model.findOrCreateArea(c.functionalAreaRef, c.functionalAreaName, c.subsystem);
+                UseCase uc = ModelAssembler.buildSkeleton(model, c, measurer.structuralRole(c.id), area, lastChunks, knownUseCaseIds, lastActorCatalog);
+                uc.specFingerprint = UseCaseDescription.fingerprint(uc.name,
+                        UseCaseDescription.specificationOf(UseCaseDescription.build(uc), uc.id));
+                area.addUseCase(uc);
+                activeGenerator.appendUseCase(model, uc);
+                VisualFeedbackApplier.applyToUseCase(uc, null);     // via le misure di un'analisi precedente: si vedono solo quelle nuove
+            }
+            lastReport = new CosmicCalculator().compute(model);
+            plans = activeGenerator.planDiagrams();
+        } finally {
+            suppressSync.decrementAndGet();
+        }
+        ui.onLog("Struttura dal documento: " + chunks.size() + " use case nel modello, " + plans + " diagrammi da disegnare.");
+        return plans;
+    }
+
+    /** EDT. v8.2 - Disegna UN diagramma pianificato da {@link #beginSession} (un task EDT per diagramma: fra due diagrammi VP ridisegna). */
+    private void drawSessionDiagram(int i) {
+        if (activeGenerator == null) return;
+        suppressSync.incrementAndGet();
+        try {
+            activeGenerator.drawDiagram(i);
+        } finally {
+            suppressSync.decrementAndGet();
+        }
+    }
+
+    /** EDT. v8.2 - Chiude il disegno iniziale (master view, extension point, etichette). */
+    private void completeSessionDrawing() {
+        if (activeGenerator == null) return;
+        suppressSync.incrementAndGet();
+        try {
+            activeGenerator.completeDrawing();
+        } finally {
+            suppressSync.decrementAndGet();
+        }
+        publishCurrentScope();
     }
 
     /** v7.2 - "N CFP" solo per cio' che e' stato misurato; mai "0 CFP" per astratti, frammenti, contenitori o misure fallite. */
@@ -909,7 +870,10 @@ public final class CosmicAiService {
         return r.totalCfp > 0 ? r.totalCfp + " CFP" : "non misurato";
     }
 
-    /** Misura -> modello -> diagramma -> CFP -> UI, per UN use case (EDT). */
+    /**
+     * Misura -> modello -> forma -> CFP -> UI, per UN use case (EDT). v8.2: lo use case misurato SOSTITUISCE il suo scheletro nel modello;
+     * sulla forma, gia' disegnata, cambiano solo stereotipo e tagged value ({@link VisualFeedbackApplier#applyToUseCase}).
+     */
     private void commitUseCase(UseCaseChunk chunk, UseCaseMeasurer.Outcome measured, int processed, int total, CosmicAnalysisListener ui) {
         CosmicJsonModel model = currentModel;
         if (model == null) return;
@@ -921,7 +885,8 @@ public final class CosmicAiService {
             // impronta di cio' che "Rimisura da VP" rileggera' dal campo Specification (vedi UseCaseDescription)
             uc.specFingerprint = UseCaseDescription.fingerprint(uc.name,
                     UseCaseDescription.specificationOf(UseCaseDescription.build(uc), uc.id));
-            area.addUseCase(uc);
+            UseCase skeleton = area.replaceUseCase(uc);
+            if (skeleton != null && uc.vpElementId == null) uc.vpElementId = skeleton.vpElementId;
 
             CosmicCalculator calculator = new CosmicCalculator();
             lastReport = calculator.compute(model);
@@ -929,8 +894,8 @@ public final class CosmicAiService {
             UseCaseReport ucReport = findUseCaseReport(lastReport, uc.id);
 
             try {
-                activeGenerator.appendUseCase(model, uc);                 // rendering incrementale
-                VisualFeedbackApplier.applyToUseCase(uc, ucReport);       // <<CFP:N>> / <<Violation>>
+                activeGenerator.appendUseCase(model, uc);                 // stesso IUseCase dello scheletro: nome e descrizione
+                VisualFeedbackApplier.applyToUseCase(uc, ucReport);       // <<COSMIC FP>> + {cfp = N} / <<Violation>> sulla forma gia' disegnata
             } catch (Exception drawEx) {
                 ui.onLog("Errore nel disegno di [" + uc.id + "]: " + drawEx + " (i dati COSMIC sono comunque nel modello).");
             }
@@ -951,12 +916,27 @@ public final class CosmicAiService {
         return report == null ? null : report.findUseCase(ucId);
     }
 
-    private void finishSession(CosmicAnalysisListener ui, int processed, int total, int failures,
-                               List<String> failedIds, boolean aborted, String abortReason, long t0) {
+    /**
+     * EDT. Chiude la sessione: la STESSA procedura per ogni via d'uscita con la sessione avviata (fine normale, annullamento, use case
+     * consecutivi non misurabili, errore imprevisto; vedi {@link PipelineDriver}). v8.2: misura riapplicata a tutte le forme (CFP e
+     * violazioni finali), poi il generatore ridisegna solo i diagrammi il cui piano e' cambiato con la misura, poi persistenza.
+     * Gli use case non raggiunti restano nel modello come "non ancora misurati", senza misura sulla forma.
+     */
+    private void finishSession(CosmicAnalysisListener ui, PipelineDriver.Result result, int total, long t0) {
         CosmicJsonModel model = currentModel;
+        final int processed = result.processed;
+        final int failures = result.failures;
+        final boolean aborted = result.aborted;
+        final String abortReason = result.reason;
         try {
+            if (model != null) {
+                CosmicCalculator calculator = new CosmicCalculator();
+                lastReport = calculator.compute(model);
+                calculator.applyViolationFlags(model, lastReport);
+            }
             suppressSync.incrementAndGet();
             try {
+                if (model != null && lastReport != null) VisualFeedbackApplier.applyAll(model, lastReport);
                 if (activeGenerator != null) activeGenerator.finish();
                 // v8.0 (P-7.5.12) - idempotenza: gli stereotipi CFP:n delle versioni precedenti spariscono dal modello
                 int purged = VisualFeedbackApplier.purgeLegacyCfpStereotypes();
@@ -964,11 +944,6 @@ public final class CosmicAiService {
                         + VisualFeedbackApplier.CLASSIFIER_STEREOTYPE + ">> + tagged value cfp/E/X/R/W).");
             } finally {
                 suppressSync.decrementAndGet();
-            }
-            if (model != null) {
-                CosmicCalculator calculator = new CosmicCalculator();
-                lastReport = calculator.compute(model);
-                calculator.applyViolationFlags(model, lastReport);
             }
             int violations = 0;
             if (model != null) for (UseCase uc : model.allUseCases()) if (uc.violation != null) violations++;
@@ -979,7 +954,11 @@ public final class CosmicAiService {
             sum.append(", ").append(violations).append(" con violazioni COSMIC, ")
                .append(failures).append(" non misurati, in ").append(formatDuration(System.currentTimeMillis() - t0)).append(".");
             ui.onLog(sum.toString());
-            if (!failedIds.isEmpty()) ui.onLog("Use case non misurati: " + String.join(", ", failedIds));
+            if (!result.failedIds.isEmpty()) ui.onLog("Use case non misurati: " + String.join(", ", result.failedIds));
+            if (!result.notReached.isEmpty()) {
+                ui.onLog("Use case non raggiunti dall'analisi (" + result.notReached.size() + "): nel modello e nei diagrammi, senza misura; "
+                        + "'Rimisura da VP' li misura: " + String.join(", ", result.notReached));
+            }
             int unmeasured = model == null ? 0 : countUnmeasuredSentences(model);
             if (unmeasured > 0) {
                 ui.onLog(unmeasured + " frasi non misurate dall'LLM (nessun data movement assegnato): sono evidenziate nella tab "
@@ -990,6 +969,7 @@ public final class CosmicAiService {
             ui.onBusyStateChanged(false);
             if (model != null && lastReport != null) ui.onAnalysisCompleted(model, lastReport);
             publishCurrentScope();
+            if (result.error != null) ui.onAnalysisFailed(result.error);   // v8.2: errore imprevisto, ma la sessione e' stata chiusa
         } catch (Exception e) {
             ui.onBusyStateChanged(false);
             ui.onAnalysisFailed(e);
@@ -2347,6 +2327,7 @@ public final class CosmicAiService {
 
     /** EDT: legge VP e prepara gli use case (nome aggiornato, nuovi use case creati nel modello). */
     private void planRemeasure(boolean onlyChanged, List<RemeasureItem> items, CosmicAnalysisListener ui) {
+        VisualFeedbackApplier.setLogSink(ui::onLog);
         IProject project = ApplicationManager.instance().getProjectManager().getProject();
         if (project == null) throw new IllegalStateException("Nessun progetto aperto in Visual Paradigm.");
         VpProjectReader.Snapshot snap = VpProjectReader.read(project);

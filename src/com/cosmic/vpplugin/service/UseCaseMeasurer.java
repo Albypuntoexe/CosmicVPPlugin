@@ -304,6 +304,20 @@ public final class UseCaseMeasurer {
         outcomes.put(id, o);
     }
 
+    /**
+     * v8.2 (P-8.1.5) - Il ruolo di uno use case SENZA misurarlo: astratto se il documento lo dichiara, altrimenti concreto se ha un processo
+     * funzionale proprio (R15, {@link #hasOwnFunctionalProcess}), frammento se no. Usa solo relazioni e testo del documento, come la
+     * classificazione strutturale di {@link #measure(String)}: serve a pianificare i diagrammi prima della prima chiamata all'LLM.
+     *
+     * @return il ruolo, o null se lo use case non esiste
+     */
+    public Role structuralRole(String id) {
+        UseCaseChunk chunk = byId.get(id);
+        if (chunk == null) return null;
+        if (chunk.meta.abstractUc) return Role.ABSTRACT;
+        return hasOwnFunctionalProcess(id) ? Role.CONCRETE : Role.FRAGMENT;
+    }
+
     /** Dimentica l'esito (anche seminato) di {@code id}: la prossima {@link #measure(String)} lo rimisura. */
     public void forget(String id) {
         outcomes.remove(id);

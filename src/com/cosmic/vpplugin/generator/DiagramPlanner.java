@@ -78,6 +78,8 @@ public final class DiagramPlanner {
     /** v8.0 (P-7.5.12) - Stereotipo di classificazione degli use case misurati e tagged value della misura (classe pura: niente API di VP). */
     public static final String MEASURE_STEREOTYPE = "COSMIC FP";
     public static final String[] MEASURE_TAGS = {"cfp", "E", "X", "R", "W"};
+    /** v8.1 - La sola riga di tagged value visibile sull'ovale misurato (larghezza massima attesa). */
+    static final String VISIBLE_TAG_SAMPLE = "{cfp = 99}";
 
     static final int CHAR_W = 7;
     static final int LINE_H = 15;
@@ -206,6 +208,39 @@ public final class DiagramPlanner {
             this.text = text;
             this.link = link;
         }
+    }
+
+    /**
+     * v8.2 (P-8.1.5) - Impronta di un piano: tutte le forme (con il loro contenitore e la geometria), i connettori e le note, in ordine.
+     * Due piani con la stessa impronta producono su VP lo stesso disegno. Serve al disegno progressivo: i diagrammi si disegnano dal
+     * documento all'inizio dell'analisi e, a fine analisi, si ridisegnano SOLO quelli il cui piano e' cambiato (riga {@code <<Violation>>},
+     * attore ricavato dalla misura).
+     */
+    public static String signature(Plan p) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(p.kind).append('|').append(p.name).append('|').append(p.owner).append("|S").append(p.system);
+        for (PackageBox b : p.packages) {
+            sb.append("|P").append(b.areaId).append('/').append(b.name).append('/').append(b.parentKey).append('/').append(b.collapsed)
+              .append('/').append(b.auxiliary).append(b);
+        }
+        for (UcBox b : p.useCases) sb.append("|U").append(b.ucId).append('/').append(b.containerKey).append('/').append(b.auxiliary).append(b);
+        for (ActorBox b : p.actors) sb.append("|A").append(b.key).append('/').append(b.name).append(b);
+        for (Link l : p.links) sb.append("|L").append(l).append('/').append(l.extensionPoint);
+        for (NoteBox n : p.notes) sb.append("|N").append(n.text).append(n);
+        return sb.toString();
+    }
+
+    /**
+     * v8.2 (P-8.1.5) - I piani di {@code now} da (ri)disegnare rispetto a quelli gia' disegnati: impronta diversa o diagramma non ancora
+     * disegnato. {@code drawn}: nome del diagramma -&gt; impronta del piano disegnato.
+     */
+    public static List<Plan> changedPlans(Map<String, String> drawn, List<Plan> now) {
+        List<Plan> out = new ArrayList<>();
+        for (Plan p : now) {
+            String before = drawn.get(p.name);
+            if (before == null || !before.equals(signature(p))) out.add(p);
+        }
+        return out;
     }
 
     /** Il piano completo di UN diagramma. */
@@ -501,11 +536,12 @@ public final class DiagramPlanner {
         int maxChars = 0;
         int lines = 0;
         if (showStereotypes && uc.isMeasurable()) {
-            // v8.0 (P-7.5.12): stereotipo di classificazione + un tagged value per riga (cfp, E, X, R, W), mostrati sulla master view
+            // v8.1 (P-8.0.3): stereotipo di classificazione + UNA riga di tagged value, "{cfp = N}" (la sola visibile sulla master view;
+            // VP scrive ogni tagged value su una riga, fra graffe: run v8.0)
             maxChars = Math.max(maxChars, ("<<" + MEASURE_STEREOTYPE + ">>").length());
             lines++;
-            maxChars = Math.max(maxChars, "cfp = 99".length());
-            lines += MEASURE_TAGS.length;
+            maxChars = Math.max(maxChars, VISIBLE_TAG_SAMPLE.length());
+            lines++;
             if (uc.violation != null && !uc.violation.isBlank()) {
                 maxChars = Math.max(maxChars, "<<Violation>>".length());
                 lines++;
@@ -638,6 +674,7 @@ public final class DiagramPlanner {
         layoutAndBox(plan, s, nodes, area.id, s.ancestorsOf(area.id));
         addActors(plan, s, model, own, area);
         addNotes(plan);
+        compactPackages(plan);
         relaxActorLines(plan);
         finish(plan);
         return plan;
@@ -672,6 +709,7 @@ public final class DiagramPlanner {
         layoutAndBox(plan, s, nodes, null, Collections.emptyList());
         addSubsystemActors(plan, s, model, sub, own);
         addNotes(plan);
+        compactPackages(plan);
         relaxActorLines(plan);
         finish(plan);
         return plan;
@@ -805,11 +843,18 @@ public final class DiagramPlanner {
         for (Node n : ownNodes) maxCol = Math.max(maxCol, n.col);
         int[] colW = new int[maxCol + 1];
         for (Node n : ownNodes) colW[n.col] = Math.max(colW[n.col], n.box.w);
+        // v8.1 (P-7.5.3) - fra la colonna c e la c+1, se la c+1 ha estensioni con una nota di condizione, lo spazio si allarga perche' la nota
+        // possa stare vicino al punto medio del connettore (dove si aggancia l'ancora, run v8.0).
+        // v8.2 (P-8.1.4) - non dell'intera nota: il punto medio sta gia' a GAP_X / 2 da ciascuna colonna, quindi basta la parte di nota che
+        // eccede meta' dello spazio. Misurato sui 17 piani di Albergate: 0 difetti come prima, ristorante largo 1433 px invece di 1856
+        // (allargando di 0 l'ancora di Remove food from meal torna ad attraversare UC-RIS-01.5).
+        int[] noteW = new int[maxCol + 1];
+        for (Node n : ownNodes) noteW[n.col] = Math.max(noteW[n.col], n.noteW);
         int x = 0;
         int[] colX = new int[maxCol + 1];
         for (int c = 0; c <= maxCol; c++) {
             colX[c] = x;
-            x += colW[c] + (c < maxCol ? GAP_X : 0);
+            x += colW[c] + (c < maxCol ? GAP_X + (noteW[c + 1] > 0 ? Math.max(0, noteW[c + 1] - GAP_X / 2) : 0) : 0);
         }
         for (Node n : ownNodes) n.box.x = colX[n.col];
         for (Node n : nodes.values()) n.box.y = (int) Math.round(n.y);
@@ -836,8 +881,12 @@ public final class DiagramPlanner {
             }
         }
         PackageBox ownBox = ownArea == null ? null : plan.pkg(ownArea);
-        // gli antenati (package padre) racchiudono il package proprio e i loro use case ausiliari, subito a destra
-        int cursorX = ownRight + (ownBox == null ? 0 : PKG_PAD);
+        // gli antenati (package padre) racchiudono il package proprio e i loro use case ausiliari, subito a destra.
+        // v8.2 (P-8.1.2) - si parte dal bordo destro REALE del contenuto proprio, che comprende lo spazio riservato alle note: dalla v8.0 una
+        // nota puo' stare a destra dell'ovale (noteCandidates: oval.right() + 10), oltre ownRight, e il package proprio si allargava fin li'
+        // mentre i package esterni partivano da ownRight (run v8.0 e v8.1, Reservation Management sopra Customers management e Book a room)
+        int ownExtent = ownContent.isEmpty() ? ownRight : Math.max(ownRight, union(ownContent).right());
+        int cursorX = ownExtent + (ownBox == null ? 0 : PKG_PAD);
         List<PackageBox> ancestorBoxes = new ArrayList<>();
         for (String anc : ancestors) {
             List<Node> members = auxGroups.remove(anc);
@@ -1426,33 +1475,111 @@ public final class DiagramPlanner {
             nb.h = NOTE_H;
             nb.y = ext.noteBelow ? ext.bottom() + NOTE_GAP : ext.y - NOTE_GAP - NOTE_H;
             int[][] cands = noteCandidates(ext, nb.w);
-            // v8.0 (P-7.5.3) - anche fuori dall'ovale, a sinistra e a destra: l'ancora verso il connettore non deve attraversare l'ovale
-            // dell'estensione (run v7.5, ristorante: Add food to meal, Remove food from meal), purche' la nota resti nel contenitore
             Box holder = ext.containerKey == null ? plan.system : plan.pkg(ext.containerKey);
-            List<Integer> xs = new ArrayList<>();
-            for (int[] c : cands) xs.add(c[0]);
-            xs.add(ext.x - nb.w - 10);
             plan.notes.add(nb);
-            // prima il lato riservato dal layout, poi quello opposto (solo se la nota resta nel contenitore e non copre nulla)
+            // candidati: sopra/sotto l'ovale dell'estensione (lato riservato dal layout, poi l'opposto), a sinistra dell'ovale e, v8.1, vicino
+            // al PUNTO MEDIO del connettore, dove VP aggancia l'ancora (run v8.0): li' l'ancora e' corta
             int reservedY = nb.y;
+            List<int[]> pos = new ArrayList<>();
             int[] ys = {reservedY, ext.noteBelow ? ext.y - NOTE_GAP - NOTE_H : ext.bottom() + NOTE_GAP};
+            for (int yi = 0; yi < ys.length; yi++) {
+                for (int[] c : cands) pos.add(new int[]{c[0], ys[yi], yi == 0 ? 0 : 1});
+                pos.add(new int[]{ext.x - nb.w - 10, ys[yi], 1});
+            }
+            double[] mid = anchorPoint(plan, l);
+            if (mid != null) {
+                int mx = (int) Math.round(mid[0]);
+                int my = (int) Math.round(mid[1]);
+                int g = 24;
+                int[][] near = {{mx + g, my - nb.h - g}, {mx - nb.w - g, my - nb.h - g}, {mx + g, my + g}, {mx - nb.w - g, my + g},
+                        {mx - nb.w / 2, my - nb.h - 2 * g}, {mx - nb.w / 2, my + 2 * g}};
+                for (int[] c : near) pos.add(new int[]{c[0], c[1], 1});
+            }
             int[] best = null;
+            double bestLen = Double.MAX_VALUE;
             int[] fallback = null;
-            for (int yi = 0; yi < ys.length && best == null; yi++) {
-                for (int xi = 0; xi < xs.size(); xi++) {
-                    nb.x = xs.get(xi);
-                    nb.y = ys[yi];
-                    boolean extra = xi >= cands.length || yi > 0;
-                    if (extra && (holder == null || !contains(holder, nb))) continue;
-                    if (crossedByAnyLink(plan, nb)) continue;
-                    if (fallback == null) fallback = new int[]{nb.x, nb.y};
-                    if (anchorCrossings(plan, nb).isEmpty()) { best = new int[]{nb.x, nb.y}; break; }
-                }
+            for (int[] c : pos) {
+                nb.x = c[0];
+                nb.y = c[1];
+                boolean extra = c[2] == 1;
+                if (extra && (holder == null || !contains(holder, nb))) continue;
+                if (crossedByAnyLink(plan, nb) || coversLabel(plan, nb)) continue;
+                if (fallback == null) fallback = new int[]{nb.x, nb.y};
+                if (!anchorCrossings(plan, nb).isEmpty()) continue;
+                double[][] sg = anchorSegment(plan, nb);
+                double len = sg == null ? 0 : Math.hypot(sg[1][0] - sg[0][0], sg[1][1] - sg[0][1]);
+                if (len < bestLen) { bestLen = len; best = new int[]{nb.x, nb.y}; }       // v8.1: l'ancora pulita piu' corta
             }
             int[] pick = best != null ? best : fallback != null ? fallback : new int[]{cands[0][0], reservedY};
             nb.x = pick[0];
             nb.y = pick[1];
         }
+    }
+
+    /**
+     * v8.2 (P-8.1.2, P-8.1.4) - Il layout riserva nel package proprio lo spazio per TUTTE le posizioni candidate delle note; scelte le note,
+     * la parte di riserva rimasta vuota a destra si toglie: il bordo destro del package torna al contenuto (forme, package figli, note) piu' il
+     * margine, e tutto cio' che sta a destra del vecchio bordo (package esterni, use case ausiliari) si sposta a sinistra dello stesso tratto.
+     * Si applica solo se il controllo di qualita' ({@link #check}) non peggiora; altrimenti il piano resta com'era. Regola generale: nessun
+     * vuoto oltre il margine del package, mai a costo di un difetto.
+     */
+    private static void compactPackages(Plan plan) {
+        for (PackageBox own : new ArrayList<>(plan.packages)) {
+            if (own.collapsed || own.auxiliary) continue;
+            List<Box> inside = new ArrayList<>();
+            for (UcBox u : plan.useCases) if (own.areaId.equals(u.containerKey)) inside.add(u);
+            for (PackageBox c : plan.packages) if (own.areaId.equals(c.parentKey)) inside.add(c);
+            for (NoteBox nb : plan.notes) if (contains(own, nb)) inside.add(nb);
+            if (inside.isEmpty()) continue;
+            int oldRight = own.right();
+            int newRight = Math.max(union(inside).right() + PKG_PAD, own.x + packageSize(own.name)[0]);
+            int delta = oldRight - newRight;
+            if (delta <= 0) continue;
+            int before = check(plan).total();
+            List<int[]> saved = new ArrayList<>();
+            List<Box> boxes = allBoxes(plan);
+            for (Box b : boxes) saved.add(new int[]{b.x, b.w});
+            for (Box b : boxes) {
+                if (b == own) b.w -= delta;
+                else if (b.x >= oldRight) b.x -= delta;
+                else if (b.right() >= oldRight && b != plan.system && b instanceof PackageBox) b.w -= delta;   // antenati che lo racchiudono
+            }
+            plan.system.w -= delta;
+            if (check(plan).total() > before) {
+                for (int i = 0; i < boxes.size(); i++) {
+                    boxes.get(i).x = saved.get(i)[0];
+                    boxes.get(i).w = saved.get(i)[1];
+                }
+            }
+        }
+    }
+
+    /** Tutte le forme del piano (System compreso), per salvare e ripristinare la geometria. */
+    private static List<Box> allBoxes(Plan plan) {
+        List<Box> out = new ArrayList<>();
+        out.add(plan.system);
+        out.addAll(plan.packages);
+        out.addAll(plan.useCases);
+        out.addAll(plan.actors);
+        out.addAll(plan.notes);
+        return out;
+    }
+
+    /** v8.1 (P-7.5.3) - Rettangolo dell'etichetta {@code <<include>>}/{@code <<extend>>} di un collegamento (a meta' del connettore), o null. */
+    static int[] labelRect(Plan plan, Link l) {
+        if (l.kind != LinkKind.INCLUDE && l.kind != LinkKind.EXTEND) return null;
+        double[] m = anchorPoint(plan, l);
+        if (m == null) return null;
+        return new int[]{(int) Math.round(m[0] - LABEL_W / 2.0), (int) Math.round(m[1] - LABEL_H / 2.0), LABEL_W, LABEL_H};
+    }
+
+    /** v8.1 - true se la nota copre l'etichetta di un connettore. */
+    static boolean coversLabel(Plan plan, NoteBox nb) {
+        for (Link l : plan.links) {
+            int[] r = labelRect(plan, l);
+            if (r != null && nb.x < r[0] + r[2] && r[0] < nb.right() && nb.y < r[1] + r[3] && r[1] < nb.bottom()) return true;
+        }
+        return false;
     }
 
     /**
@@ -1473,12 +1600,10 @@ public final class DiagramPlanner {
         return n;
     }
 
-    /** v8.0 (P-7.5.3) - Frazione del connettore, dal bordo dell'estensione, in cui si aggancia l'ancora della nota (l'etichetta sta a 0.5). */
-    static final double ANCHOR_AT = 0.25;
-
     /**
-     * v8.0 (P-7.5.3) - Punto del connettore annotato in cui si aggancia l'ancora della nota: a {@value #ANCHOR_AT} del tratto dal bordo
-     * dell'estensione (lontano dall'etichetta, che sta a meta'). Il generatore passa a VP proprio questo punto.
+     * v8.1 (P-7.5.3) - Punto del connettore annotato in cui VP aggancia l'ancora della nota: il PUNTO MEDIO del connettore (dove sta anche
+     * l'etichetta). Osservato al run v8.0 (media_wrongV8.0, ristorante): VP ha ignorato i punti passati dal generatore (al 25% del tratto)
+     * e ha agganciato tutte e tre le ancore al punto medio.
      */
     public static double[] anchorPoint(Plan plan, Link l) {
         Box a = plan.boxOf(l.from);
@@ -1486,20 +1611,25 @@ public final class DiagramPlanner {
         if (a == null || b == null) return null;
         double[] p0 = border(a, b.cx() - a.cx(), b.cy() - a.cy());
         double[] p1 = border(b, a.cx() - b.cx(), a.cy() - b.cy());
-        return new double[]{p0[0] + ANCHOR_AT * (p1[0] - p0[0]), p0[1] + ANCHOR_AT * (p1[1] - p0[1])};
-    }
-
-    /** v8.0 (P-7.5.3) - I due estremi dell'ancora: bordo della nota verso il punto di aggancio, punto di aggancio sul connettore. */
-    public static double[][] anchorSegment(Plan plan, NoteBox nb) {
-        double[] m = anchorPoint(plan, nb.link);
-        if (m == null) return null;
-        return new double[][]{border(nb, m[0] - nb.cx(), m[1] - nb.cy()), m};
+        return new double[]{(p0[0] + p1[0]) / 2, (p0[1] + p1[1]) / 2};
     }
 
     /**
-     * v8.0 (P-7.5.3) - Forme attraversate dall'ancora della nota: il segmento dal bordo della nota al punto di aggancio sul connettore
-     * annotato ({@link #anchorSegment}, gli stessi due punti che il generatore passa a VP). Un'ancora non deve passare su un ovale (nemmeno quelli dei due estremi
-     * del connettore), su un'altra nota o su un attore.
+     * v8.1 (P-7.5.3) - L'ancora come la traccia VP (run v8.0): dal punto del rettangolo della nota PIU' VICINO al punto di aggancio, fino al
+     * punto di aggancio. Al run: nota sopra il punto -&gt; segmento verticale dal bordo inferiore (Add food to meal); nota a destra alla stessa
+     * altezza -&gt; segmento orizzontale dal bordo sinistro (Remove food from meal); nota in basso a destra -&gt; dallo spigolo (Print bill).
+     */
+    public static double[][] anchorSegment(Plan plan, NoteBox nb) {
+        double[] m = anchorPoint(plan, nb.link);
+        if (m == null) return null;
+        double sx = Math.max(nb.x, Math.min(nb.right(), m[0]));
+        double sy = Math.max(nb.y, Math.min(nb.bottom(), m[1]));
+        return new double[][]{{sx, sy}, m};
+    }
+
+    /**
+     * v8.0/v8.1 (P-7.5.3) - Cosa attraversa l'ancora della nota ({@link #anchorSegment}): ovali (anche quelli dei due estremi del connettore),
+     * altre note, attori e, dalla v8.1, le LINEE degli altri connettori (al run v8.0 l'ancora di Add food to meal incrociava gli extend).
      */
     static List<String> anchorCrossings(Plan plan, NoteBox nb) {
         List<String> out = new ArrayList<>();
@@ -1516,12 +1646,37 @@ public final class DiagramPlanner {
             if (o == nb) continue;
             if (segmentHitsRect(p[0], p[1], m[0], m[1], o, 2)) out.add(o instanceof NoteBox ? "nota " + ((NoteBox) o).text : "attore " + ((ActorBox) o).name);
         }
+        for (Link l : plan.links) {
+            if (l == nb.link) continue;
+            Box a = plan.boxOf(l.from);
+            Box b = plan.boxOf(l.to);
+            if (a == null || b == null) continue;
+            double[] q0 = border(a, b.cx() - a.cx(), b.cy() - a.cy());
+            double[] q1 = border(b, a.cx() - b.cx(), a.cy() - b.cy());
+            if (segmentsCross(p, m, q0, q1)) out.add("linea " + l);
+            int[] r = labelRect(plan, l);
+            if (r != null) {
+                Box rb = new Box();
+                rb.x = r[0]; rb.y = r[1]; rb.w = r[2]; rb.h = r[3];
+                if (segmentHitsRect(p[0], p[1], m[0], m[1], rb, 0)) out.add("etichetta di " + l);
+            }
+        }
         return out;
+    }
+
+    /** true se i due segmenti si incrociano in un punto interno (gli estremi in comune non contano). */
+    static boolean segmentsCross(double[] a, double[] b, double[] c, double[] d) {
+        double d1 = orient(c, d, a), d2 = orient(c, d, b), d3 = orient(a, b, c), d4 = orient(a, b, d);
+        return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
+    }
+
+    private static double orient(double[] p, double[] q, double[] r) {
+        return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
     }
 
     private static boolean crossedByAnyLink(Plan plan, NoteBox nb) {
         for (Link l : plan.links) {
-            if (l == nb.link) continue;
+            // v8.1: anche il connettore annotato (run v8.0 / piano: la nota di Add food to meal stava sulla propria linea)
             Box a = plan.boxOf(l.from);
             Box b = plan.boxOf(l.to);
             if (a == null || b == null) continue;
@@ -1568,17 +1723,23 @@ public final class DiagramPlanner {
         public int marginalOverlaps;
         /** v8.0 (P-7.5.3) - Ancore di nota che attraversano un ovale o un'altra nota. */
         public int anchorThroughShape;
+        /** v8.2 (P-8.1.2) - Package che si sovrappongono senza che uno contenga l'altro (nel piano e nel modello). */
+        public int packageOverlaps;
+        /** v8.2 (P-8.1.3) - Package piu' grandi del loro contenuto (vuoto oltre il margine in basso o a destra). */
+        public int oversizedPackages;
         public final List<String> details = new ArrayList<>();
 
         public int total() {
-            return ovalOverlaps + lineThroughOval + labelOnOval + labelOverlaps + outsideContainer + marginalOverlaps + anchorThroughShape;
+            return ovalOverlaps + lineThroughOval + labelOnOval + labelOverlaps + outsideContainer + marginalOverlaps + anchorThroughShape
+                    + packageOverlaps + oversizedPackages;
         }
 
         @Override
         public String toString() {
             return "sovrapposizioni ovali=" + ovalOverlaps + ", linee su ovali=" + lineThroughOval + ", etichette su ovali=" + labelOnOval
                     + ", etichette sovrapposte=" + labelOverlaps + ", fuori dal contenitore=" + outsideContainer
-                    + ", sovrapposizioni marginali=" + marginalOverlaps + ", ancore su forme=" + anchorThroughShape;
+                    + ", sovrapposizioni marginali=" + marginalOverlaps + ", ancore su forme=" + anchorThroughShape
+                    + ", package sovrapposti=" + packageOverlaps + ", package sovradimensionati=" + oversizedPackages;
         }
     }
 
@@ -1598,6 +1759,10 @@ public final class DiagramPlanner {
             }
         }
         for (NoteBox nb : plan.notes) {
+            if (coversLabel(plan, nb)) {
+                q.labelOnOval++;
+                q.details.add(plan.name + ": la nota '" + nb.text + "' copre un'etichetta <<include>>/<<extend>>");
+            }
             for (UcBox u : ovals) {
                 if (intersects(nb, u, 0)) {
                     q.ovalOverlaps++;
@@ -1617,6 +1782,35 @@ public final class DiagramPlanner {
             if (parent == null || !contains(parent, p)) {
                 q.outsideContainer++;
                 q.details.add(plan.name + ": package " + p.areaId + " fuori dal contenitore");
+            }
+        }
+        // v8.2 (P-8.1.2) - due package si toccano solo se uno contiene l'altro (annidamento del modello)
+        for (int i = 0; i < plan.packages.size(); i++) {
+            for (int j = i + 1; j < plan.packages.size(); j++) {
+                PackageBox p1 = plan.packages.get(i);
+                PackageBox p2 = plan.packages.get(j);
+                if (isAncestorPackage(plan, p1, p2) || isAncestorPackage(plan, p2, p1)) continue;
+                if (intersects(p1, p2, 0)) {
+                    q.packageOverlaps++;
+                    q.details.add(plan.name + ": package sovrapposti " + p1.name + " / " + p2.name);
+                }
+            }
+        }
+        // v8.2 (P-8.1.3) - un package espanso non ha vuoto oltre il margine: il suo bordo segue il contenuto (forme e note dentro di lui)
+        for (PackageBox p : plan.packages) {
+            if (p.collapsed) continue;
+            List<Box> inside = new ArrayList<>();
+            for (UcBox u : plan.useCases) if (p.areaId.equals(u.containerKey)) inside.add(u);
+            for (PackageBox c : plan.packages) if (p.areaId.equals(c.parentKey)) inside.add(c);
+            for (NoteBox nb : plan.notes) if (p.areaId.equals(innermostContainerOf(plan, nb))) inside.add(nb);
+            if (inside.isEmpty()) continue;
+            Box c = union(inside);
+            int emptyBottom = p.bottom() - c.bottom() - PKG_PAD;
+            int emptyRight = p.right() - c.right() - PKG_PAD;
+            if (emptyBottom > OVERSIZE_TOLERANCE || (emptyRight > OVERSIZE_TOLERANCE && p.w > packageSize(p.name)[0])) {
+                q.oversizedPackages++;
+                q.details.add(plan.name + ": package " + p.name + " sovradimensionato (vuoto " + Math.max(0, emptyBottom) + " px in basso, "
+                        + Math.max(0, emptyRight) + " px a destra)");
             }
         }
         List<int[]> labels = new ArrayList<>();
@@ -1645,7 +1839,7 @@ public final class DiagramPlanner {
             for (PackageBox pb : plan.packages) if (pb.collapsed) solids.add(pb);
             for (Box o : solids) {
                 if (o == a || o == b) continue;
-                if (o instanceof NoteBox && ((NoteBox) o).link == l) continue;
+                // v8.1: anche la nota del connettore stesso (una nota attraversata dalla propria linea e' un difetto)
                 if (segmentHitsRect(p0[0], p0[1], p1[0], p1[1], o, 2)) {
                     q.lineThroughOval++;
                     q.details.add(plan.name + ": " + l + " attraversa " + (o instanceof NoteBox ? "la nota " + ((NoteBox) o).text
@@ -1679,6 +1873,20 @@ public final class DiagramPlanner {
             }
         }
         return q;
+    }
+
+    /** v8.2 - Vuoto ammesso in un package oltre il margine interno (posizioni candidate delle note, arrotondamenti). */
+    static final int OVERSIZE_TOLERANCE = 2 * 60;
+
+    /** true se {@code anc} racchiude {@code p} nella catena dei parentKey. */
+    private static boolean isAncestorPackage(Plan plan, PackageBox anc, PackageBox p) {
+        String k = p.parentKey;
+        for (int guard = 0; k != null && guard < 20; guard++) {
+            if (k.equals(anc.areaId)) return true;
+            PackageBox up = plan.pkg(k);
+            k = up == null ? null : up.parentKey;
+        }
+        return false;
     }
 
     private static boolean intersects(Box a, Box b, int pad) {

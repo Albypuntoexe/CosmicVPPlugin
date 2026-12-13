@@ -62,13 +62,20 @@ import java.util.function.Consumer;
  * <h3>v7.4 - Prima il piano, poi il disegno (causa e rimedio delle etichette "volanti")</h3>
  * Fino alla v7.3 il generatore disegnava in modo incrementale: forme su una griglia provvisoria, connettori creati subito (VP fissava
  * l'etichetta {@code <<include>>}/{@code <<extend>>} su quella geometria), poi un layout finale spostava le forme e le etichette restavano
- * dove erano nate. Ora il lavoro e' diviso in due:
+ * dove erano nate. Dalla v7.4 il lavoro e' diviso: prima il piano completo, poi il disegno in posizione definitiva.
+ *
+ * <h3>v8.2 - Disegno progressivo con geometria definitiva (P-8.1.5)</h3>
+ * Dalla v7.4 alla v8.1 tutti i diagrammi si disegnavano in {@link #finish}, a fine analisi (pagine vuote durante l'analisi, un blocco unico
+ * sull'EDT alla fine). La struttura che serve al piano viene pero' dal DOCUMENTO, non dalla misura. Ora:
  * <ol>
- *   <li>{@link #appendUseCase} crea/aggiorna SOLO il MODEL (l'{@code IUseCase} nel package della sua area): nessuna forma.</li>
- *   <li>{@link #finish} chiede a {@link DiagramPlanner} (puro Java, deterministico, verificato dai test) struttura e geometria FINALI di
- *       tutti i diagrammi e le materializza su VP nell'ordine: System, package (prima i padri), use case, attori, note; poi apre il
- *       diagramma e SOLO ALLA FINE crea i connettori, con la RICHIESTA di ricalcolo dell'etichetta (v7.5, {@code setRequestResetCaption}). Dopo, nessuna forma viene piu' spostata:
- *       ogni etichetta e' calcolata da VP sulla geometria definitiva.</li>
+ *   <li>{@link #appendUseCase} registra nel MODEL ogni use case del documento, misurato o no (scheletro), poi lo stesso use case misurato.</li>
+ *   <li>{@link #planDiagrams} pianifica tutti i diagrammi con {@link DiagramPlanner} (puro Java, deterministico, verificato dai test);
+ *       {@link #drawDiagram} ne disegna UNO per chiamata (System, package dai padri, use case, attori, note; poi apre il diagramma e SOLO
+ *       ALLA FINE crea i connettori, con la RICHIESTA di ricalcolo dell'etichetta, {@code setRequestResetCaption}); {@link #completeDrawing}
+ *       fissa master view ed extension point. Il servizio chiama i tre passi all'inizio dell'analisi, ciascuno in un proprio task sull'EDT.</li>
+ *   <li>Durante la misura cambiano solo stereotipo e tagged value delle forme ({@link VisualFeedbackApplier#applyToUseCase}).</li>
+ *   <li>{@link #finish} (fine analisi o interruzione) ripianifica sul modello finale e ridisegna da capo solo i diagrammi il cui piano e'
+ *       cambiato. Nessuna forma viene mai spostata dopo i connettori.</li>
  * </ol>
  *
  * <h3>Regole UML 2.x applicate (dal documento, mai dai nomi)</h3>
@@ -186,6 +193,8 @@ public final class UseCaseDiagramGenerator {
      * richiesta, che VP potrebbe annullare).
      */
     private final Map<String, List<IDiagramElement>> captionConnectors = new LinkedHashMap<>();
+    /** v8.1 (P-7.5.3) - Ancore create nel run: {nome del diagramma, connettore, segmento pianificato}. */
+    private final List<Object[]> anchorConnectors = new ArrayList<>();
     /** v8.0 - Richieste di etichetta del diagramma in costruzione: eseguite dopo le ancore delle note. */
     private final List<Object[]> pendingCaptions = new ArrayList<>();
     private int packageLinksAsDependency;
@@ -258,6 +267,17 @@ public final class UseCaseDiagramGenerator {
         captionDiagnostics = 0;
         captionConnectors.clear();
         pendingCaptions.clear();
+        anchorConnectors.clear();
+        pendingPlans.clear();
+        pendingDiagrams.clear();
+        drawnSignatures.clear();
+        drawnDiagrams.clear();
+        masterUseCaseViews.clear();
+        masterPackageViews.clear();
+        firstSystemView = null;
+        firstDiagram = null;
+        drawnStructure = null;
+        drawingCompleted = false;
         packageLinksAsDependency = 0;
         retiredInlineAreas = 0;
         abstractWarned = false;
@@ -265,8 +285,9 @@ public final class UseCaseDiagramGenerator {
 
     /**
      * v7.4 - Registra UN use case nel MODEL di VP: l'unico {@code IUseCase} (riusato o creato) nel package della sua area, con nome,
-     * descrizione e proprieta' "astratto". Nessuna forma: i diagrammi si disegnano tutti insieme in {@link #finish}, quando la struttura
-     * completa (package annidati, viste ausiliarie, associazioni) e' nota.
+     * descrizione e proprieta' "astratto". Nessuna forma: le forme si disegnano con {@link #planDiagrams} / {@link #drawDiagram}.
+     * v8.2 - Chiamato due volte per lo stesso use case: con lo scheletro dal documento (prima del disegno) e con lo use case misurato; la
+     * seconda volta aggiorna lo stesso {@code IUseCase} della sessione (nome, descrizione), mai un doppione.
      */
     public void appendUseCase(CosmicJsonModel model, UseCase uc) {
         FunctionalArea area = model.areaOf(uc);
@@ -277,10 +298,13 @@ public final class UseCaseDiagramGenerator {
         ensureGlobalSystem(model);
         IPackage pkg = ensureAreaPackage(area);
 
-        IUseCase ucModel = reuseUseCase(area, pkg, uc);
+        IUseCase sessionElement = useCaseElements.get(uc.id);      // v8.2: lo scheletro dal documento, ora sostituito dallo use case misurato
+        UseCase sessionDto = useCaseDtos.get(uc.id);
+        if (sessionDto != null && sessionDto != uc && uc.diagramId == null) uc.diagramId = sessionDto.diagramId;
+        IUseCase ucModel = sessionElement != null ? sessionElement : reuseUseCase(area, pkg, uc);
         String description = UseCaseDescription.build(uc);
         if (ucModel != null) {
-            reusedUseCases++;
+            if (sessionElement == null) reusedUseCases++;
             if (!Objects.equals(ucModel.getName(), uc.name)) {
                 ucModel.setName(uc.name);
             }
@@ -307,95 +331,199 @@ public final class UseCaseDiagramGenerator {
         uc.vpElementId = ucModel.getId();
     }
 
+    // ---- v8.2 (P-8.1.5) - disegno progressivo: stato fra la pianificazione, il disegno dei singoli diagrammi e la chiusura ----
+    /** Piani da disegnare (in ordine), dal modello costruito sul documento. */
+    private final List<Plan> pendingPlans = new ArrayList<>();
+    /** Diagrammi gia' preparati su VP per i piani di {@link #pendingPlans} (stesso indice; null se la preparazione e' fallita). */
+    private final List<IUseCaseDiagramUIModel> pendingDiagrams = new ArrayList<>();
+    /** Nome del diagramma -&gt; impronta del piano disegnato ({@link DiagramPlanner#signature}). */
+    private final Map<String, String> drawnSignatures = new LinkedHashMap<>();
+    /** Nome del diagramma -&gt; diagramma di VP disegnato. */
+    private final Map<String, IUseCaseDiagramUIModel> drawnDiagrams = new LinkedHashMap<>();
+    private final Map<String, IDiagramElement> masterUseCaseViews = new HashMap<>();
+    private final Map<String, IDiagramElement> masterPackageViews = new HashMap<>();
+    private IDiagramElement firstSystemView;
+    private IUseCaseDiagramUIModel firstDiagram;
+    private Structure drawnStructure;
+    private boolean drawingCompleted;
+
     /**
-     * Chiude la sessione: sistema il MODEL (proprieta' dei package, relazioni, extension point, associazioni) e disegna TUTTI i diagrammi
-     * dal piano del {@link DiagramPlanner}.
+     * v8.2 (P-8.1.5) - Prima fase del disegno, sul modello costruito dal DOCUMENTO (tutti gli use case gia' registrati con
+     * {@link #appendUseCase}, misurati o no): sistema il MODEL (proprieta' dei package, relazioni, extension point, associazioni del piano),
+     * chiede a {@link DiagramPlanner} la geometria definitiva di tutti i diagrammi e li prepara su VP (riusati e svuotati, o creati), senza
+     * ancora disegnare. Il disegno vero e' {@link #drawDiagram}, un diagramma per chiamata, cosi' fra due diagrammi l'EDT e' libero.
+     *
+     * @return quanti diagrammi ci sono da disegnare
      */
-    public void finish() {
+    public int planDiagrams() {
+        pendingPlans.clear();
+        pendingDiagrams.clear();
+        drawingCompleted = false;
         if (model == null || useCaseDtos.isEmpty()) {
             logSink.accept("Nessuno use case da disegnare.");
-            return;
+            return 0;
         }
         removeLegacySystems();
-        Structure structure = DiagramPlanner.analyze(model);
-        settleOwnership(structure);
+        drawnStructure = DiagramPlanner.analyze(model);
+        settleOwnership(drawnStructure);
         List<Plan> plans = DiagramPlanner.planAll(model);
-
-        // ---- MODEL: relazioni del documento e associazioni del piano (riusate o create), poi via quelle che il documento non giustifica ----
         Set<String> wanted = new HashSet<>();
-        ensureUseCaseRelations(structure, wanted);
+        ensureUseCaseRelations(drawnStructure, wanted);
         ensurePlannedAssociations(plans, wanted);
         removeStaleRelations(wanted);
-
-        // ---- VIEW: diagrammi (riusati e svuotati, o creati), poi il disegno dal piano ----
-        Map<Plan, IUseCaseDiagramUIModel> diagrams = new LinkedHashMap<>();
         for (Plan plan : plans) {
-            IUseCaseDiagramUIModel d = prepareDiagram(plan);
-            if (d != null) {
-                diagrams.put(plan, d);
-            }
+            pendingPlans.add(plan);
+            pendingDiagrams.add(prepareDiagram(plan));
         }
-        Map<String, IDiagramElement> masterUseCaseViews = new HashMap<>();
-        Map<String, IDiagramElement> masterPackageViews = new HashMap<>();
-        IDiagramElement firstSystemView = null;
-        IUseCaseDiagramUIModel firstDiagram = null;
-        for (Map.Entry<Plan, IUseCaseDiagramUIModel> e : diagrams.entrySet()) {
-            try {
-                IDiagramElement sys = materialize(e.getKey(), e.getValue(), masterUseCaseViews, masterPackageViews);
-                if (firstSystemView == null) {
-                    firstSystemView = sys;
-                    firstDiagram = e.getValue();
-                }
-            } catch (RuntimeException ex) {
-                logSink.accept("Diagramma '" + e.getKey().name + "': disegno non completato (" + ex + ").");
-            }
-        }
+        return pendingPlans.size();
+    }
 
-        // ---- master view: la forma "di casa" di ogni use case e di ogni package; etichette di misura solo li' ----
+    /** v8.2 (P-8.1.5) - Disegna il diagramma {@code i} pianificato da {@link #planDiagrams} (forme, poi connettori). Solo EDT. */
+    public void drawDiagram(int i) {
+        if (i < 0 || i >= pendingPlans.size()) return;
+        Plan plan = pendingPlans.get(i);
+        IUseCaseDiagramUIModel d = pendingDiagrams.get(i);
+        if (d == null) return;
+        drawPlan(plan, d, masterUseCaseViews, masterPackageViews);
+    }
+
+    /** Disegna UN piano su un diagramma preparato e ne registra l'impronta; un errore lascia il diagramma senza impronta (si ridisegna in finish). */
+    private void drawPlan(Plan plan, IUseCaseDiagramUIModel d, Map<String, IDiagramElement> ucMasters, Map<String, IDiagramElement> pkgMasters) {
+        drawnDiagrams.put(plan.name, d);
+        drawnSignatures.remove(plan.name);
+        try {
+            IDiagramElement sys = materialize(plan, d, ucMasters, pkgMasters);
+            if (firstSystemView == null || d == firstDiagram) {
+                firstSystemView = sys;
+                firstDiagram = d;
+            }
+            drawnSignatures.put(plan.name, DiagramPlanner.signature(plan));
+        } catch (RuntimeException ex) {
+            logSink.accept("Diagramma '" + plan.name + "': disegno non completato (" + ex + "); si riprova a fine analisi.");
+        }
+    }
+
+    /**
+     * v8.2 (P-8.1.5) - Chiude la prima fase del disegno: master view (le etichette di misura stanno solo li'), tagged value nascosti sulle
+     * altre viste, extension point riconciliati, proprieta' delle forme ristabilita, richiesta di etichetta ripetuta su tutti i connettori,
+     * primo diagramma aperto. Da qui in poi, durante la misura, si toccano solo stereotipo e tagged value delle forme
+     * ({@link VisualFeedbackApplier#applyToUseCase}): nessuna forma viene spostata.
+     */
+    public void completeDrawing() {
+        if (pendingPlans.isEmpty()) return;
         for (IDiagramElement v : masterUseCaseViews.values()) toBeMaster(v);
         for (IDiagramElement v : masterPackageViews.values()) toBeMaster(v);
         toBeMaster(firstSystemView);
         for (IUseCase uc : useCaseElements.values()) {
             VisualFeedbackApplier.hideMeasurementOnAuxiliaryViews(uc);
         }
-
         reconcileExtensionPoints();
-        settleOwnership(structure);                    // VP puo' riassegnare il genitore quando una forma entra nel System: si ripristina
-
-        if (layoutStyle == LayoutStyle.HIERARCHICAL || layoutStyle == LayoutStyle.ORTHOGONAL) {
-            for (Map.Entry<Plan, IUseCaseDiagramUIModel> e : diagrams.entrySet()) {
-                String mode = runVpLayoutOn(diagramManager, e.getValue(), layoutStyle, e.getKey().name, logSink);
-                try {
-                    diagramManager.layout(e.getValue(), DiagramManager.LAYOUT_LABEL);   // etichette ricalcolate DOPO il layout finale
-                } catch (RuntimeException | LinkageError ex) {
-                    logSink.accept("Diagramma '" + e.getKey().name + "': riposizionamento delle etichette non disponibile (" + ex + ").");
-                }
-                if (mode == null) {
-                    logSink.accept("Diagramma '" + e.getKey().name + "': resta la geometria del pianificatore.");
-                }
-            }
-        }
+        settleOwnership(drawnStructure);              // VP puo' riassegnare il genitore quando una forma entra nel System: si ripristina
+        runOptionalVpLayout(pendingPlans);
         // v8.0 (P-7.5.1) - riconciliazione degli extension point e proprieta' delle forme modificano il MODELLO dopo i connettori: si ripete la
-        // richiesta di etichetta su tutti i connettori del run (stesso meccanismo differito, mai resetCaption() immediato ne' setBounds)
+        // richiesta di etichetta su tutti i connettori disegnati (stesso meccanismo differito, mai resetCaption() immediato ne' setBounds)
         reissueCaptionRequests();
         if (firstDiagram != null) {
             try {
                 diagramManager.openDiagram(firstDiagram);
             } catch (RuntimeException ignored) { }
         }
-        scheduleCaptionCheck();
+        drawingCompleted = true;
+        logSink.accept("Diagrammi disegnati dal documento: " + drawnSignatures.size() + "/" + pendingPlans.size() + " ("
+                + connectorsCreated + " connettori" + (connectorsFailed > 0 ? ", " + connectorsFailed + " NON creati" : "")
+                + "). Durante la misura cambiano solo stereotipo e {cfp = N} degli use case misurati.");
+    }
+
+    /** Auto-layout di VP solo con gli stili HIERARCHICAL / ORTHOGONAL (non il default). */
+    private void runOptionalVpLayout(List<Plan> plans) {
+        if (layoutStyle != LayoutStyle.HIERARCHICAL && layoutStyle != LayoutStyle.ORTHOGONAL) return;
+        for (Plan p : plans) {
+            IUseCaseDiagramUIModel d = drawnDiagrams.get(p.name);
+            if (d == null) continue;
+            String mode = runVpLayoutOn(diagramManager, d, layoutStyle, p.name, logSink);
+            try {
+                diagramManager.layout(d, DiagramManager.LAYOUT_LABEL);   // etichette ricalcolate DOPO il layout finale
+            } catch (RuntimeException | LinkageError ex) {
+                logSink.accept("Diagramma '" + p.name + "': riposizionamento delle etichette non disponibile (" + ex + ").");
+            }
+            if (mode == null) {
+                logSink.accept("Diagramma '" + p.name + "': resta la geometria del pianificatore.");
+            }
+        }
+    }
+
+    /**
+     * Chiude la sessione, a fine analisi o a qualunque interruzione (annullamento, use case consecutivi non misurabili, errore imprevisto).
+     * v8.2 (P-8.1.5): i diagrammi sono gia' stati disegnati dal documento ({@link #planDiagrams} / {@link #drawDiagram} /
+     * {@link #completeDrawing}); qui si ripianifica sul modello FINALE e si ridisegnano da capo SOLO i diagrammi il cui piano e' cambiato
+     * (riga {@code <<Violation>>}, attore ricavato dalla misura, diagramma non disegnato per un errore). Un diagramma ridisegnato viene
+     * svuotato e rifatto con la geometria definitiva, connettori per ultimi, come al rilancio dell'analisi: nessuna forma viene spostata dopo
+     * i connettori. Se il disegno non e' mai partito (es. {@link #generate}), lo fa tutto qui.
+     */
+    public void finish() {
+        if (model == null || useCaseDtos.isEmpty()) {
+            logSink.accept("Nessuno use case da disegnare.");
+            return;
+        }
+        if (pendingPlans.isEmpty()) {
+            int n = planDiagrams();
+            for (int i = 0; i < n; i++) drawDiagram(i);
+            completeDrawing();
+        } else if (!drawingCompleted) {
+            completeDrawing();
+        }
+        Structure structure = DiagramPlanner.analyze(model);
+        settleOwnership(structure);
+        List<Plan> plans = DiagramPlanner.planAll(model);
+        Set<String> wanted = new HashSet<>();
+        ensureUseCaseRelations(structure, wanted);
+        ensurePlannedAssociations(plans, wanted);
+        removeStaleRelations(wanted);
+        List<Plan> changed = DiagramPlanner.changedPlans(drawnSignatures, plans);
+        if (!changed.isEmpty()) {
+            Map<String, IDiagramElement> ucMasters = new HashMap<>();
+            Map<String, IDiagramElement> pkgMasters = new HashMap<>();
+            List<String> names = new ArrayList<>();
+            for (Plan plan : changed) {
+                captionConnectors.remove(plan.name);
+                anchorConnectors.removeIf(an -> plan.name.equals(an[0]));
+                IUseCaseDiagramUIModel d = prepareDiagram(plan);
+                if (d == null) continue;
+                drawPlan(plan, d, ucMasters, pkgMasters);
+                names.add(plan.name);
+            }
+            for (IDiagramElement v : ucMasters.values()) toBeMaster(v);
+            for (IDiagramElement v : pkgMasters.values()) toBeMaster(v);
+            toBeMaster(firstSystemView);
+            masterUseCaseViews.putAll(ucMasters);
+            masterPackageViews.putAll(pkgMasters);
+            for (IUseCase uc : useCaseElements.values()) {
+                VisualFeedbackApplier.hideMeasurementOnAuxiliaryViews(uc);
+            }
+            reconcileExtensionPoints();
+            settleOwnership(structure);
+            runOptionalVpLayout(changed);
+            logSink.accept("Fine analisi: " + names.size() + " diagrammi ridisegnati perche' il loro piano e' cambiato con la misura " + names
+                    + " (gli altri restano come disegnati all'inizio).");
+        } else {
+            logSink.accept("Fine analisi: nessun diagramma da ridisegnare (i piani coincidono con quelli disegnati all'inizio).");
+        }
+        logAnchorMismatches();
+        if (Boolean.getBoolean("cosmic.diagnosticWalk")) {
+            walkDiagramsForDiagnostics(new ArrayList<>(drawnDiagrams.values()), firstDiagram);
+        }
 
         int areaDiagrams = 0;
-        for (Plan p : diagrams.keySet()) if (p.kind == DiagramPlanner.Kind.AREA) areaDiagrams++;
+        for (Plan p : plans) if (p.kind == DiagramPlanner.Kind.AREA) areaDiagrams++;
         int associations = 0;
         int includes = 0;
         int extendsCount = 0;
-        for (Plan p : diagrams.keySet()) {
+        for (Plan p : plans) {
             associations += p.count(LinkKind.ASSOCIATION);
             includes += p.count(LinkKind.INCLUDE);
             extendsCount += p.count(LinkKind.EXTEND);
         }
-        logSink.accept("Generati " + diagrams.size() + " diagrammi (" + (diagrams.size() - areaDiagrams) + " di sottosistema, " + areaDiagrams
+        logSink.accept("Generati " + plans.size() + " diagrammi (" + (plans.size() - areaDiagrams) + " di sottosistema, " + areaDiagrams
                 + " di area), tutti con la vista dello STESSO System \"" + (globalSystem == null ? "" : globalSystem.getName()) + "\"; "
                 + useCaseElements.size() + " use case nel modello; connettori: " + associations + " associazioni, " + includes + " <<include>>, "
                 + extendsCount + " <<extend>> (" + connectorsCreated + " creati" + (connectorsFailed > 0 ? ", " + connectorsFailed + " NON creati" : "")
@@ -409,6 +537,11 @@ public final class UseCaseDiagramGenerator {
                 + "l'associazione verso un package)" : "")
                 + (retiredInlineAreas > 0 ? "; " + retiredInlineAreas + " package/diagrammi di aree 'inline' ritirati (lo use case e' nel sottosistema)" : "")
                 + (legacyUseCasesMoved > 0 ? "; " + legacyUseCasesMoved + " use case spostati dai System Boundary per-area" : "") + ".");
+    }
+
+    /** v8.2 - L'elemento VP (gia' registrato in questa sessione) di uno use case, o null. */
+    public IUseCase useCaseElement(String ucId) {
+        return useCaseElements.get(ucId);
     }
 
     /** Scorciatoia "a lotto": begin + appendUseCase per ogni use case + finish. */
@@ -1247,9 +1380,11 @@ public final class UseCaseDiagramGenerator {
      */
     private IUseCaseDiagramUIModel prepareDiagram(Plan plan) {
         IPackage owner = ownerOf(plan);
-        IUseCaseDiagramUIModel diagram = null;
+        // v8.2 - il diagramma gia' disegnato in questa sessione (ridisegno a fine analisi): mai un doppione
+        IUseCaseDiagramUIModel diagram = drawnDiagrams.get(plan.name);
+        boolean sameSession = diagram != null;
         FunctionalArea area = plan.kind == DiagramPlanner.Kind.AREA ? model.findArea(plan.owner) : null;
-        if (area != null) {
+        if (diagram == null && area != null) {
             FunctionalArea before = previousModel == null ? null : previousModel.findArea(area.id);
             String id = before != null && before.diagramId != null ? before.diagramId : area.diagramId;
             if (id != null) {
@@ -1278,7 +1413,7 @@ public final class UseCaseDiagramGenerator {
                 diagram = (IUseCaseDiagramUIModel) diagramManager.createDiagram(diagramType);
                 if (owner != null) owner.addSubDiagram(diagram);
             } else {
-                reusedDiagrams++;
+                if (!sameSession) reusedDiagrams++;
                 if (owner != null && !Objects.equals(VpModelLookup.idOf(diagram.getParentModel()), owner.getId())) {
                     owner.addSubDiagram(diagram);
                 }
@@ -1419,6 +1554,10 @@ public final class UseCaseDiagramGenerator {
             }
             noteViews.put(nb, v);
         }
+        // v8.2 (P-8.1.3) - i contenitori riprendono i bordi del piano DOPO il loro contenuto (prima dei connettori): run v8.1, Charge for services,
+        // package pianificato 778x472 e disegnato da VP alto ~834 px con le forme interne nelle posizioni del piano
+        reapplyContainerBounds(plan, sysView, views);
+        logContainerMismatch(plan, sysView, views, "dopo le forme");
         if (plan.kind == DiagramPlanner.Kind.SUBSYSTEM) {
             for (FunctionalArea a : model.functionalAreas()) {
                 if (plan.owner.equals(a.subsystem == null ? "" : a.subsystem.trim()) && areaPackages.get(a.id) == null) {
@@ -1464,7 +1603,43 @@ public final class UseCaseDiagramGenerator {
             withCaption.add((IDiagramElement) pc[1]);
         }
         pendingCaptions.clear();
+        logContainerMismatch(plan, sysView, views, "dopo i connettori");
         return sysView;
+    }
+
+    /** v8.2 (P-8.1.3) - Bordi pianificati di package (dal piu' interno) e System, riapplicati dopo che il contenuto e' stato creato e collocato. */
+    private void reapplyContainerBounds(Plan plan, IDiagramElement sysView, Map<String, IDiagramElement> views) {
+        List<PackageBox> packages = new ArrayList<>(plan.packages);
+        packages.sort((a, b) -> Integer.compare(depthOf(plan, b), depthOf(plan, a)));
+        for (PackageBox pb : packages) {
+            IDiagramElement v = views.get("pkg:" + pb.areaId);
+            if (v != null) quietly(() -> place(v, pb));
+        }
+        quietly(() -> place(sysView, plan.system));
+    }
+
+    /**
+     * v8.2 (P-8.1.3) - Una riga di log SOLO per i contenitori (System, package) che su VP hanno dimensioni diverse dal piano (oltre 2 px). Valore atteso
+     * diverso fra i diagrammi: nessuna riga dove il package e' disegnato come pianificato (gli altri 16 diagrammi del run v8.1), una riga per
+     * Charge for services se VP lo allarga ancora; "dopo le forme" o "dopo i connettori" dice in quale fase.
+     */
+    private void logContainerMismatch(Plan plan, IDiagramElement sysView, Map<String, IDiagramElement> views, String phase) {
+        StringBuilder sb = new StringBuilder();
+        appendMismatch(sb, "System", sysView, plan.system);
+        for (PackageBox pb : plan.packages) appendMismatch(sb, "package " + pb.name, views.get("pkg:" + pb.areaId), pb);
+        if (sb.length() > 0) logSink.accept("Geometria [" + plan.name + "] " + phase + ": su VP diversa dal piano: " + sb + ".");
+    }
+
+    private static void appendMismatch(StringBuilder sb, String what, IDiagramElement v, Box b) {
+        if (v == null) return;
+        try {
+            // solo la DIMENSIONE: la posizione di una forma annidata potrebbe essere relativa al contenitore e differire ovunque
+            if (Math.abs(v.getWidth() - b.w) > 2 || Math.abs(v.getHeight() - b.h) > 2) {
+                sb.append(sb.length() == 0 ? "" : "; ").append(what).append(" piano ").append(b.x).append(",").append(b.y).append(" ").append(b.w)
+                  .append("x").append(b.h).append(", VP ").append(v.getX()).append(",").append(v.getY()).append(" ").append(v.getWidth()).append("x")
+                  .append(v.getHeight());
+            }
+        } catch (RuntimeException ignored) { /* vista eliminata */ }
     }
 
     private static int depthOf(Plan plan, PackageBox pb) {
@@ -1608,8 +1783,12 @@ public final class UseCaseDiagramGenerator {
                 new Point((int) Math.round(segment[0][0]), (int) Math.round(segment[0][1])),
                 new Point((int) Math.round(segment[1][0]), (int) Math.round(segment[1][1]))};
         try {
-            if (diagramManager.createConnector(diagram, a, noteView, target, points) != null) return;
-            if (points != null && diagramManager.createConnector(diagram, a, noteView, target, null) != null) return;
+            IDiagramElement c = diagramManager.createConnector(diagram, a, noteView, target, points);
+            if (c == null && points != null) c = diagramManager.createConnector(diagram, a, noteView, target, null);
+            if (c != null) {
+                anchorConnectors.add(new Object[]{diagram.getName(), c, segment, target});      // v8.1/v8.2: ancora reale e connettore annotato
+                return;
+            }
         } catch (RuntimeException ignored) { /* si elimina sotto */ }
         quietly(a::delete);
         logSink.accept("Nota di condizione: ancora non creata da VP (la condizione resta comunque nell'IExtend del modello).");
@@ -2019,29 +2198,150 @@ public final class UseCaseDiagramGenerator {
         if (n > 0) logSink.accept("Etichette <<include>>/<<extend>>: richiesta di ricalcolo ripetuta su " + n + " connettori a fine disegno.");
     }
 
+    /** v8.1 - Attesa dopo l'apertura di un diagramma prima di rileggerne la geometria (VP elabora le richieste al disegno della vista). */
+    static final int DIAGNOSTIC_DELAY_MS = 700;
+
     /**
-     * v8.0 (P-7.5.1) - Diagnostica per il run reale: dopo che VP ha elaborato gli eventi in coda, conta per ogni diagramma le etichette ancora
-     * senza geometria (0x0). Un diagramma con etichette 0x0 dopo l'apertura e' quello in cui la richiesta non e' stata eseguita.
+     * v8.1 (P-7.5.1, P-7.5.3) - DATI VERI dal run. La diagnostica della v8.0 leggeva le caption subito dopo il disegno, quando nessun diagramma
+     * era ancora stato visualizzato: segnava 0x0 per tutti i 14 diagrammi con etichette e non distingueva nulla. Ora ogni diagramma viene
+     * APERTO ({@code openDiagram}), si attende che VP lo disegni e si rileggono: le richieste di ricalcolo ancora pendenti
+     * ({@code isRequestResetCaption}), le caption senza geometria, la posizione della prima caption, i contenitori degli estremi dei connettori
+     * e, per le note, i punti reali dell'ancora contro quelli pianificati. Una riga per diagramma: il confronto fra "Hotel stay" / "Charge for
+     * services" e gli altri diagrammi si fa sul log, senza ipotesi.
+     * v8.2 (P-8.1.1, P-7.5.1) - NON piu' nel run normale: al run v8.1 ha dato la stessa riga per tutti i diagrammi (nessuna distinzione) e
+     * riapriva i 17 diagrammi a fine analisi, probabile causa degli scatti. Resta solo con {@code -Dcosmic.diagnosticWalk=true}.
      */
-    private void scheduleCaptionCheck() {
-        final Map<String, List<IDiagramElement>> snapshot = new LinkedHashMap<>(captionConnectors);
+    private void walkDiagramsForDiagnostics(final List<IUseCaseDiagramUIModel> all, final IUseCaseDiagramUIModel backTo) {
+        final List<IUseCaseDiagramUIModel> queue = new ArrayList<>();
+        for (IUseCaseDiagramUIModel d : all) {
+            if (d != null && captionConnectors.containsKey(d.getName())) queue.add(d);
+        }
+        final Map<String, List<IDiagramElement>> captions = new LinkedHashMap<>(captionConnectors);
+        final List<Object[]> anchors = new ArrayList<>(anchorConnectors);
         final java.util.function.Consumer<String> sink = logSink;
-        javax.swing.SwingUtilities.invokeLater(() -> javax.swing.SwingUtilities.invokeLater(() -> {
-            List<String> pending = new ArrayList<>();
-            for (Map.Entry<String, List<IDiagramElement>> e : snapshot.entrySet()) {
-                int zero = 0;
-                for (IDiagramElement c : e.getValue()) {
-                    try {
-                        ICaptionUIModel cap = c.getCaptionUIModel();
-                        if (cap != null && cap.getWidth() <= 0 && cap.getHeight() <= 0) zero++;
-                    } catch (RuntimeException ignored) { }
-                }
-                if (zero > 0) pending.add(e.getKey() + " " + zero + "/" + e.getValue().size());
+        if (queue.isEmpty()) return;
+        sink.accept("Diagnostica etichette/ancore: apro i " + queue.size() + " diagrammi con etichette uno alla volta e rileggo la geometria dopo "
+                + DIAGNOSTIC_DELAY_MS + " ms.");
+        final int[] index = {0};
+        final Runnable[] step = new Runnable[1];
+        step[0] = () -> {
+            if (index[0] >= queue.size()) {
+                try {
+                    if (backTo != null) diagramManager.openDiagram(backTo);
+                } catch (RuntimeException ignored) { }
+                return;
             }
-            sink.accept(pending.isEmpty() ? "Diagnostica etichette: tutte le etichette hanno una geometria calcolata da VP."
-                    : "Diagnostica etichette: etichette ancora senza geometria (0x0) dopo il disegno (diagramma etichette/totale): " + pending
-                    + ". Aprire il diagramma le fa calcolare; se restano 0x0 la richiesta non e' stata eseguita.");
-        }));
+            final IUseCaseDiagramUIModel d = queue.get(index[0]++);
+            try {
+                diagramManager.openDiagram(d);
+            } catch (RuntimeException ignored) { }
+            javax.swing.Timer t = new javax.swing.Timer(DIAGNOSTIC_DELAY_MS, ev -> {
+                try {
+                    sink.accept(describeCaptions(d.getName(), captions.get(d.getName())));
+                    for (Object[] an : anchors) {
+                        if (d.getName().equals(an[0])) sink.accept(describeAnchor(d.getName(), (IDiagramElement) an[1], (double[][]) an[2]));
+                    }
+                } catch (RuntimeException ex) {
+                    sink.accept("Diagnostica di '" + d.getName() + "' non riuscita: " + ex);
+                }
+                step[0].run();
+            });
+            t.setRepeats(false);
+            t.start();
+        };
+        javax.swing.SwingUtilities.invokeLater(step[0]);
+    }
+
+    /** Una riga: richieste pendenti, caption 0x0, caption in (0,0), prima caption, contenitori degli estremi (System / package / altro). */
+    private static String describeCaptions(String diagram, List<IDiagramElement> list) {
+        int pending = 0, zero = 0, origin = 0, visible = 0;
+        Map<String, Integer> ends = new LinkedHashMap<>();
+        String first = "-";
+        for (IDiagramElement c : list) {
+            try {
+                if (c.isRequestResetCaption()) pending++;
+                ICaptionUIModel cap = c.getCaptionUIModel();
+                if (cap != null) {
+                    if (cap.isVisible()) visible++;
+                    if (cap.getWidth() <= 0 && cap.getHeight() <= 0) zero++;
+                    if (cap.getX() <= 0 && cap.getY() <= 0) origin++;
+                    if ("-".equals(first)) {
+                        first = "(" + cap.getX() + "," + cap.getY() + " " + cap.getWidth() + "x" + cap.getHeight() + ", lato " + cap.getSide()
+                                + ", connettore " + c.getX() + "," + c.getY() + " " + c.getWidth() + "x" + c.getHeight() + ")";
+                    }
+                }
+                if (c instanceof com.vp.plugin.diagram.IConnectorUIModel) {
+                    com.vp.plugin.diagram.IConnectorUIModel cc = (com.vp.plugin.diagram.IConnectorUIModel) c;
+                    ends.merge(containerKind(cc.getFromShape()) + "->" + containerKind(cc.getToShape()), 1, Integer::sum);
+                }
+            } catch (RuntimeException ignored) { }
+        }
+        return "Diagnostica etichette [" + diagram + "]: " + list.size() + " etichette; richieste ancora pendenti " + pending + "; senza geometria (0x0) "
+                + zero + "; in (0,0) " + origin + "; visibili " + visible + "; prima " + first + "; estremi " + ends + ".";
+    }
+
+    private static String containerKind(com.vp.plugin.diagram.IShapeUIModel shape) {
+        if (shape == null) return "?";
+        try {
+            IDiagramElement parent = shape.getParent();
+            if (parent == null) return "diagramma";
+            IModelElement m = parent.getModelElement();
+            if (m instanceof com.vp.plugin.model.ISystem) return "System";
+            if (m instanceof IPackage) return "package";
+            return parent.getClass().getSimpleName();
+        } catch (RuntimeException e) {
+            return "?";
+        }
+    }
+
+    /**
+     * v8.2 (P-7.5.3, P-8.1.4) - A fine analisi, senza aprire diagrammi: una riga SOLO per le ancore i cui punti su VP differiscono dal piano
+     * (oltre 2 px), con i punti reali del connettore annotato. Run v8.1 (log dell'utente): le 4 ancore identiche al piano stanno tutte su
+     * connettori ORIZZONTALI, le 7 diverse tutte su connettori OBLIQUI, con l'arrivo 22-46 px fuori dalla retta pianificata: VP traccia i
+     * connettori obliqui diversamente dal piano. I punti del connettore servono a modellare come.
+     */
+    private void logAnchorMismatches() {
+        int same = 0;
+        for (Object[] an : anchorConnectors) {
+            IDiagramElement c = (IDiagramElement) an[1];
+            double[][] planned = (double[][]) an[2];
+            Point[] pts = null;
+            try {
+                if (c instanceof com.vp.plugin.diagram.IConnectorUIModel) pts = ((com.vp.plugin.diagram.IConnectorUIModel) c).getPoints();
+            } catch (RuntimeException ignored) { /* ancora eliminata (diagramma ridisegnato) */ }
+            if (pts == null || pts.length < 2 || planned == null) continue;
+            Point a = pts[0];
+            Point b = pts[pts.length - 1];
+            boolean equal = Math.abs(a.x - planned[0][0]) <= 2 && Math.abs(a.y - planned[0][1]) <= 2
+                    && Math.abs(b.x - planned[1][0]) <= 2 && Math.abs(b.y - planned[1][1]) <= 2;
+            if (equal) same++;
+            else logSink.accept(describeAnchor((String) an[0], c, planned) + " Connettore annotato su VP: " + pointsOf(an.length > 3 ? an[3] : null) + ".");
+        }
+        if (!anchorConnectors.isEmpty()) logSink.accept("Ancore delle note: " + same + "/" + anchorConnectors.size() + " come pianificate.");
+    }
+
+    /** v8.2 - I punti reali di un connettore ("?" se non e' un connettore o e' stato eliminato). */
+    private static String pointsOf(Object connector) {
+        StringBuilder sb = new StringBuilder();
+        try {
+            if (connector instanceof com.vp.plugin.diagram.IConnectorUIModel) {
+                Point[] pts = ((com.vp.plugin.diagram.IConnectorUIModel) connector).getPoints();
+                if (pts != null) for (Point p : pts) sb.append(sb.length() == 0 ? "" : " ").append("(").append(p.x).append(",").append(p.y).append(")");
+            }
+        } catch (RuntimeException ignored) { /* eliminato */ }
+        return sb.length() == 0 ? "?" : sb.toString();
+    }
+
+    /** Punti reali dell'ancora di una nota contro il segmento pianificato (bordo della nota -> punto medio del connettore). */
+    private static String describeAnchor(String diagram, IDiagramElement anchor, double[][] planned) {
+        StringBuilder real = new StringBuilder();
+        if (anchor instanceof com.vp.plugin.diagram.IConnectorUIModel) {
+            Point[] pts = ((com.vp.plugin.diagram.IConnectorUIModel) anchor).getPoints();
+            if (pts != null) for (Point p : pts) real.append(real.length() == 0 ? "" : " ").append("(").append(p.x).append(",").append(p.y).append(")");
+        }
+        String plan = planned == null ? "-" : "(" + Math.round(planned[0][0]) + "," + Math.round(planned[0][1]) + ") (" + Math.round(planned[1][0])
+                + "," + Math.round(planned[1][1]) + ")";
+        return "Diagnostica ancora [" + diagram + "]: reale " + (real.length() == 0 ? "?" : real) + ", pianificata " + plan + ".";
     }
 
     private enum InvocationResult { NOT_FOUND, INVOKED_NULL }

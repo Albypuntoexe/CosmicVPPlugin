@@ -28,7 +28,9 @@ import java.util.Map;
  * {@code <<datastore>>}...). Ora:
  * <ul>
  *   <li>un solo stereotipo di classificazione {@value #CLASSIFIER_STEREOTYPE} sugli use case misurati;</li>
- *   <li>i tagged value {@code cfp}, {@code E}, {@code X}, {@code R}, {@code W} con i valori della misura, mostrati sulla forma (master view);</li>
+ *   <li>i tagged value {@code cfp}, {@code E}, {@code X}, {@code R}, {@code W} con i valori della misura nel MODELLO; v8.1 (P-8.0.3): sulla forma
+ *       si vede solo {@code {cfp = N}}, solo sulla master view di uno use case misurato; tutti gli altri tagged value (E/X/R/W e quelli
+ *       predefiniti di VP) sono nascosti, nessun interruttore a livello di diagramma;</li>
  *   <li>{@code <<Violation>>} resta uno stereotipo (classifica lo use case come non conforme);</li>
  *   <li>nessun valore sugli elementi non misurabili (astratti, raggiungibili solo tramite include);</li>
  *   <li>idempotenza: i vecchi stereotipi {@code CFP:n} vengono tolti dagli use case e cancellati dal modello.</li>
@@ -45,6 +47,22 @@ public final class VisualFeedbackApplier {
     private static final String VIOLATION_STEREOTYPE_PREFIX = "Violation";
 
     private VisualFeedbackApplier() { }
+
+    /** v8.1 - Destinazione delle righe di diagnostica nel log del plugin (EDT). */
+    private static volatile java.util.function.Consumer<String> logSink = m -> System.out.println("[COSMIC AI][visual] " + m);
+    private static volatile boolean tagDiagnosticDone;
+
+    /** v8.1 - Collega il log del plugin e riattiva la diagnostica dei tagged value per la nuova esecuzione. */
+    public static void setLogSink(java.util.function.Consumer<String> sink) {
+        logSink = sink != null ? sink : (m -> System.out.println("[COSMIC AI][visual] " + m));
+        tagDiagnosticDone = false;
+    }
+
+    private static void log(String m) {
+        try {
+            logSink.accept(m);
+        } catch (RuntimeException ignored) { }
+    }
 
     /** Applica CFP + violazioni a TUTTI gli use case del modello (uso: ricalcoli globali). */
     public static void applyAll(CosmicJsonModel model, CosmicReport report) {
@@ -119,12 +137,21 @@ public final class VisualFeedbackApplier {
                     }
                 }
             }
-            java.util.List<String> tagIds = new java.util.ArrayList<>();
+            // v8.1 (P-8.0.3) - sulla forma si vede UNA sola riga, {cfp = N}, e solo sulla master view di uno use case misurato. Tutti gli altri
+            // tagged value del contenitore (E, X, R, W e quelli predefiniti di VP: Level, Complexity, Author...) sono nascosti per id.
             ITaggedValueContainer tags = ucModel.getTaggedValues();
+            java.util.List<String> allIds = new java.util.ArrayList<>();
+            java.util.List<String> names = new java.util.ArrayList<>();
+            String cfpId = null;
             if (tags != null) {
-                for (String name : MEASURE_TAGS) {
-                    ITaggedValue tv = tags.getTaggedValueByName(name);
-                    if (tv != null && tv.getId() != null) tagIds.add(tv.getId());
+                ITaggedValue[] arr = tags.toTaggedValueArray();
+                if (arr != null) {
+                    for (ITaggedValue tv : arr) {
+                        if (tv == null || tv.getId() == null) continue;
+                        allIds.add(tv.getId());
+                        names.add(tv.getName());
+                        if (MEASURE_TAGS[0].equals(tv.getName())) cfpId = tv.getId();
+                    }
                 }
             }
             com.vp.plugin.diagram.IDiagramElement[] views = ucModel.getDiagramElements();
@@ -137,12 +164,27 @@ public final class VisualFeedbackApplier {
                 }
                 com.vp.plugin.diagram.IShapeUIModel shape = (com.vp.plugin.diagram.IShapeUIModel) view;
                 shape.setHiddenStereotypeIds(view.isMasterView() ? new String[0] : ids.toArray(new String[0]));
-                // v8.0 - i tagged value della misura si leggono solo sulla master view (stessa regola degli stereotipi)
                 try {
-                    shape.setShowTaggedValues(com.vp.plugin.diagram.IShapeUIModel.SHOW_TAGGED_VALUES_CUSTOMIZED);
-                    shape.setHiddenTaggedValueIds(view.isMasterView() ? new String[0] : tagIds.toArray(new String[0]));
-                    if (view.isMasterView() && !tagIds.isEmpty() && view.getDiagramUIModel() != null) {
-                        view.getDiagramUIModel().setShowTaggedValues(true);
+                    // nessun interruttore a livello di diagramma: quello acceso dalla v8.0 (salvato nel progetto) torna spento, il default di VP
+                    com.vp.plugin.diagram.IDiagramUIModel d = view.getDiagramUIModel();
+                    if (d != null && d.isShowTaggedValues()) d.setShowTaggedValues(false);
+                    boolean showCfp = view.isMasterView() && cfpId != null;
+                    if (showCfp) {
+                        java.util.List<String> hidden = new java.util.ArrayList<>(allIds);
+                        hidden.remove(cfpId);
+                        shape.setShowTaggedValues(com.vp.plugin.diagram.IShapeUIModel.SHOW_TAGGED_VALUES_CUSTOMIZED);
+                        shape.setHiddenTaggedValueIds(hidden.toArray(new String[0]));
+                        if (!tagDiagnosticDone) {
+                            tagDiagnosticDone = true;
+                            String[] back = shape.getHiddenTaggedValueIds();
+                            log("Diagnostica tagged value (" + ucModel.getName() + "): nel contenitore " + names + "; forma "
+                                    + (shape.getShowTaggedValues() == com.vp.plugin.diagram.IShapeUIModel.SHOW_TAGGED_VALUES_CUSTOMIZED ? "personalizzata" : "segue il diagramma")
+                                    + ", nascosti " + (back == null ? 0 : back.length) + "/" + allIds.size() + " (visibile solo cfp).");
+                        }
+                    } else {
+                        // vista ausiliaria o use case non misurato: segue il diagramma, che non mostra tagged value (default di VP, come fino alla v7.5)
+                        shape.setShowTaggedValues(com.vp.plugin.diagram.IShapeUIModel.SHOW_TAGGED_VALUES_FOLLOW_DIAGRAM);
+                        shape.setHiddenTaggedValueIds(allIds.toArray(new String[0]));
                     }
                 } catch (Exception tvEx) {
                     System.out.println("[COSMIC AI][visual] Impossibile impostare la visibilita' dei tagged value: " + tvEx);
