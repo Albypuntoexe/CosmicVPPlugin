@@ -1728,7 +1728,10 @@ public final class UseCaseDiagramGenerator {
             connectorsFailed++;
             return null;
         }
-        IDiagramElement c = connect(diagram, rel, a, b, boxA, boxB);
+        // v8.4 - punti intermedi del piano (associazioni instradate, parentesi fra use case della colonna), nel verso del connettore su VP
+        List<int[]> wps = new ArrayList<>(l.waypoints);
+        if (a != from) java.util.Collections.reverse(wps);
+        IDiagramElement c = connect(diagram, rel, a, b, boxA, boxB, wps);
         if (c == null && l.kind == LinkKind.PACKAGE_LINK && rel instanceof IAssociation) {
             // VP non accetta l'associazione verso un package: la si sostituisce con la dipendenza (stesso verso, attore -> package)
             IModelElement actor = from.getModelElement();
@@ -1740,7 +1743,7 @@ public final class UseCaseDiagramGenerator {
             dep.setTo(pkg);
             relationModels.put("plink|" + actor.getId() + "|" + pkg.getId(), dep);
             packageLinksAsDependency++;
-            c = connect(diagram, dep, a, b, boxA, boxB);
+            c = connect(diagram, dep, a, b, boxA, boxB, null);
         }
         if (c == null) {
             connectorsFailed++;
@@ -1759,10 +1762,23 @@ public final class UseCaseDiagramGenerator {
         return m == null ? null : m.getId();
     }
 
+    /**
+     * Connettore fra due forme. v8.4 (P-8.3.1) - {@code waypoints}: punti intermedi del percorso pianificato (associazioni che aggirano gli
+     * ovali, {@link DiagramPlanner#routeAssociations}); i punti passati a VP sono bordo di partenza, punti intermedi, bordo di arrivo.
+     */
     private IDiagramElement connect(IUseCaseDiagramUIModel diagram, IModelElement rel, IDiagramElement from, IDiagramElement to,
-                                    Box fromBox, Box toBox) {
+                                    Box fromBox, Box toBox, List<int[]> waypoints) {
         Point[] points = null;
-        if (fromBox != null && toBox != null) {
+        if (fromBox != null && toBox != null && waypoints != null && !waypoints.isEmpty()) {
+            int[] first = waypoints.get(0);
+            int[] last = waypoints.get(waypoints.size() - 1);
+            double[] p0 = DiagramPlanner.border(fromBox, first[0] - fromBox.cx(), first[1] - fromBox.cy());
+            double[] p1 = DiagramPlanner.border(toBox, last[0] - toBox.cx(), last[1] - toBox.cy());
+            points = new Point[waypoints.size() + 2];
+            points[0] = new Point((int) Math.round(p0[0]), (int) Math.round(p0[1]));
+            for (int i = 0; i < waypoints.size(); i++) points[i + 1] = new Point(waypoints.get(i)[0], waypoints.get(i)[1]);
+            points[points.length - 1] = new Point((int) Math.round(p1[0]), (int) Math.round(p1[1]));
+        } else if (fromBox != null && toBox != null) {
             double[] p0 = DiagramPlanner.border(fromBox, toBox.cx() - fromBox.cx(), toBox.cy() - fromBox.cy());
             double[] p1 = DiagramPlanner.border(toBox, fromBox.cx() - toBox.cx(), fromBox.cy() - toBox.cy());
             points = new Point[]{new Point((int) Math.round(p0[0]), (int) Math.round(p0[1])),
