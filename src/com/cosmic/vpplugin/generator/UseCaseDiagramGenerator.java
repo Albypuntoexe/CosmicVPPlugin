@@ -1060,16 +1060,21 @@ public final class UseCaseDiagramGenerator {
             for (String inc : uc.includesIds) {
                 IUseCase target = useCaseElements.get(inc);
                 if (target == null || inc.equals(uc.id)) continue;
-                IModelElement rel = include(self, target);
-                relationModels.put("include|" + uc.id + "|" + inc, rel);
+                // v8.3 (P-8.2.1) - prima la relazione gia' creata in QUESTA sessione: l'indice dell'esistente e' la fotografia di inizio sessione
+                // e non la contiene, quindi il secondo passaggio (fine analisi) la ricreava
+                String key = "include|" + uc.id + "|" + inc;
+                IModelElement rel = relationModels.get(key);
+                if (rel == null) rel = include(self, target);
+                relationModels.put(key, rel);
                 wanted.add(rel.getId());
             }
             for (ExtendRelation ext : uc.extendsList) {
                 IUseCase base = ext.targetId == null ? null : useCaseElements.get(ext.targetId);
                 if (base == null || ext.targetId.equals(uc.id)) continue;
                 String condition = DiagramPlanner.extendCondition(uc, useCaseDtos.get(ext.targetId), s);
-                IModelElement rel = extend(base, self, uc.id, ext.extensionPoint, condition);
-                relationModels.put("extend|" + uc.id + "|" + ext.targetId, rel);
+                String key = "extend|" + uc.id + "|" + ext.targetId;
+                IModelElement rel = extend(base, self, uc.id, ext.extensionPoint, condition, relationModels.get(key));
+                relationModels.put(key, rel);
                 wanted.add(rel.getId());
             }
             for (String child : uc.generalizesIds) {
@@ -1099,9 +1104,10 @@ public final class UseCaseDiagramGenerator {
      * compartimento "extension points" cadono su "from". L'extension point ha il nome reale dell'estensione ed e' creato PRIMA di agganciarlo
      * (senza, VP inventa il segnaposto "ExtensionPoint"). La condizione derivata dagli attori sta nel modello ({@code setCondition}).
      */
-    private IModelElement extend(IUseCase base, IUseCase extension, String extensionId, String documentLabel, String condition) {
-        IModelElement reversed = index().relationElement("extend", extension, base);
-        IModelElement found = index().relationElement("extend", base, extension);
+    private IModelElement extend(IUseCase base, IUseCase extension, String extensionId, String documentLabel, String condition,
+                                 IModelElement createdThisSession) {
+        IModelElement reversed = createdThisSession != null ? null : index().relationElement("extend", extension, base);
+        IModelElement found = createdThisSession != null ? createdThisSession : index().relationElement("extend", base, extension);
         if (found == null && reversed != null) {
             try {
                 reversed.delete();

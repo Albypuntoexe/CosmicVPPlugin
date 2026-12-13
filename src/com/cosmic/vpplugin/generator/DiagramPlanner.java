@@ -495,13 +495,16 @@ public final class DiagramPlanner {
     }
 
     /**
-     * Regola delle associazioni (UML 2.x): l'attore e' associato allo use case che AVVIA direttamente. Uno use case e' associato se e' concreto
-     * (non astratto: le associazioni passano ai figli; non frammento Caso A) e se e' un punto di ingresso del suo package (non incluso da uno
-     * use case del package, non estensione di uno use case del package: in entrambi i casi l'attore lo raggiunge attraverso il base).
+     * v8.3 - Regola delle associazioni: ogni use case che e' un processo funzionale COSMIC e' associato ai suoi functional user (i Primary
+     * actor del documento); i frammenti e gli use case astratti no (le associazioni dell'astratto passano ai figli concreti).
+     * <p>Fondamento: [UML-paper] R7 (functional user = attore associato), R12 (ogni associazione attore - use case e' un triggering event
+     * candidato), R15 (ogni use case associato al functional user e' un FP candidato). Rileggendo il diagramma con queste regole si devono
+     * ritrovare esattamente gli FP misurati, ne' uno di piu' ne' uno di meno. Fino alla v8.2 erano associati solo i "punti d'ingresso del
+     * package", come nei disegni del documento: le estensioni con il proprio pulsante (View room details, Edit room details, Cancel
+     * reservation...) portavano {@code <<COSMIC FP>>} senza alcun functional user, e il diagramma contraddiceva la propria misura.</p>
      */
     public static boolean isAssociable(Structure s, UseCase uc) {
-        if (uc == null || uc.abstractUc || uc.fragment) return false;
-        return isPackageRoot(s, uc.id);
+        return uc != null && !uc.abstractUc && !uc.fragment;
     }
 
     // ------------------------------------------------------------------ dimensioni degli ovali
@@ -759,18 +762,31 @@ public final class DiagramPlanner {
     }
 
     /**
-     * Condizione di un {@code <<extend>>} derivata dagli attori dichiarati: se gli attori dell'estensione sono un sottoinsieme PROPRIO di quelli
-     * del base, l'estensione vale solo per loro ("actor Operator"). Regola generale (nessun nome cablato); null se non si applica.
+     * v8.3 - Condizione di un {@code <<extend>>}: il vincolo di STATO che la Entry Condition dell'estensione aggiunge alla clausola sul flusso
+     * del base, riportato con le parole del documento (es. "The given reservation status must be "Reserved""). In UML 2.5.1 (par. 18.1.3)
+     * {@code Extend.condition} e' il vincolo valutato quando il base raggiunge l'extension point; chi avvia l'estensione lo dice invece
+     * l'associazione. Si scartano le clausole che citano un altro use case (sono relazioni, non stato). null se non resta nulla.
+     * <p>Fino alla v8.2 la condizione era "{actor X}" quando gli attori dell'estensione erano un sottoinsieme di quelli del base, come nel
+     * disegno di Reservation management del documento: non e' una condizione sullo stato del base.</p>
      */
     static String extendCondition(UseCase extension, UseCase base, Structure s) {
-        List<String> ext = actorNames(extension, s);
-        List<String> bas = actorNames(base, s);
-        if (ext.isEmpty() || bas.isEmpty() || ext.size() >= bas.size()) return null;
-        Set<String> baseKeys = new HashSet<>();
-        for (String b : bas) baseKeys.add(CosmicJsonModel.actorNameKey(b));
-        for (String e : ext) if (!baseKeys.contains(CosmicJsonModel.actorNameKey(e))) return null;
-        return "actor " + String.join(" or ", ext);
+        return extension == null ? null : stateCondition(extension.entryCondition);
     }
+
+    /** v8.3 - Clausole di stato di una Entry Condition (separate da "AND", maiuscolo come nel documento), senza riferimenti a use case. */
+    static String stateCondition(String entryCondition) {
+        if (entryCondition == null || entryCondition.isBlank() || entryCondition.contains(" OR ")) return null;
+        List<String> kept = new ArrayList<>();
+        for (String clause : entryCondition.replaceAll("[\\s\\u00a0]+", " ").trim().split("\\s+AND\\s+")) {
+            String c = clause.trim().replaceAll("[\\s.;]+$", "");
+            if (c.isEmpty() || UC_REFERENCE.matcher(c).find() || LOGGED_IN.matcher(c).find()) continue;
+            kept.add(c);
+        }
+        return kept.isEmpty() ? null : String.join(" and ", kept);
+    }
+
+    private static final java.util.regex.Pattern UC_REFERENCE = java.util.regex.Pattern.compile("(?i)\\bUC\\s*[-_]?\\s*[A-Za-z]+");
+    private static final java.util.regex.Pattern LOGGED_IN = java.util.regex.Pattern.compile("(?i)\\bis\\s+logged\\s+in\\b");
 
     /** Nomi degli attori dichiarati dello use case (primario + co-attori). */
     static List<String> actorNames(UseCase uc, Structure s) {
@@ -1197,7 +1213,12 @@ public final class DiagramPlanner {
 
     // ------------------------------------------------------------------ attori
 
-    /** Attori di un diagramma di area: associati ai punti di ingresso propri, i loro antenati e i figli coinvolti nell'area. */
+    /**
+     * Attori di un diagramma di area: associati agli use case propri che sono FP ({@link #isAssociable}), i loro antenati e i figli coinvolti
+     * nell'area. v8.3: nessun collegamento attore - package. In UML 2.5.1 un Actor si associa solo a UseCase, Component e Class (par. 18.1.3)
+     * e un Package non e' un Classifier: il collegamento dei disegni del documento non e' ben formato. Gli attori dei package annidati
+     * compaiono nel diagramma del package annidato, con le loro associazioni vere.
+     */
     private static void addActors(Plan plan, Structure s, CosmicJsonModel model, Set<String> own, FunctionalArea area) {
         Map<String, Actor> shown = new LinkedHashMap<>();
         Map<String, List<String>> targets = new LinkedHashMap<>();
@@ -1208,19 +1229,6 @@ public final class DiagramPlanner {
                 String key = CosmicJsonModel.actorNameKey(a.name);
                 shown.putIfAbsent(key, a);
                 targets.computeIfAbsent(key, k -> new ArrayList<>()).add("uc:" + ucId);
-            }
-        }
-        // package figli (annidati): attore -> package se e' attore di un punto di ingresso del package figlio
-        for (String childArea : s.childrenOf(area.id)) {
-            for (UseCase cu : s.area(childArea).useCases()) {
-                if (!isAssociable(s, cu)) continue;
-                for (Actor a : declaredActors(cu, s.area(childArea))) {
-                    String key = CosmicJsonModel.actorNameKey(a.name);
-                    Actor mine = area.findActorByName(a.name);
-                    shown.putIfAbsent(key, mine != null ? mine : a);
-                    List<String> t = targets.computeIfAbsent(key, k -> new ArrayList<>());
-                    if (!t.contains("pkg:" + childArea)) t.add("pkg:" + childArea);
-                }
             }
         }
         Map<String, Actor> linked = new LinkedHashMap<>(shown);
@@ -1256,30 +1264,15 @@ public final class DiagramPlanner {
         placeActors(plan, shown, targets, parents);
     }
 
-    /** Attori di un diagramma di sottosistema: attore -&gt; package se avvia un punto di ingresso dell'area (o di un'area annidata). */
+    /**
+     * Attori di un diagramma di sottosistema: solo quelli associati agli use case che stanno direttamente nel sottosistema e sono FP. v8.3:
+     * nessun collegamento attore - package (vedi {@link #addActors}); i package del sottosistema compaiono senza attori, che si vedono con le
+     * loro associazioni nel diagramma di ciascuna area.
+     */
     private static void addSubsystemActors(Plan plan, Structure s, CosmicJsonModel model, String sub, Set<String> own) {
         Map<String, Actor> shown = new LinkedHashMap<>();
         Map<String, List<String>> targets = new LinkedHashMap<>();
         Map<String, FunctionalArea> homeOf = new HashMap<>();
-        for (PackageBox pb : plan.packages) {
-            if (pb.auxiliary || !pb.collapsed) continue;
-            List<String> scope = new ArrayList<>();
-            scope.add(pb.areaId);
-            for (String c : s.childrenOf(pb.areaId)) scope.add(c);
-            for (String areaId : scope) {
-                FunctionalArea a = s.area(areaId);
-                for (UseCase uc : a.useCases()) {
-                    if (!isAssociable(s, uc)) continue;
-                    for (Actor actor : declaredActors(uc, a)) {
-                        String key = CosmicJsonModel.actorNameKey(actor.name);
-                        shown.putIfAbsent(key, actor);
-                        homeOf.putIfAbsent(key, a);
-                        List<String> t = targets.computeIfAbsent(key, k -> new ArrayList<>());
-                        if (!t.contains("pkg:" + pb.areaId)) t.add("pkg:" + pb.areaId);
-                    }
-                }
-            }
-        }
         for (String ucId : own) {
             UseCase uc = s.useCases.get(ucId);
             if (!isAssociable(s, uc)) continue;

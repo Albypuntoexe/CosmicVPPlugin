@@ -71,6 +71,21 @@ public final class UseCaseChunker {
     private static final Pattern TITLE_UC_ID = Pattern.compile(
             "(?i)^\\s*(?:use\\s*case\\s+)?(" + UC_ID + ")(?:\\s*[:\\-–—.)]\\s+|\\s+)(.+?)\\s*$");
     private static final Pattern INCLUDE_REF = Pattern.compile("(?i)\\binclude[sd]?\\s+(?:the\\s+)?(?:use\\s+case\\s+)?(" + UC_ID + ")");
+    /**
+     * v8.3 - Richiamo esplicito del comportamento di un altro use case dentro un passo: "... and executes the main scenario of UC-GES-03.2"
+     * (UC-PRE-02, passo 6). E' un {@code <<include>>} [OMG UML 2.5.1 par. 18.1.3: il comportamento dell'incluso si inserisce in quello
+     * dell'includente]; il ground truth (FP23) ne conta i movimenti al punto del richiamo. Solo nelle righe dello scenario, mai nella Entry
+     * Condition ("is executing the main scenario of ..." descrive il contesto, non un richiamo).
+     */
+    private static final Pattern EXECUTES_REF = Pattern.compile(
+            "(?i)\\bexecutes?\\s+the\\s+main\\s+scenario\\s+of\\s+(?:use\\s+case\\s+)?(" + UC_ID + ")");
+    /**
+     * v8.3 - Entry Condition nella forma conclusa: "The main scenario of UC-X has been (successfully) executed". Dichiara che lo use case si
+     * avvia dopo il flusso principale di UC-X, cioe' da un extension point di UC-X: e' la seconda dichiarazione di {@code <<extend>>} del
+     * documento, per ID (la prima e' la voce "Extension points" del base, per nome).
+     */
+    private static final Pattern COMPLETED_PREDECESSOR = Pattern.compile(
+            "(?i)\\bmain\\s+scenario\\s+of\\s+(" + UC_ID + ")\\s+has\\s+been\\s+(?:[a-z]+\\s+)?executed\\b");
     /** Titolo d'area: uno o piu' codici ("F-PRE-07, 05, 06") + separatore + nome. */
     private static final Pattern AREA_TITLE = Pattern.compile(
             "^\\s*(" + REF_ID + "(?:\\s*,\\s*[A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)*)*)\\s*[:\\-\\u2013\\u2014]\\s*(.+?)\\s*$");
@@ -170,7 +185,14 @@ public final class UseCaseChunker {
 
     /** Raccolta, durante il parsing a titoli, di cio' che non e' use case: sezioni (package) e righe della sezione attori. */
     private static final class Structure {
+        /** Dalla v8.3 resta sempre vuota: un titolo con scenario proprio e' uno use case (vedi byHeadings). */
         final List<RawBlock> sectionBlocks = new ArrayList<>();
+        /**
+         * v8.3 - Titoli che aprono un'area (hanno use case sotto) E sono essi stessi uno use case con tabella e scenario propri
+         * ("F-PRE-00: Book a room", FP23 del ground truth). La loro cella "Primary actor" decide anche quali sottotipi di attore mostrare
+         * nel diagramma dell'area.
+         */
+        final List<RawBlock> areaHeadingUseCases = new ArrayList<>();
         final List<SectionInfo> sections = new ArrayList<>();
         final List<String> actorLines = new ArrayList<>();
         /**
@@ -283,7 +305,9 @@ public final class UseCaseChunker {
     private static ActorCatalog buildActorCatalog(List<RawBlock> blocks, Structure structure, List<String> warnings) {
         ActorCatalog catalog = new ActorCatalog();
         catalog.scanActorsSection(structure.actorLines);
-        for (RawBlock b : structure.sectionBlocks) {
+        List<RawBlock> scopeBlocks = new ArrayList<>(structure.sectionBlocks);
+        scopeBlocks.addAll(structure.areaHeadingUseCases);
+        for (RawBlock b : scopeBlocks) {
             String raw = actorRawOf(b);
             if (raw != null) {
                 catalog.noteCell(raw);
@@ -469,17 +493,14 @@ public final class UseCaseChunker {
                 continue;
             }
             if (hasUcBelow[i] && !declaresGeneralizationOrAbstract(b)) {
-                // v7.1 - "F-PRE-00: Book a room": ha use case sotto di se' e non e' un genitore astratto => e' una SEZIONE (package),
-                // come "Room management": il suo eventuale scenario/tabella (spesso copiato dal documento) non genera uno use case.
-                String[] parsed = parseAreaTitle(b.headingTitle);
-                structure.sectionBlocks.add(b);
-                structure.introLines.addAll(b.lines.subList(0, b.scenarioStart));   // v7.3: descrizione e tabella della sezione
-                structure.sections.add(new SectionInfo(b.headingTitle, b.idFromTitle != null ? b.idFromTitle : parsed[0],
-                        b.nameFromTitle != null ? b.nameFromTitle : parsed[1], b.subsystem, b.level, true));
-                warnings.add("'" + b.headingTitle + "' contiene altri use case e non dichiara 'Generalization of': e' una SEZIONE (package), "
-                        + "non uno use case; il suo scenario, se richiama use case del documento, si misura come processo funzionale "
-                        + "(v8.0, G-4) sullo use case del package che lo ospita.");
-                continue;
+                // v8.3 - "F-PRE-00: Book a room" ha use case sotto di se' E una tabella con scenario proprio: apre un'area (package) ED e'
+                // uno use case di quell'area. Il ground truth lo conferma: FP23 "Book a room" (27 CFP) ha il proprio evento scatenante
+                // ("The user selects the 'Book a room' Link") e il proprio functional user. Fino alla v8.2 il blocco diventava una
+                // "sezione" e la sua misura finiva su Search for available rooms, uno use case che nel ground truth non e' un FP.
+                structure.areaHeadingUseCases.add(b);
+                structure.introLines.addAll(b.lines.subList(0, b.scenarioStart));   // v7.3: descrizione dell'area
+                warnings.add("'" + b.headingTitle + "' apre un'area (contiene altri use case) ed e' anche uno use case di quell'area: "
+                        + "ha tabella e scenario propri.");
             }
             ucs.add(b);
         }
@@ -804,6 +825,10 @@ public final class UseCaseChunker {
                 while (im.find()) {
                     includes.add(im.group(1));
                 }
+                Matcher xm = EXECUTES_REF.matcher(UseCaseChunk.normalizeDashes(l));
+                while (xm.find()) {
+                    includes.add(xm.group(1));
+                }
             }
             includes.remove(unique);
             includes.remove(id);
@@ -1028,6 +1053,32 @@ public final class UseCaseChunker {
                 }
             }
         }
+        // v8.3 - (B) Entry Condition per ID: "The main scenario of UC-X has been (successfully) executed". Vale solo per uno use case che ha un
+        // proprio evento scatenante, cioe' che non e' un frammento incluso da uno use case della sua stessa area: la Entry Condition di un
+        // frammento descrive il contesto di chi lo include (Create a new customer cita UC-GES-03.1, Select customer cita per refuso
+        // UC-GES-02.2), non un'estensione. Mai un extend fra due use case gia' legati da include.
+        java.util.Map<String, UseCaseChunk> byKey = new java.util.HashMap<>();
+        for (UseCaseChunk c : chunks) byKey.putIfAbsent(idKey(c.id), c);
+        List<String> fromEntryCondition = new ArrayList<>();
+        for (UseCaseChunk ext : chunks) {
+            if (isIncludedWithinOwnArea(ext, chunks, byKey)) continue;
+            for (String ref : completedPredecessors(ext.meta.entryCondition)) {
+                UseCaseChunk base = byKey.get(idKey(ref));
+                if (base == null || base == ext || includes(base, ext, byKey) || includes(ext, base, byKey)) continue;
+                List<UseCaseChunk.ExtendRef> refs = refsByExtension.computeIfAbsent(ext.id, k -> new ArrayList<>());
+                boolean dup = false;
+                for (UseCaseChunk.ExtendRef r : refs) {
+                    if (r.targetId.equals(base.id)) dup = true;
+                }
+                if (dup) continue;
+                refs.add(new UseCaseChunk.ExtendRef(base.id, ext.name));
+                fromEntryCondition.add("[" + ext.id + "] " + ext.name + " -> [" + base.id + "] " + base.name);
+            }
+        }
+        if (!fromEntryCondition.isEmpty()) {
+            warnings.add(fromEntryCondition.size() + " <<extend>> dichiarati solo dalla Entry Condition dell'estensione (la voce 'Extension points' "
+                    + "del base non li nomina): " + String.join("; ", fromEntryCondition));
+        }
         if (!unresolved.isEmpty()) {
             StringBuilder sb = new StringBuilder();
             sb.append(unresolved.size()).append(" extension point senza use case corrispondente nel documento (nessuna relazione <<extend>> creata): ");
@@ -1048,6 +1099,56 @@ public final class UseCaseChunker {
             out.add(refs == null ? c : c.withExtendsRefs(refs));
         }
         return out;
+    }
+
+    /**
+     * v8.3 - Chiave di confronto degli ID come li scrive il documento: maiuscole, spazi dopo i trattini tolti ("UC-PRE- 01"), zeri iniziali
+     * dei segmenti numerici tolti ("UC-PRE-7" = "UC-PRE-07", "UC-SOG-4" = "UC-SOG-04").
+     */
+    static String idKey(String id) {
+        if (id == null) return "";
+        String t = UseCaseChunk.normalizeDashes(id).replaceAll("(?<=[-_])\\s+", "").trim().toUpperCase(java.util.Locale.ROOT);
+        StringBuilder sb = new StringBuilder();
+        for (String seg : t.split("[-_.\\s]+")) {
+            if (seg.isEmpty()) continue;
+            String s = seg.matches("\\d+") ? seg.replaceFirst("^0+(?=\\d)", "") : seg;
+            if (sb.length() > 0) sb.append('-');
+            sb.append(s);
+        }
+        return sb.toString();
+    }
+
+    /** v8.3 - Gli ID citati da una Entry Condition nella forma conclusa ("The main scenario of UC-X has been executed successfully"). */
+    static List<String> completedPredecessors(String entryCondition) {
+        List<String> out = new ArrayList<>();
+        if (entryCondition == null) return out;
+        String text = UseCaseChunk.normalizeDashes(entryCondition).replaceAll("(?<=[-_])\\s+(?=[A-Za-z0-9])", "");
+        Matcher m = COMPLETED_PREDECESSOR.matcher(text);
+        while (m.find()) {
+            String ref = m.group(1).replaceAll("[.\\-_]+$", "");
+            if (!out.contains(ref)) out.add(ref);
+        }
+        return out;
+    }
+
+    /** v8.3 - true se {@code caller} include {@code target} (righe "Include UC-..." ed "executes the main scenario of UC-..."). */
+    private static boolean includes(UseCaseChunk caller, UseCaseChunk target, java.util.Map<String, UseCaseChunk> byKey) {
+        for (String inc : caller.includedIds) {
+            if (byKey.get(idKey(inc)) == target) return true;
+        }
+        return false;
+    }
+
+    /**
+     * v8.3 - true se uno use case della STESSA area funzionale include {@code c}: allora {@code c} e' un frammento del flusso di chi lo include
+     * (ground truth: Create a new customer, Search for available rooms, Reserve rooms, Select customer, Add room guest non hanno un FP).
+     */
+    static boolean isIncludedWithinOwnArea(UseCaseChunk c, List<UseCaseChunk> all, java.util.Map<String, UseCaseChunk> byKey) {
+        for (UseCaseChunk caller : all) {
+            if (caller == c || !java.util.Objects.equals(caller.functionalArea, c.functionalArea)) continue;
+            if (includes(caller, c, byKey)) return true;
+        }
+        return false;
     }
 
     /**

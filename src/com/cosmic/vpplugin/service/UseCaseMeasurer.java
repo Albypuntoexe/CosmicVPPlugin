@@ -27,18 +27,15 @@ import java.util.Set;
  *       primo passo del flusso principale che non sia un richiamo ({@link FpSegmenter#triggerRow}).</li>
  *   <li><b>Riuso senza ricalcolo degli inclusi</b> (G-2). Ogni use case incluso si misura UNA volta (una sola misura LLM, in cache: il suo
  *       <i>corpo</i>); i suoi movimenti si INSERISCONO nel processo di ogni chiamante al punto di include ({@link IncludedMovements}).</li>
- *   <li><b>Chi ha un FP proprio</b>. Uno use case non incluso da nessuno e' un FP (punto d'ingresso o estensione con il proprio evento). Uno use
- *       case incluso ha un FP proprio SOLO se ha un proprio punto di avvio: e' associato a un attore, cioe' e' un punto d'ingresso del suo
- *       package (nessuno use case dello stesso package lo include o ne e' esteso; regola R15 del paper UML del gruppo: "each use case
- *       associated to the functional user is a candidate to be a functional process"). Altrimenti e' raggiungibile solo dentro il flusso di
- *       un altro ({@link Role#FRAGMENT}: nessun FP, nessuno stereotipo; i suoi movimenti contano nei chiamanti). Lo stesso se l'Entry
- *       Condition dice che si esegue DENTRO chi lo include ("is executing the main scenario of UC-X"). Il criterio usa solo le relazioni del
- *       modello e il testo della tabella, mai i nomi.</li>
- *   <li><b>Scenario di una sezione</b> (G-4). La tabella di una sezione/package che richiama use case ("F-PRE-00: Book a room") e' un FP con
- *       gli inclusi espansi, mostrato sullo use case che lo ospita: quello del package con lo stesso id della tabella (nel documento lo
- *       scenario "Book a room" porta l'id UC-PRE-01 di Search for available rooms), altrimenti il primo incluso che e' punto d'ingresso del
- *       package. Ai chiamanti dello use case ospite (es. Edit reservation) si inseriscono SOLO i movimenti dei suoi passi propri (il suo
- *       corpo), mai l'FP della sezione.</li>
+ *   <li><b>Chi ha un FP proprio</b> (v8.3). Uno use case non incluso da nessuno e' un FP (punto d'ingresso o estensione con il proprio evento).
+ *       Uno use case incluso e' un frammento ({@link Role#FRAGMENT}: nessun FP, nessuno stereotipo; i suoi movimenti contano nei chiamanti)
+ *       se e solo se lo include uno use case della sua stessa area funzionale; incluso solo da altre aree resta un FP. Lo stesso se l'Entry
+ *       Condition dice che si esegue DENTRO chi lo include ("is executing the main scenario of UC-X"). Regola ricavata dal ground truth (8/8
+ *       include di Albergate, vedi {@link #isPackageEntryPoint}); usa solo relazioni, aree e testo della tabella, mai i nomi. Le associazioni
+ *       del diagramma SEGUONO questa decisione (regola R15 del paper UML del gruppo letta al contrario), non la precedono.</li>
+ *   <li><b>Titolo che e' area e use case</b> (v8.3, sostituisce G-4). "F-PRE-00: Book a room" ha tabella e scenario propri: e' uno use case
+ *       (FP23 del ground truth, id "UC-PRE-00" perche' la tabella ripete l'id UC-PRE-01) con gli inclusi espansi. Il chunker non produce piu'
+ *       "scenari di sezione"; il codice che li ospitava su un altro use case resta solo per i modelli salvati dalle versioni precedenti.</li>
  *   <li><b>Generalizzazione</b>. Lo use case astratto non e' misurabile; i suoi passi sono ereditati dai figli concreti.</li>
  * </ol>
  *
@@ -228,18 +225,19 @@ public final class UseCaseMeasurer {
     }
 
     /**
-     * true se lo use case e' un punto d'ingresso del suo package (stessa regola di {@code DiagramPlanner.isPackageRoot}, sulle relazioni del
-     * documento): nessuno use case dello stesso package lo include, non estende uno use case dello stesso package, nessuno scenario della
-     * sezione che lo contiene lo richiama.
+     * v8.3 - true se nessuno use case della STESSA area funzionale include lo use case (righe "Include UC-..." ed "executes the main scenario
+     * of UC-..."). Un incluso richiamato solo da altre aree resta un processo funzionale proprio.
+     * <p>Validato su tutti gli 8 use case inclusi di Albergate contro il ground truth: frammenti = Create a new customer (da Insert a new
+     * customer), Search for available rooms e Reserve rooms (da Book a room), Select customer (da Reserve rooms), Add room guest (da Check-in);
+     * FP propri = Search for services (FP5, incluso da Insert new room service), Search for customers (FP9, da Add room guest), View customer
+     * details (FP10, da Reserve rooms). Fino alla v8.2 la regola escludeva anche gli use case che ESTENDONO uno use case della stessa area:
+     * con l'include di View customer details (che estende Search for customers) avrebbe fatto sparire FP10. Gli extend non decidono chi e'
+     * un FP: ogni estensione ha il proprio evento scatenante.</p>
      */
     boolean isPackageEntryPoint(UseCaseChunk c) {
         for (String inc : includersOf(c.id)) {
             UseCaseChunk caller = byId.get(inc);
             if (caller != null && samePackage(caller, c)) return false;
-        }
-        for (UseCaseChunk.ExtendRef er : c.extendsRefs) {
-            UseCaseChunk base = resolve(er.targetId);
-            if (base != null && samePackage(base, c)) return false;
         }
         for (UseCaseChunk.SectionScenario s : sectionCallersOf.getOrDefault(c.id, Collections.<UseCaseChunk.SectionScenario>emptyList())) {
             if (samePackage(s.chunk, c)) return false;
@@ -248,9 +246,9 @@ public final class UseCaseMeasurer {
     }
 
     /**
-     * v8.0 - true se lo use case e' un processo funzionale proprio. Non incluso da nessuno: si' (punto d'ingresso o estensione con il proprio
-     * evento scatenante). Incluso: solo se ha un proprio punto di avvio, cioe' e' associato a un attore come punto d'ingresso del suo package
-     * (R15), e l'Entry Condition non dice che si esegue dentro chi lo include. Ospita uno scenario di sezione: si'.
+     * v8.3 - true se lo use case e' un processo funzionale proprio. Non incluso da nessuno: si' (punto d'ingresso o estensione con il proprio
+     * evento scatenante). Incluso: solo se nessuno use case della sua area lo include ({@link #isPackageEntryPoint}) e l'Entry Condition non
+     * dice che si esegue dentro chi lo include.
      */
     public boolean hasOwnFunctionalProcess(String id) {
         UseCaseChunk c = byId.get(id);
