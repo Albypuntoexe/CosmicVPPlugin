@@ -24,7 +24,10 @@ import com.vp.plugin.diagram.IShapeUIModel;
 import com.vp.plugin.diagram.IDiagramUIModel;
 import com.vp.plugin.diagram.IPackageDiagramUIModel;
 import com.vp.plugin.diagram.IUseCaseDiagramUIModel;
+import com.vp.plugin.diagram.format.IFillColor;
+import com.vp.plugin.diagram.format.IShapeUIModelFillColor;
 import com.vp.plugin.diagram.shape.ISystemUIModel;
+import com.vp.plugin.diagram.shape.IUseCaseUIModel;
 import com.vp.plugin.model.IActor;
 import com.vp.plugin.model.IAnchor;
 import com.vp.plugin.model.IAssociation;
@@ -47,6 +50,7 @@ import java.lang.reflect.Modifier;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -177,6 +181,8 @@ public final class UseCaseDiagramGenerator {
      * richiesta, che VP potrebbe annullare).
      */
     private final Map<String, List<IDiagramElement>> captionConnectors = new LinkedHashMap<>();
+    /** v9.1 (P-9.1.4) - Per ogni diagramma disegnato: collegamento del piano -&gt; connettore su VP, per il confronto finale con il piano. */
+    private final Map<String, Map<Link, IDiagramElement>> planConnectors = new LinkedHashMap<>();
     /** v8.1 (P-7.5.3) - Ancore create nel run: {nome del diagramma, connettore, segmento pianificato}. */
     private final List<Object[]> anchorConnectors = new ArrayList<>();
     /** v8.0 - Richieste di etichetta del diagramma in costruzione: eseguite dopo le ancore delle note. */
@@ -241,6 +247,7 @@ public final class UseCaseDiagramGenerator {
         connectorsFailed = 0;
         captionDiagnostics = 0;
         captionConnectors.clear();
+        planConnectors.clear();
         pendingCaptions.clear();
         anchorConnectors.clear();
         pendingPlans.clear();
@@ -345,6 +352,7 @@ public final class UseCaseDiagramGenerator {
             return 0;
         }
         drawnStructure = DiagramPlanner.analyze(model);
+        logExtendingFragments(drawnStructure);
         settleOwnership(drawnStructure);
         List<Plan> plans = DiagramPlanner.planAll(model);
         Set<String> wanted = new HashSet<>();
@@ -356,6 +364,35 @@ public final class UseCaseDiagramGenerator {
             pendingDiagrams.add(prepareDiagram(plan));
         }
         return pendingPlans.size();
+    }
+
+    /**
+     * v9.1 (P-9.1.7) - Segnala gli use case che il documento dichiara insieme come frammento incluso e come estensione di un altro use case
+     * (Albergate: Reserve rooms, incluso da Book a room ed estensione di Search for available rooms; Select customer, incluso da Reserve
+     * rooms ed estensione di View customer details). L'inclusione inserisce sempre il comportamento nell'includente (OMG 18.1.3.3, p. 641),
+     * l'estensione lo inserisce sotto condizione in un altro caso base: i due ruoli descrivono flussi diversi della stessa interazione. La
+     * relazione si disegna comunque, perche' e' il documento a dichiararla (regola U6 A); la riga dice al lettore dove il documento e'
+     * incoerente. Non e' una {@code <<Violation>>}: quella classifica i processi che violano la regola minima COSMIC, non i difetti del documento.
+     */
+    private void logExtendingFragments(DiagramPlanner.Structure s) {
+        List<String> out = new ArrayList<>();
+        for (DiagramPlanner.Rel r : s.relations) {
+            if (r.kind != LinkKind.EXTEND) continue;
+            UseCase ext = s.useCases.get(r.downstream);
+            UseCase base = s.useCases.get(r.upstream);
+            if (ext == null || base == null || !ext.fragment) continue;
+            List<String> includers = new ArrayList<>();
+            for (DiagramPlanner.Rel i : s.relations) {
+                if (i.kind == LinkKind.INCLUDE && i.downstream.equals(ext.id) && s.useCases.containsKey(i.upstream)) {
+                    includers.add(s.useCases.get(i.upstream).name);
+                }
+            }
+            out.add("[" + ext.id + "] " + ext.name + ": incluso da " + includers + " ed estensione di " + base.name);
+        }
+        if (!out.isEmpty()) {
+            logSink.accept("ATTENZIONE: " + out.size() + " use case dichiarati dal documento sia come frammento incluso sia come estensione "
+                    + "(include = sempre, extend = sotto condizione; relazioni disegnate come dichiarate): " + out + ".");
+        }
     }
 
     /** v8.2 (P-8.1.5) - Disegna il diagramma {@code i} pianificato da {@link #planDiagrams} (forme, poi connettori). Solo EDT. */
@@ -415,6 +452,7 @@ public final class UseCaseDiagramGenerator {
         for (Plan p : pendingPlans) {
             List<String> missing = missingShapes(p);
             if (!missing.isEmpty()) logSink.accept("Verifica del disegno [" + p.name + "] dopo la sistemazione del modello: su VP mancano " + missing + ".");
+            logSubjectLayering(p);
         }
         logSink.accept("Diagrammi disegnati dal documento: " + drawnSignatures.size() + "/" + pendingPlans.size() + " ("
                 + connectorsCreated + " connettori" + (connectorsFailed > 0 ? ", " + connectorsFailed + " NON creati" : "")
@@ -526,6 +564,7 @@ public final class UseCaseDiagramGenerator {
             logSink.accept("Fine analisi: " + names.size() + " diagrammi ridisegnati (piano cambiato con la misura o forme mancanti su VP) " + names
                     + " (gli altri restano come disegnati all'inizio).");
             for (Plan p : changed) {
+                logSubjectLayering(p);
                 List<String> missing = missingShapes(p);
                 logSink.accept("Verifica del disegno [" + p.name + "] dopo il ridisegno: "
                         + (missing.isEmpty() ? "tutte le forme del piano sono su VP." : "su VP mancano ancora " + missing + "."));
@@ -534,6 +573,7 @@ public final class UseCaseDiagramGenerator {
             logSink.accept("Fine analisi: nessun diagramma da ridisegnare (i piani coincidono con quelli disegnati all'inizio).");
         }
         logAnchorMismatches();
+        for (Plan p : plans) logConnectorGeometry(p);
 
         int areaDiagrams = 0;
         int subsystemDiagrams = 0;
@@ -1005,7 +1045,8 @@ public final class UseCaseDiagramGenerator {
             ext.setFrom(base);
             ext.setTo(extension);
         }
-        String pointName = extensionPointNameOf(extension, extensionId);
+        // v9.1 (P-9.1.8) - "<nome>: step N", con il passo dichiarato dal documento [OMG 18.1.4, p. 642]
+        String pointName = DiagramPlanner.extensionPointText(extensionPointNameOf(extension, extensionId), documentLabel);
         IExtensionPoint point = extensionPointOn(base, pointName, documentLabelOf(documentLabel, pointName));
         IExtensionPoint attached = extensionPointOf(ext);
         if (attached == null || !Objects.equals(attached.getId(), point.getId())) {
@@ -1279,13 +1320,15 @@ public final class UseCaseDiagramGenerator {
             if (!plan.name.equals(diagram.getName())) {
                 diagram.setName(plan.name);
             }
-            // v9.0 - cornice con intestazione "uc <nome>" / "pkg <nome>": nomina il namespace (package) che possiede il diagramma, l'unico posto in
-            // cui il diagramma di area dice a quale package appartengono gli use case mostrati [OMG Annex A, p. 683-684]
+            // v9.1 (P-9.1.2) - nessuna cornice. La cornice e' facoltativa ("As an option, it may have a frame and a heading"; "In cases where
+            // not needed, the frame may be omitted", OMG Annex A, p. 683) e VP non scrive l'intestazione dello standard [<kind>]<name>[<parameters>]
+            // ma "uc [package] Room management [Room management]" (run v9.0). Il package che possiede il diagramma si legge dal nome del
+            // diagramma, uguale a quello del package, e dall'albero del modello.
             if (diagram instanceof IUseCaseDiagramUIModel) {
-                ((IUseCaseDiagramUIModel) diagram).setShowDiagramFrame(true);
+                ((IUseCaseDiagramUIModel) diagram).setShowDiagramFrame(false);
                 ((IUseCaseDiagramUIModel) diagram).setShowExtendCondition(false);   // la condizione e' nella nota sulla freccia [OMG 18.1.4, p. 642]
             } else if (diagram instanceof IPackageDiagramUIModel) {
-                ((IPackageDiagramUIModel) diagram).setShowDiagramFrame(true);
+                ((IPackageDiagramUIModel) diagram).setShowDiagramFrame(false);
             }
         } catch (RuntimeException e) {
             logSink.accept("Diagramma '" + plan.name + "' non preparato (" + e + ").");
@@ -1365,11 +1408,24 @@ public final class UseCaseDiagramGenerator {
         }
 
         // v9.0 - nel subject solo ellissi di use case (OMG UML 2.5.1, 18.1.4, pp. 641-642): nessuna forma di package
+        // v9.1 (P-9.1.1) - l'ovale NON e' figlio grafico del System: su VP un figlio del System sposta lo use case nel System (modello), e
+        // riportarlo nel package (settleOwnership) lo stacca dal System e lo lascia sotto il suo rettangolo opaco (run v9.0: ovali invisibili).
+        // Lo standard non lega l'ovale al subject per proprieta': il rettangolo "does not imply that the subject classifier owns the contained
+        // UseCases" (18.1.4, p. 642). Ovale di primo livello, System sullo sfondo e trasparente (subjectAsBackground).
+        List<IDiagramElement> ovals = new ArrayList<>();
         for (UcBox ub : plan.useCases) {
             IUseCase um = useCaseElements.get(ub.ucId);
             if (um == null) continue;
             IDiagramElement v = diagramManager.createDiagramElement(diagram, um);
-            contain(sysView, v);
+            ovals.add(v);
+            if (v instanceof IUseCaseUIModel) {
+                // v9.1 (P-9.1.8) - compartimento "extension points" solo sulla vista principale (facoltativo, OMG 18.1.4, p. 642)
+                try {
+                    ((IUseCaseUIModel) v).setShowExtensionPoint(!ub.auxiliary);
+                } catch (RuntimeException e) {
+                    logSink.accept("Diagramma '" + plan.name + "': compartimento extension points di " + ub.ucId + " non impostato (" + e + ").");
+                }
+            }
             place(v, ub);
             views.put("uc:" + ub.ucId, v);
             if (!ub.auxiliary) {
@@ -1403,6 +1459,7 @@ public final class UseCaseDiagramGenerator {
         // v8.2 (P-8.1.3) - i contenitori riprendono i bordi del piano DOPO il loro contenuto (prima dei connettori): run v8.1, Charge for services,
         // package pianificato 778x472 e disegnato da VP alto ~834 px con le forme interne nelle posizioni del piano
         reapplyContainerBounds(plan, sysView);
+        subjectAsBackground(plan, sysView, ovals, noteViews.values());
         logContainerMismatch(plan, sysView, "dopo le forme");
         if (plan.kind == DiagramPlanner.Kind.SUBSYSTEM) {
             for (FunctionalArea a : model.functionalAreas()) {
@@ -1424,6 +1481,7 @@ public final class UseCaseDiagramGenerator {
         refreshCaption(sysView);
 
         Map<Link, IDiagramElement> connectors = new HashMap<>();
+        planConnectors.put(plan.name, connectors);
         for (Link l : plan.links) {
             IDiagramElement from = views.get(l.from);
             IDiagramElement to = views.get(l.to);
@@ -1523,6 +1581,65 @@ public final class UseCaseDiagramGenerator {
             p = parent == null ? null : parent.parentKey;
         }
         return d;
+    }
+
+    /**
+     * v9.1 (P-9.1.1) - Il rettangolo del subject sta SOTTO le forme che contiene: riempimento trasparente (IFillColor.TRANSPARENT = 100) e
+     * {@code sendToBack}, poi ovali e note in primo piano. La trasparenza basta da sola se VP ignora l'ordine: un ovale coperto da un
+     * rettangolo trasparente resta visibile. Il riempimento non e' notazione UML (18.1.4, p. 641, chiede solo un rettangolo con il nome).
+     * Ogni passo che VP rifiuta va nel log, una volta per diagramma.
+     */
+    private void subjectAsBackground(Plan plan, IDiagramElement sysView, List<IDiagramElement> ovals, Collection<IDiagramElement> notes) {
+        if (!(sysView instanceof IShapeUIModel)) return;
+        IShapeUIModel sys = (IShapeUIModel) sysView;
+        List<String> failed = new ArrayList<>();
+        try {
+            IShapeUIModelFillColor fill = sys.getFillColor();
+            if (fill == null || !fill.setTransparency(IFillColor.TRANSPARENT)) failed.add("trasparenza");
+        } catch (RuntimeException e) {
+            failed.add("trasparenza (" + e + ")");
+        }
+        try {
+            sys.sendToBack();
+        } catch (RuntimeException e) {
+            failed.add("sendToBack (" + e + ")");
+        }
+        int front = 0;
+        List<IDiagramElement> top = new ArrayList<>(ovals);
+        top.addAll(notes);
+        for (IDiagramElement v : top) {
+            if (!(v instanceof IShapeUIModel)) continue;
+            try {
+                ((IShapeUIModel) v).bringToFront();
+                front++;
+            } catch (RuntimeException ignored) { /* contato sotto */ }
+        }
+        if (front < top.size()) failed.add("bringToFront su " + (top.size() - front) + "/" + top.size() + " forme");
+        if (!failed.isEmpty()) logSink.accept("Subject [" + plan.name + "]: VP non ha accettato " + failed + ".");
+    }
+
+    /**
+     * v9.1 (P-9.1.1) - Diagnostica per il run: quanti ovali di questo diagramma VP ha reso figli del System (attesi 0) e se il riempimento
+     * del System e' trasparente. Una riga solo se qualcosa non e' come previsto.
+     */
+    private void logSubjectLayering(Plan plan) {
+        IDiagramUIModel d = drawnDiagrams.get(plan.name);
+        if (d == null || plan.kind == DiagramPlanner.Kind.OVERVIEW) return;
+        try {
+            for (IDiagramElement e : safeElements(d)) {
+                if (!(e.getModelElement() instanceof ISystem) || !(e instanceof IShapeUIModel)) continue;
+                IShapeUIModel sys = (IShapeUIModel) e;
+                int children = 0;
+                IShapeUIModel[] kids = sys.toChildArray();
+                if (kids != null) for (IShapeUIModel k : kids) if (k != null && k.getModelElement() instanceof IUseCase) children++;
+                IShapeUIModelFillColor fill = sys.getFillColor();
+                boolean transparent = fill != null && fill.getTransparency() >= IFillColor.TRANSPARENT;
+                if (children > 0 || !transparent) {
+                    logSink.accept("Subject [" + plan.name + "]: " + children + " ovali figli del System (attesi 0), riempimento "
+                            + (fill == null ? "sconosciuto" : "trasparenza " + fill.getTransparency()) + " (attesa " + IFillColor.TRANSPARENT + ").");
+                }
+            }
+        } catch (RuntimeException ignored) { /* nessun falso allarme */ }
     }
 
     private void contain(IDiagramElement container, IDiagramElement child) {
@@ -1698,15 +1815,22 @@ public final class UseCaseDiagramGenerator {
      */
     private IExtensionPoint extensionPointOn(IUseCase base, String name, String description) {
         String clean = name == null ? "" : name.trim();
-        String key = base.getId() + "\u0000" + clean.toLowerCase();
+        String key = base.getId() + "\u0000" + DiagramPlanner.extensionPointKey(clean).toLowerCase();
         IExtensionPoint known = extensionPoints.get(key);
+        if (known == null) known = findExtensionPoint(base, clean);
         if (known != null) {
+            // v9.1 (P-9.1.8) - stesso extension point (stessa chiave): prende la spiegazione del passo se la richiesta la porta; una richiesta
+            // senza spiegazione (riconciliazione) non la toglie
+            boolean explained = !DiagramPlanner.extensionPointKey(clean).equalsIgnoreCase(clean);
+            if (explained && !clean.equals(known.getName())) {
+                try {
+                    known.setName(clean);
+                } catch (RuntimeException e) {
+                    logSink.accept("Extension point '" + clean + "': nome non aggiornato (" + e + ").");
+                }
+            }
+            extensionPoints.put(key, known);
             return known;
-        }
-        IExtensionPoint found = findExtensionPoint(base, clean);
-        if (found != null) {
-            extensionPoints.put(key, found);
-            return found;
         }
         IExtensionPoint created = IModelElementFactory.instance().createExtensionPoint();
         created.setName(clean);
@@ -1771,7 +1895,7 @@ public final class UseCaseDiagramGenerator {
     private static IExtensionPoint findExtensionPoint(IUseCase base, String name) {
         for (IExtensionPoint point : listExtensionPoints(base)) {
             String n = point.getName();
-            if (n != null && (n.trim().equalsIgnoreCase(name) || extensionPointLabel(n).equalsIgnoreCase(extensionPointLabel(name)))) {
+            if (n != null && DiagramPlanner.extensionPointKey(n).equalsIgnoreCase(DiagramPlanner.extensionPointKey(name))) {
                 return point;
             }
         }
@@ -1790,7 +1914,7 @@ public final class UseCaseDiagramGenerator {
             IExtend extend = (IExtend) record.extendModel;
             String wanted = extensionPointNameOf(record.extension, String.valueOf(record.extension.getId()));
             IExtensionPoint current = extensionPointOf(extend);
-            if (current != null && !isPlaceholderPoint(current) && extensionPointLabel(current.getName()).equalsIgnoreCase(wanted)) continue;
+            if (current != null && !isPlaceholderPoint(current) && DiagramPlanner.extensionPointKey(current.getName()).equalsIgnoreCase(wanted)) continue;
             IExtensionPoint target = extensionPointOn(record.base, wanted, null);
             try {
                 extend.setExtensionPoint(target);
@@ -1953,6 +2077,51 @@ public final class UseCaseDiagramGenerator {
             }
         } catch (RuntimeException e) {
             refreshCaption(connector);                // edizione di VP senza la richiesta: ricalcolo immediato come nella v7.4
+        }
+    }
+
+    /**
+     * v9.1 (P-9.1.4) - Confronto finale fra i connettori reali su VP e il piano, una riga per diagramma e solo se qualcosa non torna: quanti
+     * connettori hanno un estremo a piu' di 12 px dall'estremo pianificato e quante etichette {@code <<include>>}/{@code <<extend>>} sono
+     * vuote o invisibili. Al run v9.0 cinque diagrammi (Room management, Services management, Room services management, Charge for services,
+     * Hotel stay) avevano insieme etichette mancanti ed estremi dentro gli ovali; gli altri nove nessuno dei due difetti. La riga dice al run
+     * se i due difetti vanno davvero insieme, e in quali diagrammi.
+     */
+    private void logConnectorGeometry(Plan plan) {
+        Map<Link, IDiagramElement> connectors = planConnectors.get(plan.name);
+        if (connectors == null || connectors.isEmpty()) return;
+        int offPlan = 0, measured = 0, captionsMissing = 0, captions = 0;
+        List<String> examples = new ArrayList<>();
+        for (Map.Entry<Link, IDiagramElement> e : connectors.entrySet()) {
+            Link l = e.getKey();
+            IDiagramElement c = e.getValue();
+            try {
+                List<double[]> planned = DiagramPlanner.path(plan, l);
+                Point[] real = c instanceof com.vp.plugin.diagram.IConnectorUIModel ? ((com.vp.plugin.diagram.IConnectorUIModel) c).getPoints() : null;
+                if (planned != null && planned.size() >= 2 && real != null && real.length >= 2) {
+                    measured++;
+                    double[] p0 = planned.get(0), p1 = planned.get(planned.size() - 1);
+                    Point r0 = real[0], r1 = real[real.length - 1];
+                    double same = Math.max(Math.hypot(r0.x - p0[0], r0.y - p0[1]), Math.hypot(r1.x - p1[0], r1.y - p1[1]));
+                    double swapped = Math.max(Math.hypot(r0.x - p1[0], r0.y - p1[1]), Math.hypot(r1.x - p0[0], r1.y - p0[1]));
+                    double off = Math.min(same, swapped);
+                    if (off > 12) {
+                        offPlan++;
+                        if (examples.size() < 2) examples.add(l.kind + " " + l.from + " -> " + l.to + ": VP (" + r0.x + "," + r0.y + ")-(" + r1.x
+                                + "," + r1.y + "), piano (" + Math.round(p0[0]) + "," + Math.round(p0[1]) + ")-(" + Math.round(p1[0]) + ","
+                                + Math.round(p1[1]) + ")");
+                    }
+                }
+                if (l.kind == LinkKind.INCLUDE || l.kind == LinkKind.EXTEND) {
+                    captions++;
+                    ICaptionUIModel cap = c.getCaptionUIModel();
+                    if (cap == null || !cap.isVisible() || cap.getWidth() <= 0) captionsMissing++;
+                }
+            } catch (RuntimeException ignored) { /* connettore eliminato */ }
+        }
+        if (offPlan > 0 || captionsMissing > 0) {
+            logSink.accept("Connettori [" + plan.name + "] su VP: " + offPlan + "/" + measured + " con un estremo a piu' di 12 px dal piano, "
+                    + captionsMissing + "/" + captions + " etichette <<include>>/<<extend>> vuote" + (examples.isEmpty() ? "" : "; es. " + examples) + ".");
         }
     }
 

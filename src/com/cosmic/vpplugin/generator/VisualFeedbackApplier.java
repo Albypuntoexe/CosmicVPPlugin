@@ -126,26 +126,16 @@ public final class VisualFeedbackApplier {
     }
 
     /**
-     * v7.4 - Le etichette di misura ({@code <<CFP:N>>}, {@code <<Violation>>}) si leggono SOLO sulla master view dello use case (il diagramma
-     * del suo package). Sulle viste ausiliarie (lo stesso use case richiamato da un altro diagramma con include/extend) sono nascoste con
-     * {@code IShapeUIModel.setHiddenStereotypeIds}: lo stesso processo funzionale non deve sembrare contato due volte. Lo stereotipo resta nel
-     * MODEL (uno solo); cambia solo la presentazione della vista. Sulla master view nessuno stereotipo e' nascosto.
+     * v7.4 - Il valore della misura ({@code {cfp = N}}) si legge SOLO sulla master view dello use case (il diagramma del suo package): lo
+     * stesso processo funzionale non deve sembrare contato due volte. v9.1 (P-9.1.6): gli stereotipi ({@code <<COSMIC FP>>},
+     * {@code <<Violation>>}) classificano e si vedono su ogni vista; fino alla v9.0 erano nascosti sulle viste ausiliarie, dove un processo
+     * funzionale di un'altra area sembrava un frammento.
      */
     public static void hideMeasurementOnAuxiliaryViews(IUseCase ucModel) {
         if (ucModel == null) {
             return;
         }
         try {
-            java.util.List<String> ids = new java.util.ArrayList<>();
-            IStereotype[] stereotypes = ucModel.toStereotypeModelArray();
-            if (stereotypes != null) {
-                for (IStereotype st : stereotypes) {
-                    String n = st == null ? null : st.getName();
-                    if (n != null && (n.equals(CLASSIFIER_STEREOTYPE) || n.startsWith(VIOLATION_STEREOTYPE_PREFIX)) && st.getId() != null) {
-                        ids.add(st.getId());
-                    }
-                }
-            }
             // v8.1 (P-8.0.3) - sulla forma si vede UNA sola riga, {cfp = N}, e solo sulla master view di uno use case misurato. Tutti gli altri
             // tagged value del contenitore (E, X, R, W e quelli predefiniti di VP: Level, Complexity, Author...) sono nascosti per id.
             ITaggedValueContainer tags = ucModel.getTaggedValues();
@@ -172,7 +162,10 @@ public final class VisualFeedbackApplier {
                     continue;
                 }
                 com.vp.plugin.diagram.IShapeUIModel shape = (com.vp.plugin.diagram.IShapeUIModel) view;
-                shape.setHiddenStereotypeIds(view.isMasterView() ? new String[0] : ids.toArray(new String[0]));
+                // v9.1 (P-9.1.6) - gli stereotipi classificano e si vedono su ogni vista: sulle viste ausiliarie un processo funzionale di
+                // un'altra area non sembra piu' un frammento. Il VALORE {cfp = N} resta solo sulla master view (sotto), cosi' la misura si
+                // legge una volta sola
+                shape.setHiddenStereotypeIds(new String[0]);
                 try {
                     // nessun interruttore a livello di diagramma: quello acceso dalla v8.0 (salvato nel progetto) torna spento, il default di VP
                     com.vp.plugin.diagram.IDiagramUIModel d = view.getDiagramUIModel();

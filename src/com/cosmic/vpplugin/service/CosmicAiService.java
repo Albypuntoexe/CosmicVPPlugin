@@ -723,13 +723,14 @@ public final class CosmicAiService {
      * v6.2 - Versione del plugin e riepilogo dei comportamenti attesi, scritti nel log di ogni Analizza / Rimisura e nel
      * messaggio di caricamento: e' l'unico modo di sapere QUALE jar sta girando su VP (se manca, e' una build precedente).
      */
-    public static final String PLUGIN_VERSION = "9.0";
+    public static final String PLUGIN_VERSION = "9.1";
     /**
      * Una riga sulle novita' di QUESTA versione (dalla v8.1 niente storico nel log, P-8.0.4). Lo storico delle versioni e' nel DIARIO_TESI.
      */
-    public static final String BUILD_FEATURES = "novita': notazione UML sullo standard OMG 2.5.1, senza i disegni del documento: nessun package "
-            + "dentro il subject, un package diagram d'insieme senza attori, diagramma di sottosistema solo per gli use case che il sottosistema "
-            + "possiede, nessun package annidato dedotto dagli <<extend>>";
+    public static final String BUILD_FEATURES = "novita': ovali sopra un subject trasparente (non piu' coperti), niente cornice, "
+            + "<<COSMIC FP>> anche sulle viste ausiliarie, extension point con il passo del documento (\"nome: step N\"), viste ausiliarie "
+            + "senza compartimento, attori distribuiti e pieghe distinte, avviso per frammenti dichiarati anche come estensioni, diagnostica "
+            + "dei connettori";
 
     /** v6.2 - "Spazi" esotici che l'LLM copia dal .docx: NBSP, U+202F (stretto), spazi larghi, ideografico. */
     private static final java.util.regex.Pattern EXOTIC_SPACES = java.util.regex.Pattern.compile(

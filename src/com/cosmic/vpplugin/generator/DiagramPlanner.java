@@ -339,6 +339,30 @@ public final class DiagramPlanner {
         return stripped.isEmpty() ? trimmed : stripped;
     }
 
+    private static final Pattern STEP_NUMBER = Pattern.compile(
+            "(?i)^step\\s*(?:no\\.?|n\\.?|nr\\.?|number|#)?\\s*(\\d+[a-z]?(?:\\.\\w+)*)");
+    private static final Pattern STEP_EXPLANATION = Pattern.compile("(?i)\\s*:\\s*step\\s+\\S+\\s*$");
+
+    /**
+     * v9.1 (P-9.1.8) - Il testo di un extension point nel compartimento, con la sintassi dello standard {@code <name> [: <explanation>]}
+     * (OMG UML 2.5.1, 18.1.4, p. 642): la spiegazione e' "a more precise definition of the location in the behavior of the UseCase where
+     * the extension point occurs". Il nome resta quello dell'estensione (unico nel base, 18.1.3.2, p. 641); la spiegazione e' il passo
+     * dichiarato dal documento ("Step no. 7 - Reserve rooms" -&gt; "Reserve rooms: step 7"). Senza passo nel documento (extend dichiarati
+     * dalla sola Entry Condition) resta il nome.
+     */
+    public static String extensionPointText(String extensionName, String documentLabel) {
+        String name = extensionPointLabel(extensionName);
+        if (documentLabel == null) return name;
+        java.util.regex.Matcher m = STEP_NUMBER.matcher(documentLabel.trim());
+        return m.find() ? name + ": step " + m.group(1) : name;
+    }
+
+    /** v9.1 (P-9.1.8) - La chiave di un extension point: il nome, senza il passo del documento e senza la spiegazione ": step N". */
+    public static String extensionPointKey(String text) {
+        if (text == null) return "";
+        return extensionPointLabel(STEP_EXPLANATION.matcher(text.trim()).replaceFirst(""));
+    }
+
     /** "F-SOG-03" / "UC-SOG-03" -&gt; "SOG-03". */
     static String codeOf(String id) {
         return id == null ? "" : AREA_CODE_PREFIX.matcher(id).replaceFirst("").trim().toUpperCase(Locale.ROOT);
@@ -355,6 +379,11 @@ public final class DiagramPlanner {
         final Map<String, UseCase> useCases = new LinkedHashMap<>();
         final Map<String, FunctionalArea> areaById = new LinkedHashMap<>();
         final List<Rel> relations = new ArrayList<>();
+        /**
+         * v9.1 - Estensioni in parentesi la cui nota di condizione non ha trovato un posto libero al primo tentativo: al secondo il layout
+         * riserva sopra (o sotto) il loro ovale lo spazio di una nota, come per le estensioni fuori dalla colonna.
+         */
+        final Set<String> roomForBracketNote = new HashSet<>();
         /** ucId base -&gt; etichette dei suoi extension point (nomi delle estensioni). */
         final Map<String, List<String>> extensionPoints = new HashMap<>();
 
@@ -429,8 +458,10 @@ public final class DiagramPlanner {
                 if (e.targetId != null && s.useCases.containsKey(e.targetId) && !e.targetId.equals(uc.id)) {
                     s.relations.add(new Rel(LinkKind.EXTEND, e.targetId, uc.id, uc.id));
                     List<String> eps = s.extensionPoints.computeIfAbsent(e.targetId, k -> new ArrayList<>());
-                    String label = extensionPointLabel(uc.name);
-                    if (!eps.contains(label)) eps.add(label);
+                    String label = extensionPointText(uc.name, e.extensionPoint);      // v9.1 (P-9.1.8): con il passo del documento
+                    boolean known = false;
+                    for (String ep : eps) known |= extensionPointKey(ep).equalsIgnoreCase(extensionPointKey(label));
+                    if (!known) eps.add(label);
                 }
             }
             for (String child : uc.generalizesIds) {
@@ -485,16 +516,19 @@ public final class DiagramPlanner {
      *
      * @param showStereotypes false per le viste ausiliarie (gli stereotipi di misura vi sono nascosti)
      */
-    static int[] useCaseSize(UseCase uc, List<String> extensionPoints, boolean showStereotypes) {
+    static int[] useCaseSize(UseCase uc, List<String> extensionPoints, boolean master) {
         int maxChars = 0;
         int lines = 0;
-        if (showStereotypes && uc.isMeasurable()) {
+        if (uc.isMeasurable()) {
             // v8.1 (P-8.0.3): stereotipo di classificazione + UNA riga di tagged value, "{cfp = N}" (la sola visibile sulla master view;
-            // VP scrive ogni tagged value su una riga, fra graffe: run v8.0)
+            // VP scrive ogni tagged value su una riga, fra graffe: run v8.0). v9.1 (P-9.1.6): lo stereotipo si vede anche sulle viste
+            // ausiliarie, che cosi' distinguono un processo funzionale di un'altra area da un frammento; il valore solo sulla master view
             maxChars = Math.max(maxChars, ("<<" + MEASURE_STEREOTYPE + ">>").length());
             lines++;
-            maxChars = Math.max(maxChars, VISIBLE_TAG_SAMPLE.length());
-            lines++;
+            if (master) {
+                maxChars = Math.max(maxChars, VISIBLE_TAG_SAMPLE.length());
+                lines++;
+            }
             if (uc.violation != null && !uc.violation.isBlank()) {
                 maxChars = Math.max(maxChars, "<<Violation>>".length());
                 lines++;
@@ -617,7 +651,22 @@ public final class DiagramPlanner {
         routeNotesAndAssociations(plan);
         fitSubject(plan);
         finish(plan);
+        if (s.roomForBracketNote.addAll(crampedBracketNotes(plan))) return planArea(model, s, area);
         return plan;
+    }
+
+    /**
+     * v9.1 - Le estensioni la cui nota di parentesi e' attraversata da una linea o ha l'ancora che incrocia qualcosa: al secondo tentativo il
+     * layout lascia loro lo spazio di una nota (Hotel stay: la nota di Checkout, fra la parentesi verso Calculate total bill e la linea verso
+     * View reservation details, non aveva posto). L'insieme cresce soltanto, quindi i tentativi sono finiti.
+     */
+    private static Set<String> crampedBracketNotes(Plan plan) {
+        Set<String> out = new LinkedHashSet<>();
+        for (NoteBox nb : plan.notes) {
+            if (nb.link == null || !isBracket(plan, nb.link)) continue;
+            if (crossedByAnyLink(plan, nb) || coversLabel(plan, nb) || !anchorCrossings(plan, nb).isEmpty()) out.add(nb.link.from);
+        }
+        return out;
     }
 
     /**
@@ -652,6 +701,7 @@ public final class DiagramPlanner {
         routeNotesAndAssociations(plan);
         fitSubject(plan);
         finish(plan);
+        if (s.roomForBracketNote.addAll(crampedBracketNotes(plan))) return planSubsystem(model, s, sub);
         return plan;
     }
 
@@ -678,10 +728,13 @@ public final class DiagramPlanner {
                 UseCase uc = s.useCases.get(end);
                 String group = s.groupOf(end);
                 UcBox b = new UcBox(end, true);                    // v9.0: nel subject, senza la forma del suo package
-                int[] size = useCaseSize(uc, s.extensionPoints.get(end), false);
+                // v9.1 (P-9.1.8) - vista ausiliaria senza il compartimento "extension points", che e' facoltativo ("ExtensionPoints may be
+                // listed in a compartment", OMG 18.1.4, p. 642): al run v9.0 "View customer details" mostrava i suoi sei extension point
+                // anche in Book a room, Hotel stay e Charge for services, dove nessuno di essi riguarda il diagramma
+                int[] size = useCaseSize(uc, null, false);
                 b.w = size[0];
                 b.h = size[1];
-                b.compartment = hasCompartment(s, end);
+                b.compartment = false;
                 plan.useCases.add(b);
                 nodes.put("uc:" + end, new Node("uc:" + end, b, group));
             }
@@ -773,7 +826,8 @@ public final class DiagramPlanner {
         for (Link l : plan.links) {
             Node a = nodes.get(l.from);
             Node b = nodes.get(l.to);
-            if (l.kind == LinkKind.EXTEND && a != null && b != null && pinned.contains(a) && pinned.contains(b)) {
+            if (l.kind == LinkKind.EXTEND && a != null && b != null && pinned.contains(a) && pinned.contains(b)
+                    && !s.roomForBracketNote.contains(a.ref)) {
                 a.noteSpace = 0;
                 a.noteW = 0;
             }
@@ -844,6 +898,7 @@ public final class DiagramPlanner {
         for (Node n : nodes.values()) n.box.y = (int) Math.round(n.y);
         if (maxCol == 0) x += bracketRoom;
         setBracketWaypoints(plan, brackets, colW[0]);
+        separateBracketLabels(plan, nodes.values(), brackets, colW[0]);
         int ownRight = x;
         int ownLeft = 0;
         // contenuto proprio: colonne, spazio delle note e delle parentesi; il subject lo avvolge
@@ -1278,6 +1333,7 @@ public final class DiagramPlanner {
                 desired.put(e.getKey(), sum / t.size());
             }
         }
+        spreadStackedActors(plan, depth, desired, targets);
         // senza bersagli: i padri al centro dei figli, i figli all'altezza del padre (iterazione breve)
         for (int iter = 0; iter < 4; iter++) {
             for (String key : shown.keySet()) {
@@ -1324,6 +1380,35 @@ public final class DiagramPlanner {
         for (Map.Entry<String, List<String>> e : parents.entrySet()) {
             for (String p : e.getValue()) plan.links.add(new Link(LinkKind.ACTOR_GENERALIZATION, "actor:" + e.getKey(), "actor:" + p));
         }
+    }
+
+    /**
+     * v9.1 (P-9.1.5) - Gli attori associati (colonna vicina al subject) che finirebbero impilati, cioe' con altezze desiderate piu' vicine di
+     * {@link #ACTOR_SLOT}, si distribuiscono uniformemente sull'altezza occupata dai loro use case, nell'ordine delle altezze desiderate.
+     * Due attori associati agli stessi use case hanno la stessa altezza media: al run v9.0 (ristorante: Hotel Manager e Waiter; Reservation
+     * Management e Customers management: Hotel Manager e Operator) stavano uno sopra l'altro al centro, e le linee dell'uno passavano sopra
+     * l'altro, cosi' il percorso le deviava e le faceva piegare tutte negli stessi punti. Distribuiti, ognuno serve la sua parte della colonna
+     * con linee dritte. Gli attori con altezze gia' distanti non si spostano.
+     */
+    private static void spreadStackedActors(Plan plan, Map<String, Integer> depth, Map<String, Double> desired, Map<String, List<String>> targets) {
+        List<String> col = new ArrayList<>();
+        for (Map.Entry<String, Integer> e : depth.entrySet()) if (e.getValue() == 0 && desired.containsKey(e.getKey())) col.add(e.getKey());
+        if (col.size() < 2) return;
+        col.sort(Comparator.comparingDouble(desired::get));
+        boolean stacked = false;
+        for (int i = 0; i + 1 < col.size(); i++) if (desired.get(col.get(i + 1)) - desired.get(col.get(i)) < ACTOR_SLOT) stacked = true;
+        if (!stacked) return;
+        double top = Double.POSITIVE_INFINITY, bottom = Double.NEGATIVE_INFINITY;
+        for (String key : col) {
+            for (String ref : targets.get(key)) {
+                Box b = plan.boxOf(ref);
+                if (b == null) continue;
+                top = Math.min(top, b.cy());
+                bottom = Math.max(bottom, b.cy());
+            }
+        }
+        if (!(bottom - top >= ACTOR_SLOT * (col.size() - 1))) return;     // colonna troppo bassa: restano impilati come prima
+        for (int i = 0; i < col.size(); i++) desired.put(col.get(i), top + (bottom - top) * (i + 0.5) / col.size());
     }
 
     // ------------------------------------------------------------------ note e normalizzazione
@@ -1529,6 +1614,8 @@ public final class DiagramPlanner {
 
     // ------------------------------------------------------------------ v8.4 (P-8.3.1): colonna degli FP e parentesi
 
+    /** v9.1 - Margine fra una nota spostata sotto il contenuto e il fondo del subject, che si allunga per contenerla (px). */
+    static final int SUBJECT_BOTTOM_PAD = 20;
     /** Distanza della prima parentesi dal bordo destro della colonna 0 (px). */
     static final int BRACKET_GAP = 40;
     /** Distanza fra due parentesi annidate (px). */
@@ -1693,6 +1780,52 @@ public final class DiagramPlanner {
         }
     }
 
+    /**
+     * v9.1 - Etichette {@code <<extend>>}/{@code <<include>>} di due parentesi che cadrebbero una sull'altra. Su una parentesi VP mette
+     * l'etichetta a meta' della spezzata, e quel punto dipende solo dalla posizione e dalla larghezza dei due ovali, non dal tronco: con gli
+     * extension point piu' lunghi (passo del documento) in Commissioned rooms management le etichette di Insert agency e di View Agency details
+     * verso Search for agencies distavano 7 px. Si abbassa l'ovale piu' basso coinvolto, con tutto cio' che gli sta sotto, del doppio di
+     * quanto manca (l'etichetta scende della meta' dello spostamento), e si ricalcolano le parentesi.
+     */
+    private static void separateBracketLabels(Plan plan, Collection<Node> all, Map<Link, Integer> brackets, int column0Width) {
+        for (int iter = 0; iter < 8; iter++) {
+            Link[] pair = null;
+            int need = 0;
+            List<Link> ls = new ArrayList<>(brackets.keySet());
+            for (int i = 0; i < ls.size() && pair == null; i++) {
+                int[] a = labelRect(plan, ls.get(i));
+                if (a == null) continue;
+                for (int j = i + 1; j < ls.size(); j++) {
+                    int[] b = labelRect(plan, ls.get(j));
+                    if (b == null) continue;
+                    if (a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && Math.abs(a[1] - b[1]) < LABEL_H + 4) {
+                        pair = new Link[]{ls.get(i), ls.get(j)};
+                        need = LABEL_H + 4 - Math.abs(a[1] - b[1]);
+                        break;
+                    }
+                }
+            }
+            if (pair == null) return;
+            Box lowest = null;
+            for (Link l : pair) {
+                for (String ref : new String[]{l.from, l.to}) {
+                    Box bx = plan.boxOf(ref);
+                    if (bx != null && (lowest == null || bx.y > lowest.y)) lowest = bx;
+                }
+            }
+            if (lowest == null) return;
+            int threshold = lowest.y;
+            int delta = 2 * need + 2;
+            for (Node n : all) {
+                if (n.box.y >= threshold) {
+                    n.box.y += delta;
+                    n.y += delta;
+                }
+            }
+            setBracketWaypoints(plan, brackets, column0Width);
+        }
+    }
+
     /** v8.4 - Un collegamento fra due use case disegnato come parentesi (ha punti intermedi e non e' un'associazione). */
     static boolean isBracket(Plan plan, Link l) {
         return l.kind != LinkKind.ASSOCIATION && !l.waypoints.isEmpty();
@@ -1732,10 +1865,12 @@ public final class DiagramPlanner {
             UcBox ext = plan.useCase(l.from.substring(3));
             Box holder = plan.system;
             int firstX = nb.x;
-            int[] steps = {0, 1, -1, 2, -2, 3, -3, 4, -4};
+            int[] steps = {0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6, 7, -7, 8, -8, 9, -9, 10, -10};
             boolean found = false;
-            // seconda corsia piu' a destra se nella prima nessuna altezza e' libera
-            for (int lane = 0; lane < 2 && !found; lane++) {
+            int[] lineOnly = null;      // v9.1: prima posizione in cui solo l'ancora incrocia una linea (mai forme, note o etichette)
+            // seconda e terza corsia piu' a destra se nella prima nessuna altezza e' libera (v9.1: tre corsie e dieci passi; con gli ovali
+            // ausiliari senza compartimento Hotel stay si e' accorciato e la nota di Checkout non trovava piu' posto fuori dalle linee)
+            for (int lane = 0; lane < 3 && !found; lane++) {
                 for (int k : steps) {
                     nb.x = firstX + lane * (nb.w + 20);
                     nb.y = base + k * (NOTE_H / 2 + 4);
@@ -1744,11 +1879,39 @@ public final class DiagramPlanner {
                         if (nb.x < other.right() && other.x < nb.right() && nb.y < other.bottom() + 6 && other.y < nb.bottom() + 6) overlap = true;
                     }
                     if (overlap || (holder != null && !contains(holder, nb))) continue;
-                    if (!crossedByAnyLink(plan, nb) && anchorCrossings(plan, nb).isEmpty()) {
+                    if (crossedByAnyLink(plan, nb) || coversLabel(plan, nb)) continue;
+                    List<String> hits = anchorCrossings(plan, nb);
+                    if (hits.isEmpty()) {
                         found = true;
                         break;
                     }
+                    boolean onlyLines = true;
+                    for (String h : hits) onlyLines &= h.startsWith("linea ");
+                    if (onlyLines && lineOnly == null) lineOnly = new int[]{nb.x, nb.y};
                 }
+            }
+            // v9.1 - nessuna altezza libera dentro il subject: la nota scende sotto, e il subject si allunga per contenerla (Hotel stay: dal
+            // fondo di Checkout partono la parentesi verso Calculate total bill e la linea verso View reservation details, e sopra ogni
+            // ancora incrociava l'una o l'altra)
+            for (int lane = 0; lane < 3 && !found && holder != null; lane++) {
+                for (int k = 1; k <= 12; k++) {
+                    nb.x = firstX + lane * (nb.w + 20);
+                    nb.y = base + k * (NOTE_H / 2 + 4);
+                    if (nb.x < holder.x || nb.right() > holder.right() || nb.y < holder.y) continue;
+                    boolean overlap = false;
+                    for (NoteBox other : placed) {
+                        if (nb.x < other.right() && other.x < nb.right() && nb.y < other.bottom() + 6 && other.y < nb.bottom() + 6) overlap = true;
+                    }
+                    if (overlap || crossedByAnyLink(plan, nb) || !anchorCrossings(plan, nb).isEmpty()) continue;
+                    found = true;
+                    if (nb.bottom() + SUBJECT_BOTTOM_PAD > holder.bottom()) holder.h = nb.bottom() + SUBJECT_BOTTOM_PAD - holder.y;
+                    break;
+                }
+            }
+            if (!found && lineOnly != null) {
+                nb.x = lineOnly[0];
+                nb.y = lineOnly[1];
+                found = true;
             }
             if (!found) {
                 nb.x = firstX;
@@ -1845,6 +2008,8 @@ public final class DiagramPlanner {
      * fissa sull'arco alto, a -0,32 volte l'altezza, nella parte di stereotipo e nome ({@link #attachPoint}).
      */
     static final double ASSOCIATION_AIM = 0.32;
+    /** v9.1 - Frazione dell'altezza, sotto il centro, per le associazioni che arrivano da sotto: oltre la fascia (fino a +0,25). */
+    static final double ASSOCIATION_AIM_LOW = 0.36;
     /** Fascia della linea del compartimento "extension points" misurata su VP (frazioni dell'altezza sopra e sotto il centro). */
     static final double SEPARATOR_BAND_UP = 0.17;
     static final double SEPARATOR_BAND_DOWN = 0.25;
@@ -1869,6 +2034,9 @@ public final class DiagramPlanner {
         double a = b.w / 2.0;
         double c = b.h / 2.0;
         double dy = -ASSOCIATION_AIM * b.h;
+        // v9.1 - chi arriva da sotto il centro tocca l'arco basso, oltre la fascia della linea del compartimento (Customers management: con
+        // gli attori distribuiti l'Hotel Manager sta sotto Search for customers e la linea, dal basso, arrivava nella fascia)
+        if (from[1] > b.cy()) dy = ASSOCIATION_AIM_LOW * b.h;
         double k = dy / c;
         if (Math.abs(k) >= 1) return plain;
         double side = from[0] < b.cx() ? -1 : 1;
@@ -1903,14 +2071,33 @@ public final class DiagramPlanner {
      * bastava piu' e gli attori finivano lontanissimi dal System senza che le linee smettessero di attraversare gli ovali (run v8.3).</p>
      */
     static void routeAssociations(Plan plan) {
+        List<int[]> usedBends = new ArrayList<>();
         for (Link l : plan.links) {
             if (l.kind != LinkKind.ASSOCIATION) continue;
             l.waypoints.clear();
             List<double[]> straight = path(plan, l);
             if (straight == null || !routeBlocked(plan, l, straight.get(0), straight.get(1))) continue;
-            List<int[]> route = findRoute(plan, l);
-            if (route != null) l.waypoints.addAll(route);
+            List<int[]> route = findRoute(plan, l, usedBends);
+            if (route != null) {
+                l.waypoints.addAll(route);
+                usedBends.addAll(route);
+            }
         }
+    }
+
+    /**
+     * v9.1 (P-9.1.5) - Distanza sotto la quale due punti di piega di associazioni diverse si confondono (px). Al run v9.0 (ristorante) le linee
+     * dell'Hotel Manager e del Waiter piegavano nello stesso punto e da li' non si capiva piu' quale attore andasse a quale use case.
+     */
+    static final int SHARED_BEND = 10;
+    /** v9.1 (P-9.1.5) - Costo, in px di lunghezza, di una piega gia' usata da un'altra associazione: si preferisce una piega propria. */
+    static final double SHARED_BEND_COST = 60;
+    /** v9.1 (P-9.1.5) - Passo con cui un angolo candidato si allontana dall'ostacolo, per offrire pieghe distinte a linee diverse (px). */
+    static final int BEND_STEP = 16;
+
+    private static boolean nearUsedBend(double[] c, List<int[]> used) {
+        for (int[] u : used) if (Math.abs(u[0] - c[0]) < SHARED_BEND && Math.abs(u[1] - c[1]) < SHARED_BEND) return true;
+        return false;
     }
 
     /**
@@ -2036,7 +2223,7 @@ public final class DiagramPlanner {
      * {@link #ROUTE_CORNER}) di ovali e ostacoli rettangolari, con i punti dentro il System. I segmenti si controllano per intero, dagli
      * estremi ai bordi delle forme: il primo e l'ultimo sono tagliati dal bordo della forma come in {@link #path}.
      */
-    private static List<int[]> findRoute(Plan plan, Link l) {
+    private static List<int[]> findRoute(Plan plan, Link l, List<int[]> usedBends) {
         Box from = plan.boxOf(l.from);
         Box to = plan.boxOf(l.to);
         List<double[]> nodes = new ArrayList<>();
@@ -2048,8 +2235,15 @@ public final class DiagramPlanner {
         Box sys = plan.system;
         for (Box b : corners) {
             int g = ROUTE_CORNER + (b instanceof UcBox ? ROUTE_CLEARANCE : RECT_CLEARANCE);
-            double[][] cands = {{b.x - g, b.y - g}, {b.right() + g, b.y - g}, {b.x - g, b.bottom() + g}, {b.right() + g, b.bottom() + g},
+            double[][] base = {{b.x - g, b.y - g}, {b.right() + g, b.y - g}, {b.x - g, b.bottom() + g}, {b.right() + g, b.bottom() + g},
                     {b.cx(), b.y - g}, {b.cx(), b.bottom() + g}};
+            // v9.1 (P-9.1.5) - ogni angolo anche allontanato dall'ostacolo di uno e due passi: linee diverse possono piegare in punti diversi
+            List<double[]> cands = new ArrayList<>();
+            for (double[] c : base) {
+                double sx = Math.signum(c[0] - b.cx());
+                double sy = Math.signum(c[1] - b.cy());
+                for (int k = 0; k <= 2; k++) cands.add(new double[]{c[0] + sx * k * BEND_STEP, c[1] + sy * k * BEND_STEP});
+            }
             for (double[] c : cands) {
                 if (c[0] <= sys.x + 4 || c[0] >= sys.right() - 4 || c[1] <= sys.y + SYS_HEADER || c[1] >= sys.bottom() - 4) continue;
                 if (insideAnyObstacle(plan, c, from, to)) continue;
@@ -2071,7 +2265,8 @@ public final class DiagramPlanner {
             done[u] = true;
             for (int v = 1; v < n; v++) {
                 if (done[v] || v == u) continue;
-                double w = Math.hypot(nodes.get(v)[0] - nodes.get(u)[0], nodes.get(v)[1] - nodes.get(u)[1]) + (v == 1 ? 0 : ROUTE_BEND_COST);
+                double w = Math.hypot(nodes.get(v)[0] - nodes.get(u)[0], nodes.get(v)[1] - nodes.get(u)[1]) + (v == 1 ? 0 : ROUTE_BEND_COST)
+                        + (v != 1 && nearUsedBend(nodes.get(v), usedBends) ? SHARED_BEND_COST : 0);
                 if (dist[u] + w >= dist[v]) continue;
                 double[] p = u == 0 ? border(from, nodes.get(v)[0] - from.cx(), nodes.get(v)[1] - from.cy()) : nodes.get(u);
                 double[] q = v == 1 ? attachPoint(to, nodes.get(u)) : nodes.get(v);
@@ -2180,11 +2375,13 @@ public final class DiagramPlanner {
          * separa il compartimento "extension points": su VP sembrano attraversare l'ovale.
          */
         public int separatorTouches;
+        /** v9.1 (P-9.1.5) - Coppie di associazioni diverse che piegano nello stesso punto (entro {@link #SHARED_BEND} px). */
+        public int sharedBends;
         public final List<String> details = new ArrayList<>();
 
         public int total() {
             return ovalOverlaps + lineThroughOval + labelOnOval + labelOverlaps + outsideContainer + marginalOverlaps + anchorThroughShape
-                    + packageOverlaps + oversizedPackages + separatorTouches;
+                    + packageOverlaps + oversizedPackages + separatorTouches + sharedBends;
         }
 
         @Override
@@ -2193,7 +2390,7 @@ public final class DiagramPlanner {
                     + ", etichette sovrapposte=" + labelOverlaps + ", fuori dal contenitore=" + outsideContainer
                     + ", sovrapposizioni marginali=" + marginalOverlaps + ", ancore su forme=" + anchorThroughShape
                     + ", package sovrapposti=" + packageOverlaps + ", package sovradimensionati=" + oversizedPackages
-                    + ", associazioni sulla linea degli extension point=" + separatorTouches;
+                    + ", associazioni sulla linea degli extension point=" + separatorTouches + ", pieghe condivise=" + sharedBends;
         }
     }
 
@@ -2235,6 +2432,18 @@ public final class DiagramPlanner {
             if (!contains(plan.system, nb)) {
                 q.outsideContainer++;
                 q.details.add(plan.name + ": la nota '" + nb.text.replace("\n", " / ") + "' fuori dal subject");
+            }
+        }
+        List<Link> routed = new ArrayList<>();
+        for (Link l : plan.links) if (l.kind == LinkKind.ASSOCIATION && !l.waypoints.isEmpty()) routed.add(l);
+        for (int i = 0; i < routed.size(); i++) {
+            for (int j = i + 1; j < routed.size(); j++) {
+                boolean shared = false;
+                for (int[] p : routed.get(i).waypoints) if (nearUsedBend(new double[]{p[0], p[1]}, routed.get(j).waypoints)) shared = true;
+                if (shared) {
+                    q.sharedBends++;
+                    q.details.add(plan.name + ": " + routed.get(i) + " e " + routed.get(j) + " piegano nello stesso punto");
+                }
             }
         }
         List<int[]> labels = new ArrayList<>();
