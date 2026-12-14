@@ -411,6 +411,10 @@ public final class UseCaseDiagramGenerator {
      */
     public void completeDrawing() {
         if (pendingPlans.isEmpty()) return;
+        for (Plan p : pendingPlans) {
+            List<String> missing = missingShapes(p);
+            if (!missing.isEmpty()) logSink.accept("Verifica del disegno [" + p.name + "] appena disegnato: su VP mancano " + missing + ".");
+        }
         for (IDiagramElement v : masterUseCaseViews.values()) toBeMaster(v);
         for (IDiagramElement v : masterPackageViews.values()) toBeMaster(v);
         toBeMaster(firstSystemView);
@@ -429,9 +433,55 @@ public final class UseCaseDiagramGenerator {
             } catch (RuntimeException ignored) { }
         }
         drawingCompleted = true;
+        for (Plan p : pendingPlans) {
+            List<String> missing = missingShapes(p);
+            if (!missing.isEmpty()) logSink.accept("Verifica del disegno [" + p.name + "] dopo la sistemazione del modello: su VP mancano " + missing + ".");
+        }
         logSink.accept("Diagrammi disegnati dal documento: " + drawnSignatures.size() + "/" + pendingPlans.size() + " ("
                 + connectorsCreated + " connettori" + (connectorsFailed > 0 ? ", " + connectorsFailed + " NON creati" : "")
                 + "). Durante la misura cambiano solo stereotipo e {cfp = N} degli use case misurati.");
+    }
+
+    /**
+     * v8.5 (P-8.4.2) - Le forme del piano (use case, package, attori) assenti dal diagramma reale su VP. Si cercano fra tutti gli elementi del
+     * diagramma e i loro figli: una forma conta se il suo elemento del modello e' quello pianificato. Vuota se il diagramma e' completo o se
+     * l'API non risponde (nessun falso allarme).
+     */
+    private List<String> missingShapes(Plan plan) {
+        List<String> out = new ArrayList<>();
+        IUseCaseDiagramUIModel d = drawnDiagrams.get(plan.name);
+        if (d == null) return out;
+        Set<String> present = new HashSet<>();
+        try {
+            Deque<IDiagramElement> todo = new ArrayDeque<>();
+            IDiagramElement[] all = d.toDiagramElementArray();
+            if (all == null) return out;
+            for (IDiagramElement e : all) if (e != null) todo.add(e);
+            while (!todo.isEmpty()) {
+                IDiagramElement e = todo.poll();
+                IModelElement m = e.getModelElement();
+                if (m != null && e instanceof IShapeUIModel) present.add(m.getId());
+                if (e instanceof IShapeUIModel) {
+                    IShapeUIModel[] kids = ((IShapeUIModel) e).toChildArray();
+                    if (kids != null) for (IShapeUIModel k : kids) if (k != null) todo.add(k);
+                }
+            }
+        } catch (RuntimeException ex) {
+            return out;
+        }
+        for (UcBox u : plan.useCases) {
+            IUseCase um = useCaseElements.get(u.ucId);
+            if (um != null && !present.contains(um.getId())) out.add(u.ucId);
+        }
+        for (PackageBox pb : plan.packages) {
+            IPackage pm = areaPackages.get(pb.areaId);
+            if (pm != null && !present.contains(pm.getId())) out.add("package " + pb.name);
+        }
+        for (ActorBox ab : plan.actors) {
+            IActor am = actorElements.get(CosmicJsonModel.actorNameKey(ab.actor.name));     // sola lettura: nessuna creazione o rinomina
+            if (am != null && !present.contains(am.getId())) out.add("attore " + ab.name);
+        }
+        return out;
     }
 
     /** Auto-layout di VP solo con gli stili HIERARCHICAL / ORTHOGONAL (non il default). */
@@ -480,6 +530,16 @@ public final class UseCaseDiagramGenerator {
         ensurePlannedAssociations(plans, wanted);
         removeStaleRelations(wanted);
         List<Plan> changed = DiagramPlanner.changedPlans(drawnSignatures, plans);
+        // v8.5 (P-8.4.2) - il diagramma reale su VP si confronta con il piano: se mancano forme pianificate (run v8.4, Master data: 4 use case
+        // d'ingresso assenti e le loro associazioni nel vuoto) il diagramma si ridisegna ora, a misura conclusa, e si ricontrolla
+        for (Plan p : plans) {
+            if (changed.contains(p)) continue;
+            List<String> missing = missingShapes(p);
+            if (!missing.isEmpty()) {
+                logSink.accept("Verifica del disegno [" + p.name + "] a fine analisi: su VP mancano " + missing + "; il diagramma si ridisegna.");
+                changed.add(p);
+            }
+        }
         if (!changed.isEmpty()) {
             Map<String, IDiagramElement> ucMasters = new HashMap<>();
             Map<String, IDiagramElement> pkgMasters = new HashMap<>();
@@ -503,8 +563,13 @@ public final class UseCaseDiagramGenerator {
             reconcileExtensionPoints();
             settleOwnership(structure);
             runOptionalVpLayout(changed);
-            logSink.accept("Fine analisi: " + names.size() + " diagrammi ridisegnati perche' il loro piano e' cambiato con la misura " + names
+            logSink.accept("Fine analisi: " + names.size() + " diagrammi ridisegnati (piano cambiato con la misura o forme mancanti su VP) " + names
                     + " (gli altri restano come disegnati all'inizio).");
+            for (Plan p : changed) {
+                List<String> missing = missingShapes(p);
+                logSink.accept("Verifica del disegno [" + p.name + "] dopo il ridisegno: "
+                        + (missing.isEmpty() ? "tutte le forme del piano sono su VP." : "su VP mancano ancora " + missing + "."));
+            }
         } else {
             logSink.accept("Fine analisi: nessun diagramma da ridisegnare (i piani coincidono con quelli disegnati all'inizio).");
         }
@@ -677,6 +742,7 @@ public final class UseCaseDiagramGenerator {
      * </ul>
      */
     private void settleOwnership(Structure s) {
+        List<String> moves = new ArrayList<>();                  // v8.5 (P-8.4.2): ogni spostamento nel modello va nel log
         for (FunctionalArea area : model.functionalAreas()) {
             IPackage pkg = areaPackages.get(area.id);
             IPackage sub = ensureSubsystemPackage(area.subsystem);
@@ -685,6 +751,7 @@ public final class UseCaseDiagramGenerator {
                 for (UseCase uc : area.useCases()) {
                     IUseCase m = useCaseElements.get(uc.id);
                     if (m != null && owner != null && !sameId(m.getParent(), owner)) {
+                        moves.add(uc.id + " -> " + owner.getName());
                         moveInto(owner, m, uc.id);
                     }
                 }
@@ -699,15 +766,19 @@ public final class UseCaseDiagramGenerator {
             for (UseCase uc : area.useCases()) {
                 IUseCase m = useCaseElements.get(uc.id);
                 if (m != null && m.getParent() instanceof ISystem) {
+                    moves.add(uc.id + " (era nel System) -> " + pkg.getName());
                     moveInto(pkg, m, uc.id);
                 }
             }
             String parentArea = s.nestingParent.get(area.id);
             IPackage owner = parentArea != null && areaPackages.containsKey(parentArea) ? areaPackages.get(parentArea) : sub;
             if (owner != null && !sameId(pkg.getParent(), owner)) {
+                IModelElement was = pkg.getParent();
+                moves.add("package " + pkg.getName() + " (era in " + (was == null ? "-" : was.getName()) + ") -> " + owner.getName());
                 moveInto(owner, pkg, area.id);
             }
         }
+        if (!moves.isEmpty()) logSink.accept("Proprieta' del modello ristabilita dopo il disegno (VP aveva riassegnato il genitore): " + moves + ".");
     }
 
     /** Il package (e il diagramma) di un'area inline delle versioni precedenti: gli use case passano al sottosistema, il resto si elimina se vuoto. */

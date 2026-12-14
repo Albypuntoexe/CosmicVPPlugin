@@ -723,12 +723,12 @@ public final class CosmicAiService {
      * v6.2 - Versione del plugin e riepilogo dei comportamenti attesi, scritti nel log di ogni Analizza / Rimisura e nel
      * messaggio di caricamento: e' l'unico modo di sapere QUALE jar sta girando su VP (se manca, e' una build precedente).
      */
-    public static final String PLUGIN_VERSION = "8.4";
+    public static final String PLUGIN_VERSION = "8.5";
     /**
      * Una riga sulle novita' di QUESTA versione (dalla v8.1 niente storico nel log, P-8.0.4). Lo storico delle versioni e' nel DIARIO_TESI.
      */
-    public static final String BUILD_FEATURES = "novita': use case associati in colonna vicino agli attori, extend fra di loro come parentesi "
-            + "a destra, note accanto alle parentesi, diagrammi di sottosistema con attori associati agli use case d'ingresso delle aree";
+    public static final String BUILD_FEATURES = "novita': il diagramma reale su VP si confronta con il piano e, se mancano forme, si ridisegna "
+            + "a fine analisi; margini maggiori fra linee, note e attori";
 
     /** v6.2 - "Spazi" esotici che l'LLM copia dal .docx: NBSP, U+202F (stretto), spazi larghi, ideografico. */
     private static final java.util.regex.Pattern EXOTIC_SPACES = java.util.regex.Pattern.compile(

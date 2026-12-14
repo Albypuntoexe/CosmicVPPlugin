@@ -1712,7 +1712,7 @@ public final class DiagramPlanner {
         for (Link l : plan.links) {
             // v8.1: anche il connettore annotato (run v8.0 / piano: la nota di Add food to meal stava sulla propria linea)
             List<double[]> pts = path(plan, l);
-            if (pts != null && polylineHitsRect(pts, nb, 4)) return true;
+            if (pts != null && polylineHitsRect(pts, nb, l == nb.link ? 4 : RECT_CLEARANCE)) return true;
         }
         List<Box> others = new ArrayList<>(plan.notes);
         others.addAll(plan.useCases);
@@ -2034,7 +2034,12 @@ public final class DiagramPlanner {
     }
 
     /** Margine fra una linea instradata e gli ovali che aggira (px). */
-    static final int ROUTE_CLEARANCE = 10;
+    static final int ROUTE_CLEARANCE = 16;
+    /**
+     * v8.5 - Margine fra una linea (instradata o dritta) e le forme rettangolari che evita: note, etichette, attori (px). Al run v8.4 VP ha
+     * tracciato gli estremi dei connettori a 5-30 px dal piano: con 4 px la linea Hotel Manager - Check-in finiva sul bordo di una nota.
+     */
+    static final int RECT_CLEARANCE = 14;
     /** Distanza dei punti di svolta dagli angoli degli ostacoli (px). */
     static final int ROUTE_CORNER = 18;
     /** Costo di una svolta, in px di lunghezza: a parita' si preferisce il percorso con meno svolte. */
@@ -2104,7 +2109,7 @@ public final class DiagramPlanner {
             if (segmentHitsEllipseExact(p, q, u, ROUTE_CLEARANCE)) return true;
         }
         for (Box r : routeRectObstacles(plan, from, to)) {
-            if (segmentHitsRectExact(p, q, r, 4)) return true;
+            if (segmentHitsRectExact(p, q, r, RECT_CLEARANCE)) return true;
         }
         for (NoteBox nb : plan.notes) {
             double[][] seg = anchorSegment(plan, nb);
@@ -2147,7 +2152,7 @@ public final class DiagramPlanner {
         corners.addAll(routeRectObstacles(plan, from, to));
         Box sys = plan.system;
         for (Box b : corners) {
-            int g = ROUTE_CORNER + (b instanceof UcBox ? ROUTE_CLEARANCE : 4);
+            int g = ROUTE_CORNER + (b instanceof UcBox ? ROUTE_CLEARANCE : RECT_CLEARANCE);
             double[][] cands = {{b.x - g, b.y - g}, {b.right() + g, b.y - g}, {b.x - g, b.bottom() + g}, {b.right() + g, b.bottom() + g},
                     {b.cx(), b.y - g}, {b.cx(), b.bottom() + g}};
             for (double[] c : cands) {
@@ -2196,7 +2201,9 @@ public final class DiagramPlanner {
             if ((x * x) / (a * a) + (y * y) / (b * b) < 1.0) return true;
         }
         for (Box r : routeRectObstacles(plan, from, to)) {
-            if (c[0] > r.x - 4 && c[0] < r.right() + 4 && c[1] > r.y - 4 && c[1] < r.bottom() + 4) return true;
+            if (c[0] > r.x - RECT_CLEARANCE && c[0] < r.right() + RECT_CLEARANCE && c[1] > r.y - RECT_CLEARANCE && c[1] < r.bottom() + RECT_CLEARANCE) {
+                return true;
+            }
         }
         return false;
     }
