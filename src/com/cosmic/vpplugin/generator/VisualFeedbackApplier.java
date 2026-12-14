@@ -21,6 +21,16 @@ import java.util.Map;
 /**
  * Feedback visivo della misura sugli use case di Visual Paradigm.
  *
+ * <h3>v9.0 - Stereotipi definiti in un Profile, tagged value come proprieta' dello stereotipo</h3>
+ * [OMG UML 2.5.1, 12.3.3.4, p. 260]: "Just like a Class, a Stereotype may have Properties … When a Stereotype is applied to a model element,
+ * the values of the Properties have traditionally been referred to as tagged values". Fino alla v8.5 lo stereotipo si applicava per nome
+ * ({@code addStereotype(String)}, stereotipo "libero" di VP) e cfp/E/X/R/W erano tagged value liberi sullo use case, non legati allo
+ * stereotipo. Ora il plugin definisce il Profile "COSMIC" con lo stereotipo {@value #CLASSIFIER_STEREOTYPE} (metaclasse estesa: UseCase) e
+ * le sue definizioni di tag cfp, E, X, R, W (interi), e {@code Violation}; ogni tagged value misurato e' legato alla sua definizione.
+ * Se l'API di VP rifiuta il Profile, si torna allo stereotipo per nome e lo si scrive nel log.
+ * <p>Notazione: lo stereotipo sopra il nome e {@code {cfp = N}} sono scelti da VP: VP scrive {@code <<COSMIC FP>>} e mette i tagged value sotto
+ * il nome (limite dello strumento dichiarato, OMG 12.3.4, pp. 262-263; diario v9.0, P-9.0.4).</p>
+ *
  * <h3>v8.0 (P-7.5.12, opzione B)</h3>
  * In UML uno stereotipo CLASSIFICA un elemento, mentre i valori misurati vanno nei TAGGED VALUE. Fino alla v7.5 il plugin scriveva lo stereotipo
  * {@code <<CFP:N>>}: uno stereotipo diverso per ogni valore (CFP:2 ... CFP:18), nato nel luglio 2026 da una confusione fra stereotipo e tagged
@@ -32,8 +42,7 @@ import java.util.Map;
  *       si vede solo {@code {cfp = N}}, solo sulla master view di uno use case misurato; tutti gli altri tagged value (E/X/R/W e quelli
  *       predefiniti di VP) sono nascosti, nessun interruttore a livello di diagramma;</li>
  *   <li>{@code <<Violation>>} resta uno stereotipo (classifica lo use case come non conforme);</li>
- *   <li>nessun valore sugli elementi non misurabili (astratti, raggiungibili solo tramite include);</li>
- *   <li>idempotenza: i vecchi stereotipi {@code CFP:n} vengono tolti dagli use case e cancellati dal modello.</li>
+ *   <li>nessun valore sugli elementi non misurabili (astratti, raggiungibili solo tramite include).</li>
  * </ul>
  */
 public final class VisualFeedbackApplier {
@@ -42,9 +51,9 @@ public final class VisualFeedbackApplier {
     public static final String CLASSIFIER_STEREOTYPE = DiagramPlanner.MEASURE_STEREOTYPE;
     /** Tagged value della misura, nell'ordine in cui compaiono sulla forma. */
     public static final String[] MEASURE_TAGS = DiagramPlanner.MEASURE_TAGS;
-    /** Prefisso degli stereotipi con il valore dentro delle versioni fino alla v7.5 (da eliminare). */
-    private static final String LEGACY_CFP_STEREOTYPE_PREFIX = "CFP:";
     private static final String VIOLATION_STEREOTYPE_PREFIX = "Violation";
+    /** v9.0 - Nome del Profile che definisce gli stereotipi della misura. */
+    public static final String PROFILE_NAME = "COSMIC";
 
     private VisualFeedbackApplier() { }
 
@@ -56,6 +65,7 @@ public final class VisualFeedbackApplier {
     public static void setLogSink(java.util.function.Consumer<String> sink) {
         logSink = sink != null ? sink : (m -> System.out.println("[COSMIC AI][visual] " + m));
         tagDiagnosticDone = false;
+        CosmicProfile.reset(sink);
     }
 
     private static void log(String m) {
@@ -131,8 +141,7 @@ public final class VisualFeedbackApplier {
             if (stereotypes != null) {
                 for (IStereotype st : stereotypes) {
                     String n = st == null ? null : st.getName();
-                    if (n != null && (n.equals(CLASSIFIER_STEREOTYPE) || n.startsWith(LEGACY_CFP_STEREOTYPE_PREFIX)
-                            || n.startsWith(VIOLATION_STEREOTYPE_PREFIX)) && st.getId() != null) {
+                    if (n != null && (n.equals(CLASSIFIER_STEREOTYPE) || n.startsWith(VIOLATION_STEREOTYPE_PREFIX)) && st.getId() != null) {
                         ids.add(st.getId());
                     }
                 }
@@ -205,7 +214,6 @@ public final class VisualFeedbackApplier {
             return;
         }
         try {
-            removeStereotypesWithPrefix(ucModel, LEGACY_CFP_STEREOTYPE_PREFIX);
             removeStereotypesWithPrefix(ucModel, CLASSIFIER_STEREOTYPE);
             removeStereotypesWithPrefix(ucModel, VIOLATION_STEREOTYPE_PREFIX);
             removeMeasureTags(ucModel);
@@ -228,17 +236,23 @@ public final class VisualFeedbackApplier {
         return v;
     }
 
-    /** v8.0 - {@code <<COSMIC FP>>} + tagged value cfp/E/X/R/W se cfp &gt; 0; altrimenti nessuna etichetta e nessun valore. */
+    /**
+     * v8.0 - {@code <<COSMIC FP>>} + tagged value cfp/E/X/R/W se cfp &gt; 0; altrimenti nessuna etichetta e nessun valore. v9.0: lo stereotipo e'
+     * quello del Profile "COSMIC" e ogni tagged value e' legato alla definizione omonima dello stereotipo.
+     */
     private static void applyMeasure(IUseCase ucModel, UseCaseReport report) {
         try {
-            removeStereotypesWithPrefix(ucModel, LEGACY_CFP_STEREOTYPE_PREFIX);
             int[] v = measureValues(report);
             if (v[0] <= 0) {                                         // mai "0 CFP": senza CFP non si scrive nulla
                 removeStereotypesWithPrefix(ucModel, CLASSIFIER_STEREOTYPE);
                 removeMeasureTags(ucModel);
                 return;
             }
-            if (!hasStereotype(ucModel, CLASSIFIER_STEREOTYPE)) ucModel.addStereotype(CLASSIFIER_STEREOTYPE);
+            IStereotype st = CosmicProfile.stereotype(CLASSIFIER_STEREOTYPE, MEASURE_TAGS);
+            if (!hasStereotype(ucModel, CLASSIFIER_STEREOTYPE)) {
+                if (st != null) ucModel.addStereotype(st);
+                else ucModel.addStereotype(CLASSIFIER_STEREOTYPE);
+            }
             ITaggedValueContainer tags = ucModel.getTaggedValues();
             if (tags == null) {
                 tags = IModelElementFactory.instance().createTaggedValueContainer();
@@ -251,6 +265,7 @@ public final class VisualFeedbackApplier {
                     tv.setName(MEASURE_TAGS[i]);
                     tv.setType(ITaggedValue.TYPE_INTEGER);
                 }
+                CosmicProfile.bind(tv, st, MEASURE_TAGS[i]);
                 tv.setValue(v[i]);
             }
         } catch (Exception ex) {
@@ -274,38 +289,14 @@ public final class VisualFeedbackApplier {
         return false;
     }
 
-    /**
-     * v8.0 (P-7.5.12) - Idempotenza: cancella dal MODELLO gli stereotipi {@code CFP:n} creati fino alla v7.5 (uno per valore) e non piu' applicati
-     * ad alcun elemento. Va chiamato a fine analisi, dopo che tutti gli use case sono stati aggiornati.
-     *
-     * @return quanti stereotipi sono stati cancellati
-     */
-    public static int purgeLegacyCfpStereotypes() {
-        IProject project = ApplicationManager.instance().getProjectManager().getProject();
-        if (project == null) return 0;
-        int deleted = 0;
-        try {
-            IModelElement[] all = project.toAllLevelModelElementArray(IModelElementFactory.MODEL_TYPE_STEREOTYPE);
-            if (all == null) return 0;
-            for (IModelElement e : all) {
-                String n = e == null ? null : e.getName();
-                if (n != null && n.matches("CFP:\\s*\\d+")) {
-                    e.delete();
-                    deleted++;
-                }
-            }
-        } catch (Exception ex) {
-            System.out.println("[COSMIC AI][visual] Impossibile cancellare i vecchi stereotipi CFP:n: " + ex);
-        }
-        return deleted;
-    }
-
     private static void applyViolationStereotype(IUseCase ucModel, String violationMessage) {
         boolean hasViolation = violationMessage != null && !violationMessage.isBlank();
         try {
             removeStereotypesWithPrefix(ucModel, VIOLATION_STEREOTYPE_PREFIX);
             if (hasViolation) {
-                ucModel.addStereotype(VIOLATION_STEREOTYPE_PREFIX);
+                IStereotype st = CosmicProfile.stereotype(VIOLATION_STEREOTYPE_PREFIX, new String[0]);
+                if (st != null) ucModel.addStereotype(st);
+                else ucModel.addStereotype(VIOLATION_STEREOTYPE_PREFIX);
             }
         } catch (Exception ex) {
             System.out.println("[COSMIC AI][visual] Impossibile applicare lo stereotipo di violazione: " + ex);

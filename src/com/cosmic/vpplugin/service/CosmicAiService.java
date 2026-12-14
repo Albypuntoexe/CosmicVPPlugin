@@ -723,12 +723,13 @@ public final class CosmicAiService {
      * v6.2 - Versione del plugin e riepilogo dei comportamenti attesi, scritti nel log di ogni Analizza / Rimisura e nel
      * messaggio di caricamento: e' l'unico modo di sapere QUALE jar sta girando su VP (se manca, e' una build precedente).
      */
-    public static final String PLUGIN_VERSION = "8.5";
+    public static final String PLUGIN_VERSION = "9.0";
     /**
      * Una riga sulle novita' di QUESTA versione (dalla v8.1 niente storico nel log, P-8.0.4). Lo storico delle versioni e' nel DIARIO_TESI.
      */
-    public static final String BUILD_FEATURES = "novita': il diagramma reale su VP si confronta con il piano e, se mancano forme, si ridisegna "
-            + "a fine analisi; margini maggiori fra linee, note e attori";
+    public static final String BUILD_FEATURES = "novita': notazione UML sullo standard OMG 2.5.1, senza i disegni del documento: nessun package "
+            + "dentro il subject, un package diagram d'insieme senza attori, diagramma di sottosistema solo per gli use case che il sottosistema "
+            + "possiede, nessun package annidato dedotto dagli <<extend>>";
 
     /** v6.2 - "Spazi" esotici che l'LLM copia dal .docx: NBSP, U+202F (stretto), spazi larghi, ideografico. */
     private static final java.util.regex.Pattern EXOTIC_SPACES = java.util.regex.Pattern.compile(
@@ -821,12 +822,18 @@ public final class CosmicAiService {
         int plans;
         suppressSync.incrementAndGet();
         try {
+            // v9.0 (P-8.3.6) - prima lo scheletro COMPLETO del modello, poi la registrazione su VP: il generatore sceglie il package che
+            // possiede ogni use case (area, o sottosistema per un'area "inline") guardando l'area intera, e non crea package da ritirare dopo
+            List<UseCase> skeleton = new ArrayList<>();
             for (UseCaseChunk c : chunks) {
                 FunctionalArea area = model.findOrCreateArea(c.functionalAreaRef, c.functionalAreaName, c.subsystem);
                 UseCase uc = ModelAssembler.buildSkeleton(model, c, measurer.structuralRole(c.id), area, lastChunks, knownUseCaseIds, lastActorCatalog);
                 uc.specFingerprint = UseCaseDescription.fingerprint(uc.name,
                         UseCaseDescription.specificationOf(UseCaseDescription.build(uc), uc.id));
                 area.addUseCase(uc);
+                skeleton.add(uc);
+            }
+            for (UseCase uc : skeleton) {
                 activeGenerator.appendUseCase(model, uc);
                 VisualFeedbackApplier.applyToUseCase(uc, null);     // via le misure di un'analisi precedente: si vedono solo quelle nuove
             }
@@ -938,10 +945,6 @@ public final class CosmicAiService {
             try {
                 if (model != null && lastReport != null) VisualFeedbackApplier.applyAll(model, lastReport);
                 if (activeGenerator != null) activeGenerator.finish();
-                // v8.0 (P-7.5.12) - idempotenza: gli stereotipi CFP:n delle versioni precedenti spariscono dal modello
-                int purged = VisualFeedbackApplier.purgeLegacyCfpStereotypes();
-                if (purged > 0) ui.onLog("Cancellati dal modello " + purged + " vecchi stereotipi <<CFP:n>> (sostituiti da <<"
-                        + VisualFeedbackApplier.CLASSIFIER_STEREOTYPE + ">> + tagged value cfp/E/X/R/W).");
             } finally {
                 suppressSync.decrementAndGet();
             }
@@ -2491,7 +2494,6 @@ public final class CosmicAiService {
                             VisualFeedbackApplier.applyToUseCase(uc, findUseCaseReport(lastReport, uc.id));
                         } catch (Exception ignored) { /* use case senza elemento su VP */ }
                     }
-                    VisualFeedbackApplier.purgeLegacyCfpStereotypes();       // v8.0 (P-7.5.12): idempotenza
                 } finally {
                     suppressSync.decrementAndGet();
                 }

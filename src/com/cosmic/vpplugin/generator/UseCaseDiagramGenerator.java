@@ -21,12 +21,13 @@ import com.vp.plugin.DiagramManager;
 import com.vp.plugin.diagram.ICaptionUIModel;
 import com.vp.plugin.diagram.IDiagramElement;
 import com.vp.plugin.diagram.IShapeUIModel;
+import com.vp.plugin.diagram.IDiagramUIModel;
+import com.vp.plugin.diagram.IPackageDiagramUIModel;
 import com.vp.plugin.diagram.IUseCaseDiagramUIModel;
 import com.vp.plugin.diagram.shape.ISystemUIModel;
 import com.vp.plugin.model.IActor;
 import com.vp.plugin.model.IAnchor;
 import com.vp.plugin.model.IAssociation;
-import com.vp.plugin.model.IDependency;
 import com.vp.plugin.model.IExtend;
 import com.vp.plugin.model.IExtensionPoint;
 import com.vp.plugin.model.IGeneralization;
@@ -78,20 +79,21 @@ import java.util.function.Consumer;
  *       cambiato. Nessuna forma viene mai spostata dopo i connettori.</li>
  * </ol>
  *
- * <h3>Regole UML 2.x applicate (dal documento, mai dai nomi)</h3>
+ * <h3>v9.0 - Regole UML (OMG UML 2.5.1; vedi CLAUDE.md §4 per le citazioni complete)</h3>
  * <ul>
- *   <li><b>Un solo {@code ISystem}</b> alla radice del progetto, con il nome del software: ogni diagramma ne mostra una vista.</li>
- *   <li><b>{@code IPackage} = raggruppamento logico</b> (sottosistema &gt; area, e area &gt; area annidata): le forme dei package stanno
- *       DENTRO il System con i loro use case come figli reali. Uno use case di un altro package e' una vista ausiliaria dentro la forma del
- *       SUO package; fuori dal System restano solo gli attori.</li>
- *   <li><b>Il diagramma e' una proiezione del modello</b>: un package disegnato dentro un altro e' anche posseduto da lui nel modello; gli use
- *       case delle aree "inline" (intestazione che E' lo use case) appartengono al package del sottosistema.</li>
- *   <li><b>Associazioni</b> solo verso gli use case che l'attore avvia direttamente; le associazioni del plugin che il documento non
- *       giustifica piu' (es. verso uno use case solo incluso) sono rimosse dal modello.</li>
- *   <li><b>{@code <<extend>>}</b>: {@code from} = base, {@code to} = estensione, extension point reale col nome dell'estensione, condizione
- *       nel modello ({@code IExtend.setCondition}) e nota UML "condition: {...} / extension point: ..." ancorata al connettore.</li>
+ *   <li><b>Subject</b>: un solo {@code ISystem} ("Albergate") alla radice; ogni use case diagram ne mostra una vista con dentro solo ellissi
+ *       di use case [18.1.4, p. 641]. Su VP il subject di uno use case si esprime solo disegnandolo dentro il System.</li>
+ *   <li><b>Proprieta'</b>: package di sottosistema (titolo 1 del documento) &gt; package d'area (titolo 2) &gt; use case; gli use case di un
+ *       titolo 2 che e' esso stesso lo use case stanno nel package del sottosistema. "UseCases need not be owned by their subject"
+ *       [18.1.5, p. 645]. Quando VP riassegna il genitore a una forma entrata nel System, {@link #settleOwnership} lo ripristina.</li>
+ *   <li><b>Nessun package dentro il subject</b> (fino alla v8.5 si'): la proprieta' si vede nel package diagram d'insieme e nell'intestazione
+ *       del diagramma [12.2.4, p. 248; Annex A, p. 683].</li>
+ *   <li><b>Associazioni</b> attore - use case solo per gli FP (C3); mai attore - package [18.2.1.4, p. 647].</li>
+ *   <li><b>{@code <<extend>>}</b>: {@code from} = base, {@code to} = estensione su VP; extension point col nome dell'estensione [18.2.2.4-18.2.2.5,
+ *       p. 648]; condizione nel modello ({@code IExtend.setCondition}) e nota "condition: {...} / extension point: ..." sulla freccia
+ *       [18.1.4, p. 642].</li>
  *   <li><b>Nessun {@code <<CFP:0>>}</b> e nessuna etichetta di misura sulle viste ausiliarie (vedi
- *       {@link VisualFeedbackApplier#hideMeasurementOnAuxiliaryViews}).</li>
+ *       {@link VisualFeedbackApplier#hideMeasurementOnAuxiliaryViews}; [12.3.4, p. 263]: "A tool can choose whether it will display Stereotypes or not").</li>
  * </ul>
  *
  * <h3>Idempotenza</h3>
@@ -102,18 +104,6 @@ import java.util.function.Consumer;
  * TUTTI i metodi pubblici vanno invocati sul thread grafico (EDT): l'Open API di VP non e' thread-safe.
  */
 public final class UseCaseDiagramGenerator {
-
-    /** Come si dispongono le forme. */
-    public enum LayoutStyle {
-        /** v7.4 - DEFAULT. Geometria del {@link DiagramPlanner}: deterministica, nessun auto-layout di VP, nessuna forma spostata dopo. */
-        STRUCTURED,
-        /** Geometria del pianificatore, poi auto-layout gerarchico di VP e riposizionamento delle etichette ({@code LAYOUT_LABEL}). */
-        HIERARCHICAL,
-        /** Come {@link #HIERARCHICAL} con il layout ortogonale di VP. */
-        ORTHOGONAL,
-        /** Geometria del pianificatore, senza alcun intervento successivo (equivale a {@link #STRUCTURED}). */
-        NONE
-    }
 
     /** Nome del package globale degli attori. */
     public static final String ACTORS_PACKAGE_NAME = "Actors";
@@ -131,13 +121,10 @@ public final class UseCaseDiagramGenerator {
     private static final java.util.regex.Pattern PLACEHOLDER_EP = java.util.regex.Pattern.compile(
             "(?i)^\\s*extension\\s*[-_ ]?\\s*points?\\s*\\d*\\s*$");
 
-    private static final java.util.regex.Pattern STEP_PREFIX = java.util.regex.Pattern.compile(
-            "(?i)^step\\s*(?:no\\.?|n\\.?|nr\\.?|number|#)?\\s*\\d+[a-z]?(?:\\.\\w+)*\\s*[-–—:.]\\s*");
 
     private final DiagramManager diagramManager = ApplicationManager.instance().getDiagramManager();
 
     private Consumer<String> logSink = message -> { };
-    private LayoutStyle layoutStyle = LayoutStyle.STRUCTURED;
 
     // ---- stato della sessione ----
     private CosmicJsonModel model;
@@ -146,9 +133,6 @@ public final class UseCaseDiagramGenerator {
 
     /** L'UNICO ISystem del software. */
     private ISystem globalSystem;
-    /** System Boundary per-area delle versioni v5.1-v6.x (areaId -&gt; ISystem): svuotati e rimossi. */
-    private final Map<String, ISystem> legacySystems = new LinkedHashMap<>();
-    private int legacyUseCasesMoved;
 
     /** Package dei sottosistemi (nome grezzo -&gt; IPackage). */
     private final Map<String, IPackage> subsystemPackages = new HashMap<>();
@@ -197,8 +181,6 @@ public final class UseCaseDiagramGenerator {
     private final List<Object[]> anchorConnectors = new ArrayList<>();
     /** v8.0 - Richieste di etichetta del diagramma in costruzione: eseguite dopo le ancore delle note. */
     private final List<Object[]> pendingCaptions = new ArrayList<>();
-    private int packageLinksAsDependency;
-    private int retiredInlineAreas;
     private boolean abstractWarned;
 
     /** Un {@code <<extend>>} e i suoi due use case (base = esteso, extension = estensione) con l'{@code IExtend} del model. */
@@ -219,11 +201,6 @@ public final class UseCaseDiagramGenerator {
         this.logSink = (logSink != null) ? logSink : (message -> { });
     }
 
-    /** Sceglie come disporre le forme (default {@link LayoutStyle#STRUCTURED}). */
-    public void setLayoutStyle(LayoutStyle style) {
-        this.layoutStyle = (style != null) ? style : LayoutStyle.STRUCTURED;
-    }
-
     // ------------------------------------------------------------------
     // Ciclo di vita
     // ------------------------------------------------------------------
@@ -241,8 +218,6 @@ public final class UseCaseDiagramGenerator {
         this.model = null;
         this.existing = null;
         globalSystem = null;
-        legacySystems.clear();
-        legacyUseCasesMoved = 0;
         subsystemPackages.clear();
         areaPackages.clear();
         useCaseElements.clear();
@@ -278,16 +253,16 @@ public final class UseCaseDiagramGenerator {
         firstDiagram = null;
         drawnStructure = null;
         drawingCompleted = false;
-        packageLinksAsDependency = 0;
-        retiredInlineAreas = 0;
         abstractWarned = false;
     }
 
     /**
-     * v7.4 - Registra UN use case nel MODEL di VP: l'unico {@code IUseCase} (riusato o creato) nel package della sua area, con nome,
-     * descrizione e proprieta' "astratto". Nessuna forma: le forme si disegnano con {@link #planDiagrams} / {@link #drawDiagram}.
-     * v8.2 - Chiamato due volte per lo stesso use case: con lo scheletro dal documento (prima del disegno) e con lo use case misurato; la
-     * seconda volta aggiorna lo stesso {@code IUseCase} della sessione (nome, descrizione), mai un doppione.
+     * Registra UN use case nel MODELLO di VP: l'unico {@code IUseCase} (riusato o creato) nel package che lo possiede, con nome, descrizione e
+     * proprieta' "astratto". Nessuna forma: le forme si disegnano con {@link #planDiagrams} / {@link #drawDiagram}. Si chiama due volte per lo
+     * stesso use case (scheletro dal documento, poi use case misurato): la seconda aggiorna lo stesso {@code IUseCase}, mai un doppione.
+     * <p>v9.0 (P-8.3.6) - Il proprietario si decide qui, una volta: il package dell'area, oppure il package del sottosistema per lo use case di
+     * un'area "inline" ({@link DiagramPlanner#isInlineArea}). Il chiamante registra lo scheletro dopo aver costruito TUTTO il modello, cosi'
+     * la regola vede l'area completa. Fino alla v8.5 il package di un'area inline si creava e poi si ritirava.</p>
      */
     public void appendUseCase(CosmicJsonModel model, UseCase uc) {
         FunctionalArea area = model.areaOf(uc);
@@ -296,12 +271,12 @@ public final class UseCaseDiagramGenerator {
         }
         this.model = model;
         ensureGlobalSystem(model);
-        IPackage pkg = ensureAreaPackage(area);
+        IPackage owner = ownerPackageOf(area);
 
-        IUseCase sessionElement = useCaseElements.get(uc.id);      // v8.2: lo scheletro dal documento, ora sostituito dallo use case misurato
+        IUseCase sessionElement = useCaseElements.get(uc.id);      // lo scheletro dal documento, ora sostituito dallo use case misurato
         UseCase sessionDto = useCaseDtos.get(uc.id);
         if (sessionDto != null && sessionDto != uc && uc.diagramId == null) uc.diagramId = sessionDto.diagramId;
-        IUseCase ucModel = sessionElement != null ? sessionElement : reuseUseCase(area, pkg, uc);
+        IUseCase ucModel = sessionElement != null ? sessionElement : reuseUseCase(area, owner, uc);
         String description = UseCaseDescription.build(uc);
         if (ucModel != null) {
             if (sessionElement == null) reusedUseCases++;
@@ -312,38 +287,44 @@ public final class UseCaseDiagramGenerator {
             if (current == null || !current.strip().equals(description.strip())) {
                 ucModel.setDescription(description);
             }
-            if (ucModel.getParent() instanceof ISystem) {
-                moveInto(pkg, ucModel, uc.id);                       // v5.1-v6.x: stava dentro un System Boundary per-area
-                legacyUseCasesMoved++;
-            }
         } else {
             ucModel = IModelElementFactory.instance().createUseCase();
             ucModel.setName(uc.name);
             ucModel.setDescription(description);
-            pkg.addChild(ucModel);
         }
+        if (owner != null && !sameId(ucModel.getParent(), owner)) owner.addChild(ucModel);
         markAbstract(ucModel, uc.abstractUc);
         if (!uc.isMeasurable()) {
-            VisualFeedbackApplier.clearMeasurementStereotypes(ucModel);   // astratti e frammenti: mai <<CFP:..>> (nemmeno <<CFP:0>>)
+            VisualFeedbackApplier.clearMeasurementStereotypes(ucModel);   // astratti e frammenti: nessuna misura
         }
         useCaseDtos.put(uc.id, uc);
         useCaseElements.put(uc.id, ucModel);
         uc.vpElementId = ucModel.getId();
     }
 
+    /** v9.0 - Il package che possiede gli use case dell'area: quello del sottosistema per un'area inline, altrimenti quello dell'area. */
+    private IPackage ownerPackageOf(FunctionalArea area) {
+        if (DiagramPlanner.isInlineArea(area)) {
+            IPackage sub = ensureSubsystemPackage(area.subsystem);
+            area.vpPackageId = null;
+            return sub;
+        }
+        return ensureAreaPackage(area);
+    }
+
     // ---- v8.2 (P-8.1.5) - disegno progressivo: stato fra la pianificazione, il disegno dei singoli diagrammi e la chiusura ----
     /** Piani da disegnare (in ordine), dal modello costruito sul documento. */
     private final List<Plan> pendingPlans = new ArrayList<>();
     /** Diagrammi gia' preparati su VP per i piani di {@link #pendingPlans} (stesso indice; null se la preparazione e' fallita). */
-    private final List<IUseCaseDiagramUIModel> pendingDiagrams = new ArrayList<>();
+    private final List<IDiagramUIModel> pendingDiagrams = new ArrayList<>();
     /** Nome del diagramma -&gt; impronta del piano disegnato ({@link DiagramPlanner#signature}). */
     private final Map<String, String> drawnSignatures = new LinkedHashMap<>();
     /** Nome del diagramma -&gt; diagramma di VP disegnato. */
-    private final Map<String, IUseCaseDiagramUIModel> drawnDiagrams = new LinkedHashMap<>();
+    private final Map<String, IDiagramUIModel> drawnDiagrams = new LinkedHashMap<>();
     private final Map<String, IDiagramElement> masterUseCaseViews = new HashMap<>();
     private final Map<String, IDiagramElement> masterPackageViews = new HashMap<>();
     private IDiagramElement firstSystemView;
-    private IUseCaseDiagramUIModel firstDiagram;
+    private IDiagramUIModel firstDiagram;
     private Structure drawnStructure;
     private boolean drawingCompleted;
 
@@ -363,7 +344,6 @@ public final class UseCaseDiagramGenerator {
             logSink.accept("Nessuno use case da disegnare.");
             return 0;
         }
-        removeLegacySystems();
         drawnStructure = DiagramPlanner.analyze(model);
         settleOwnership(drawnStructure);
         List<Plan> plans = DiagramPlanner.planAll(model);
@@ -382,18 +362,18 @@ public final class UseCaseDiagramGenerator {
     public void drawDiagram(int i) {
         if (i < 0 || i >= pendingPlans.size()) return;
         Plan plan = pendingPlans.get(i);
-        IUseCaseDiagramUIModel d = pendingDiagrams.get(i);
+        IDiagramUIModel d = pendingDiagrams.get(i);
         if (d == null) return;
         drawPlan(plan, d, masterUseCaseViews, masterPackageViews);
     }
 
     /** Disegna UN piano su un diagramma preparato e ne registra l'impronta; un errore lascia il diagramma senza impronta (si ridisegna in finish). */
-    private void drawPlan(Plan plan, IUseCaseDiagramUIModel d, Map<String, IDiagramElement> ucMasters, Map<String, IDiagramElement> pkgMasters) {
+    private void drawPlan(Plan plan, IDiagramUIModel d, Map<String, IDiagramElement> ucMasters, Map<String, IDiagramElement> pkgMasters) {
         drawnDiagrams.put(plan.name, d);
         drawnSignatures.remove(plan.name);
         try {
             IDiagramElement sys = materialize(plan, d, ucMasters, pkgMasters);
-            if (firstSystemView == null || d == firstDiagram) {
+            if (sys != null && (firstSystemView == null || d == firstDiagram)) {
                 firstSystemView = sys;
                 firstDiagram = d;
             }
@@ -423,7 +403,6 @@ public final class UseCaseDiagramGenerator {
         }
         reconcileExtensionPoints();
         settleOwnership(drawnStructure);              // VP puo' riassegnare il genitore quando una forma entra nel System: si ripristina
-        runOptionalVpLayout(pendingPlans);
         // v8.0 (P-7.5.1) - riconciliazione degli extension point e proprieta' delle forme modificano il MODELLO dopo i connettori: si ripete la
         // richiesta di etichetta su tutti i connettori disegnati (stesso meccanismo differito, mai resetCaption() immediato ne' setBounds)
         reissueCaptionRequests();
@@ -449,7 +428,7 @@ public final class UseCaseDiagramGenerator {
      */
     private List<String> missingShapes(Plan plan) {
         List<String> out = new ArrayList<>();
-        IUseCaseDiagramUIModel d = drawnDiagrams.get(plan.name);
+        IDiagramUIModel d = drawnDiagrams.get(plan.name);
         if (d == null) return out;
         Set<String> present = new HashSet<>();
         try {
@@ -474,7 +453,7 @@ public final class UseCaseDiagramGenerator {
             if (um != null && !present.contains(um.getId())) out.add(u.ucId);
         }
         for (PackageBox pb : plan.packages) {
-            IPackage pm = areaPackages.get(pb.areaId);
+            IPackage pm = packageModelFor(pb.areaId);
             if (pm != null && !present.contains(pm.getId())) out.add("package " + pb.name);
         }
         for (ActorBox ab : plan.actors) {
@@ -482,24 +461,6 @@ public final class UseCaseDiagramGenerator {
             if (am != null && !present.contains(am.getId())) out.add("attore " + ab.name);
         }
         return out;
-    }
-
-    /** Auto-layout di VP solo con gli stili HIERARCHICAL / ORTHOGONAL (non il default). */
-    private void runOptionalVpLayout(List<Plan> plans) {
-        if (layoutStyle != LayoutStyle.HIERARCHICAL && layoutStyle != LayoutStyle.ORTHOGONAL) return;
-        for (Plan p : plans) {
-            IUseCaseDiagramUIModel d = drawnDiagrams.get(p.name);
-            if (d == null) continue;
-            String mode = runVpLayoutOn(diagramManager, d, layoutStyle, p.name, logSink);
-            try {
-                diagramManager.layout(d, DiagramManager.LAYOUT_LABEL);   // etichette ricalcolate DOPO il layout finale
-            } catch (RuntimeException | LinkageError ex) {
-                logSink.accept("Diagramma '" + p.name + "': riposizionamento delle etichette non disponibile (" + ex + ").");
-            }
-            if (mode == null) {
-                logSink.accept("Diagramma '" + p.name + "': resta la geometria del pianificatore.");
-            }
-        }
     }
 
     /**
@@ -547,7 +508,7 @@ public final class UseCaseDiagramGenerator {
             for (Plan plan : changed) {
                 captionConnectors.remove(plan.name);
                 anchorConnectors.removeIf(an -> plan.name.equals(an[0]));
-                IUseCaseDiagramUIModel d = prepareDiagram(plan);
+                IDiagramUIModel d = prepareDiagram(plan);
                 if (d == null) continue;
                 drawPlan(plan, d, ucMasters, pkgMasters);
                 names.add(plan.name);
@@ -562,7 +523,6 @@ public final class UseCaseDiagramGenerator {
             }
             reconcileExtensionPoints();
             settleOwnership(structure);
-            runOptionalVpLayout(changed);
             logSink.accept("Fine analisi: " + names.size() + " diagrammi ridisegnati (piano cambiato con la misura o forme mancanti su VP) " + names
                     + " (gli altri restano come disegnati all'inizio).");
             for (Plan p : changed) {
@@ -574,12 +534,15 @@ public final class UseCaseDiagramGenerator {
             logSink.accept("Fine analisi: nessun diagramma da ridisegnare (i piani coincidono con quelli disegnati all'inizio).");
         }
         logAnchorMismatches();
-        if (Boolean.getBoolean("cosmic.diagnosticWalk")) {
-            walkDiagramsForDiagnostics(new ArrayList<>(drawnDiagrams.values()), firstDiagram);
-        }
 
         int areaDiagrams = 0;
-        for (Plan p : plans) if (p.kind == DiagramPlanner.Kind.AREA) areaDiagrams++;
+        int subsystemDiagrams = 0;
+        int packageDiagrams = 0;
+        for (Plan p : plans) {
+            if (p.kind == DiagramPlanner.Kind.AREA) areaDiagrams++;
+            else if (p.kind == DiagramPlanner.Kind.SUBSYSTEM) subsystemDiagrams++;
+            else packageDiagrams++;
+        }
         int associations = 0;
         int includes = 0;
         int extendsCount = 0;
@@ -588,20 +551,17 @@ public final class UseCaseDiagramGenerator {
             includes += p.count(LinkKind.INCLUDE);
             extendsCount += p.count(LinkKind.EXTEND);
         }
-        logSink.accept("Generati " + plans.size() + " diagrammi (" + (plans.size() - areaDiagrams) + " di sottosistema, " + areaDiagrams
-                + " di area), tutti con la vista dello STESSO System \"" + (globalSystem == null ? "" : globalSystem.getName()) + "\"; "
+        logSink.accept("Generati " + plans.size() + " diagrammi (" + packageDiagrams + " package diagram dei package, " + subsystemDiagrams
+                + " use case diagram di sottosistema, " + areaDiagrams + " use case diagram di area); gli use case diagram mostrano tutti lo STESSO "
+                + "subject \"" + (globalSystem == null ? "" : globalSystem.getName()) + "\"; "
                 + useCaseElements.size() + " use case nel modello; connettori: " + associations + " associazioni, " + includes + " <<include>>, "
                 + extendsCount + " <<extend>> (" + connectorsCreated + " creati" + (connectorsFailed > 0 ? ", " + connectorsFailed + " NON creati" : "")
-                + "). Geometria: " + (layoutStyle == LayoutStyle.HIERARCHICAL || layoutStyle == LayoutStyle.ORTHOGONAL
-                ? "pianificatore + auto-layout di VP (" + layoutStyle + ")" : "pianificatore, forme mai spostate dopo i connettori") + ".");
+                + "). Geometria: pianificatore, forme mai spostate dopo i connettori.");
         logSink.accept("Modello: attori " + actorsCreated + " creati / " + actorsReused + " riusati; riusati " + reusedPackages + " package, "
                 + reusedDiagrams + " diagrammi, " + reusedUseCases + " use case, " + reusedRelations + " relazioni"
                 + (staleRelationsRemoved > 0 ? "; " + staleRelationsRemoved + " relazioni/associazioni non piu' giustificate dal documento rimosse" : "")
                 + (placeholderPointsFixed > 0 ? "; " + placeholderPointsFixed + " extension point segnaposto eliminati" : "")
-                + (packageLinksAsDependency > 0 ? "; " + packageLinksAsDependency + " collegamenti attore-package come dipendenza (VP non accetta "
-                + "l'associazione verso un package)" : "")
-                + (retiredInlineAreas > 0 ? "; " + retiredInlineAreas + " package/diagrammi di aree 'inline' ritirati (lo use case e' nel sottosistema)" : "")
-                + (legacyUseCasesMoved > 0 ? "; " + legacyUseCasesMoved + " use case spostati dai System Boundary per-area" : "") + ".");
+                + ".");
     }
 
     /** v8.2 - L'elemento VP (gia' registrato in questa sessione) di uno use case, o null. */
@@ -622,7 +582,7 @@ public final class UseCaseDiagramGenerator {
     // MODEL: System, package, use case
     // ------------------------------------------------------------------
 
-    /** L'UNICO ISystem del software, alla radice del progetto: riusato (id, poi nome) o creato. */
+    /** L'UNICO ISystem del software (il subject), alla radice del progetto: riusato per id (modello precedente), poi per nome, o creato. */
     private ISystem ensureGlobalSystem(CosmicJsonModel model) {
         if (globalSystem != null) {
             return globalSystem;
@@ -644,27 +604,11 @@ public final class UseCaseDiagramGenerator {
             sys = index().findSystem(null, name);
         }
         if (sys == null) {
-            sys = index().findRootSystemByCleanName(name);
-        }
-        if (sys == null) {
             sys = IModelElementFactory.instance().createSystem();
             sys.setName(name);
-        } else {
-            String current = sys.getName() == null ? "" : sys.getName().trim();
-            boolean dirtyVariant = current.isEmpty() || name.equalsIgnoreCase(CosmicJsonModel.cleanSystemName(current));
-            if (dirtyVariant && !current.equals(name)) {
-                sys.setName(name);
-                logSink.accept("System rinominato \"" + current + "\" -> \"" + name + "\" (nome pulito del software).");
-            }
         }
         globalSystem = sys;
         model.vpSystemId = sys.getId();
-        for (ISystem other : index().rootSystemsByCleanName(name)) {
-            if (!Objects.equals(other.getId(), sys.getId())) {
-                logSink.accept("ATTENZIONE: esiste un altro System alla radice (\"" + other.getName() + "\") con lo stesso nome del software; il plugin "
-                        + "usa solo \"" + sys.getName() + "\". Eliminalo a mano se e' un doppione.");
-            }
-        }
         return sys;
     }
 
@@ -679,40 +623,39 @@ public final class UseCaseDiagramGenerator {
         if (pkg != null) {
             return pkg;
         }
-        Prior before = priorOf(area);
-        if (before.subsystemPackage != null && area.subsystem != null && !area.subsystem.isBlank()) {
-            subsystemPackages.putIfAbsent(area.subsystem.trim(), before.subsystemPackage);
-        }
         IPackage subsystemPkg = ensureSubsystemPackage(area.subsystem);
         String name = areaDisplayName(area);
-        if (before.packageId != null) {
-            Object o = VpModelLookup.elementById(index().project, before.packageId);
+        String priorId = priorPackageIdOf(area);
+        if (priorId != null) {
+            Object o = VpModelLookup.elementById(index().project, priorId);
             if (o instanceof IPackage) {
                 pkg = (IPackage) o;
             }
         }
-        String parentId = subsystemPkg == null ? null : subsystemPkg.getId();
-        if (pkg == null) pkg = index().findPackage(parentId, name);
-        if (pkg == null) pkg = index().findPackage(parentId, area.label());       // nome delle versioni precedenti (con il codice)
+        if (pkg == null) pkg = index().findPackage(subsystemPkg == null ? null : subsystemPkg.getId(), name);
         if (pkg == null) {
             pkg = IModelElementFactory.instance().createPackage();
             pkg.setName(name);
-            if (subsystemPkg != null) {
-                subsystemPkg.addChild(pkg);
-            }
         } else {
             reusedPackages++;
             if (!name.equals(pkg.getName())) {
                 pkg.setName(name);
             }
         }
-        collectLegacySystem(before, area, pkg);
+        if (subsystemPkg != null && !sameId(pkg.getParent(), subsystemPkg)) {
+            subsystemPkg.addChild(pkg);
+        }
         area.vpPackageId = pkg.getId();
         area.vpSystemId = null;
         areaPackages.put(area.id, pkg);
         return pkg;
     }
 
+    /**
+     * Il package del sottosistema (titolo 1 del documento), alla radice: riusato per nome o creato. v9.0: il nome e' quello SENZA codice
+     * ("Master data", non "GES - Master data"), come per i package d'area e come nel piano del package diagram ({@link
+     * DiagramPlanner#subsystemDisplayName}); la chiave della mappa resta il nome grezzo del documento.
+     */
     private IPackage ensureSubsystemPackage(String subsystem) {
         if (subsystem == null || subsystem.isBlank()) {
             return null;
@@ -720,12 +663,13 @@ public final class UseCaseDiagramGenerator {
         String key = subsystem.trim();
         IPackage pkg = subsystemPackages.get(key);
         if (pkg == null) {
-            pkg = index().findPackage(null, key);
+            String name = DiagramPlanner.subsystemDisplayName(key);
+            pkg = index().findPackage(null, name);
             if (pkg != null) {
                 reusedPackages++;
             } else {
                 pkg = IModelElementFactory.instance().createPackage();
-                pkg.setName(key);
+                pkg.setName(name);
             }
             subsystemPackages.put(key, pkg);
         }
@@ -733,79 +677,32 @@ public final class UseCaseDiagramGenerator {
     }
 
     /**
-     * v7.4 - Proprieta' nel MODELLO coerente con il disegno (il diagramma e' una proiezione del modello):
-     * <ul>
-     *   <li>area annidata (es. Room services management) posseduta dal package dell'area padre; le altre dal package del sottosistema;</li>
-     *   <li>use case di un'area "inline" posseduto dal package del sottosistema; il package e il diagramma dell'area inline creati dalle
-     *       versioni precedenti si ritirano (eliminati solo se vuoti);</li>
-     *   <li>nessun use case e nessun package dentro l'ISystem (VP puo' riassegnarli quando una forma entra nel System).</li>
-     * </ul>
+     * Proprieta' nel MODELLO, ripristinata dopo il disegno. Su VP una forma di use case messa dentro il rettangolo del System sposta lo use case
+     * DENTRO il System nel modello: VP confonde subject e proprietario, che lo standard distingue ("UseCases need not be owned by their
+     * subject", OMG UML 2.5.1, 18.1.5, p. 645). Qui ogni use case torna al package che lo possiede (area, o sottosistema per le aree inline)
+     * e ogni package d'area al package del suo sottosistema, come dicono i titoli del documento. Ogni spostamento va nel log.
      */
     private void settleOwnership(Structure s) {
-        List<String> moves = new ArrayList<>();                  // v8.5 (P-8.4.2): ogni spostamento nel modello va nel log
+        List<String> moves = new ArrayList<>();
         for (FunctionalArea area : model.functionalAreas()) {
-            IPackage pkg = areaPackages.get(area.id);
             IPackage sub = ensureSubsystemPackage(area.subsystem);
-            if (s.isInline(area.id)) {
-                IPackage owner = sub != null ? sub : pkg;
-                for (UseCase uc : area.useCases()) {
-                    IUseCase m = useCaseElements.get(uc.id);
-                    if (m != null && owner != null && !sameId(m.getParent(), owner)) {
-                        moves.add(uc.id + " -> " + owner.getName());
-                        moveInto(owner, m, uc.id);
-                    }
-                }
-                if (pkg != null && sub != null) {
-                    retireInlineAreaPackage(area, pkg, sub);
-                }
-                continue;
-            }
-            if (pkg == null) {
-                continue;
-            }
+            IPackage owner = s.isInline(area.id) ? sub : areaPackages.get(area.id);
+            if (owner == null) continue;
             for (UseCase uc : area.useCases()) {
                 IUseCase m = useCaseElements.get(uc.id);
-                if (m != null && m.getParent() instanceof ISystem) {
-                    moves.add(uc.id + " (era nel System) -> " + pkg.getName());
-                    moveInto(pkg, m, uc.id);
+                if (m != null && !sameId(m.getParent(), owner)) {
+                    IModelElement was = m.getParent();
+                    moves.add(uc.id + " (era in " + (was == null ? "-" : was.getName()) + ") -> " + owner.getName());
+                    moveInto(owner, m, uc.id);
                 }
             }
-            String parentArea = s.nestingParent.get(area.id);
-            IPackage owner = parentArea != null && areaPackages.containsKey(parentArea) ? areaPackages.get(parentArea) : sub;
-            if (owner != null && !sameId(pkg.getParent(), owner)) {
-                IModelElement was = pkg.getParent();
-                moves.add("package " + pkg.getName() + " (era in " + (was == null ? "-" : was.getName()) + ") -> " + owner.getName());
-                moveInto(owner, pkg, area.id);
+            if (!s.isInline(area.id) && sub != null && !sameId(owner.getParent(), sub)) {
+                IModelElement was = owner.getParent();
+                moves.add("package " + owner.getName() + " (era in " + (was == null ? "-" : was.getName()) + ") -> " + sub.getName());
+                moveInto(sub, owner, area.id);
             }
         }
         if (!moves.isEmpty()) logSink.accept("Proprieta' del modello ristabilita dopo il disegno (VP aveva riassegnato il genitore): " + moves + ".");
-    }
-
-    /** Il package (e il diagramma) di un'area inline delle versioni precedenti: gli use case passano al sottosistema, il resto si elimina se vuoto. */
-    private void retireInlineAreaPackage(FunctionalArea area, IPackage pkg, IPackage sub) {
-        try {
-            for (Object child : VpModelLookup.childrenOf(pkg)) {
-                if (child instanceof IUseCase) {
-                    moveInto(sub, (IUseCase) child, area.id);
-                }
-            }
-            for (Object d : VpModelLookup.diagramsOf(index().project)) {
-                if (d instanceof IUseCaseDiagramUIModel
-                        && Objects.equals(VpModelLookup.idOf(VpModelLookup.endOf(d, "getParentModel")), pkg.getId())) {
-                    ((IUseCaseDiagramUIModel) d).delete();
-                }
-            }
-            if (VpModelLookup.childrenOf(pkg).isEmpty()) {
-                pkg.delete();
-                retiredInlineAreas++;
-            } else {
-                logSink.accept("Package '" + pkg.getName() + "' NON rimosso: contiene elementi non gestiti dal plugin (eliminalo a mano se non serve).");
-            }
-        } catch (RuntimeException e) {
-            logSink.accept("Area inline '" + area.label() + "': pulizia del package precedente non riuscita (" + e + ").");
-        }
-        areaPackages.remove(area.id);
-        area.vpPackageId = null;
     }
 
     private void moveInto(IModelElement owner, IModelElement child, String label) {
@@ -846,78 +743,24 @@ public final class UseCaseDiagramGenerator {
     // Riconciliazione con gli elementi gia' presenti su VP
     // ------------------------------------------------------------------
 
-    /** Id VP gia' noti per un'area: package, System Boundary per-area (v5.1-v6.x), diagramma. */
-    private static final class Prior {
-        String packageId;
-        String systemId;
-        String diagramId;
-        IPackage subsystemPackage;
-    }
-
-    private Prior priorOf(FunctionalArea area) {
-        Prior p = new Prior();
+    /**
+     * L'id del package dell'area gia' su VP: dal modello COSMIC precedente dello stesso progetto, altrimenti dal genitore di uno use case
+     * dell'area riconosciuto dall'intestazione "[id]" della descrizione. null se non ce n'e'.
+     */
+    private String priorPackageIdOf(FunctionalArea area) {
         FunctionalArea before = previousModel == null ? null : previousModel.findArea(area.id);
-        if (before != null) {
-            p.packageId = before.vpPackageId;
-            p.systemId = before.vpSystemId;
-            p.diagramId = before.diagramId;
+        if (before != null && before.vpPackageId != null) return before.vpPackageId;
+        ExistingIndex idx = index();
+        for (UseCase uc : area.useCases()) {
+            IUseCase ex = idx.useCaseByHeader.get(uc.id);
+            if (ex != null && ex.getParent() instanceof IPackage) return ex.getParent().getId();
         }
-        if (p.packageId == null || p.systemId == null) {
-            ExistingIndex idx = index();
-            for (UseCase uc : area.useCases()) {
-                IUseCase ex = idx.useCaseByHeader.get(uc.id);
-                if (ex == null || idx.claimed.contains(ex.getId())) {
-                    continue;
-                }
-                IModelElement parent = ex.getParent();
-                if (parent instanceof ISystem) {
-                    if (p.systemId == null) p.systemId = parent.getId();
-                    IModelElement up = parent.getParent();
-                    if (p.packageId == null && up instanceof IPackage) p.packageId = up.getId();
-                } else if (parent instanceof IPackage && p.packageId == null && !isSubsystemName(parent.getName())) {
-                    p.packageId = parent.getId();
-                }
-                break;
-            }
-        }
-        if (p.packageId != null) {
-            Object pkg = VpModelLookup.elementById(index().project, p.packageId);
-            if (pkg instanceof IModelElement && ((IModelElement) pkg).getParent() instanceof IPackage) {
-                IPackage parent = (IPackage) ((IModelElement) pkg).getParent();
-                if (area.subsystem != null && area.subsystem.trim().equals(parent.getName() == null ? "" : parent.getName().trim())) {
-                    p.subsystemPackage = parent;
-                }
-            }
-        }
-        return p;
-    }
-
-    /** true se il nome e' quello di un sottosistema del modello (un use case inline sta direttamente li': non e' il package dell'area). */
-    private boolean isSubsystemName(String name) {
-        if (name == null || model == null) return false;
-        for (FunctionalArea a : model.functionalAreas()) {
-            if (a.subsystem != null && a.subsystem.trim().equals(name.trim())) return true;
-        }
-        return false;
-    }
-
-    private void collectLegacySystem(Prior before, FunctionalArea area, IPackage pkg) {
-        if (before.systemId != null) {
-            Object o = VpModelLookup.elementById(index().project, before.systemId);
-            if (o instanceof ISystem && !sameId((ISystem) o, globalSystem)) {
-                legacySystems.put(area.id, (ISystem) o);
-                return;
-            }
-        }
-        ISystem byName = index().findSystem(pkg.getId(), area.label());
-        if (byName != null && !sameId(byName, globalSystem)) {
-            legacySystems.putIfAbsent(area.id, byName);
-        }
+        return null;
     }
 
     /**
      * Lo use case gia' su VP che corrisponde a {@code uc}: per id (modello precedente), per intestazione "[id]" della descrizione, infine
-     * per nome fra i figli del package (o del System Boundary per-area delle versioni precedenti). Ognuno si assegna a UN solo use case.
+     * per nome fra i figli del package che lo possiede (o del System, dove VP lo sposta). Ognuno si assegna a UN solo use case.
      */
     private IUseCase reuseUseCase(FunctionalArea area, IPackage pkg, UseCase uc) {
         ExistingIndex idx = index();
@@ -935,11 +778,8 @@ public final class UseCaseDiagramGenerator {
             return byHeader;
         }
         List<IUseCase> candidates = new ArrayList<>();
-        ISystem legacy = legacySystems.get(area.id);
-        if (legacy != null) addAll(candidates, idx.useCasesByParent.get(legacy.getId()));
-        addAll(candidates, idx.useCasesByParent.get(pkg.getId()));
-        IPackage sub = subsystemPackages.get(area.subsystem == null ? "" : area.subsystem.trim());
-        if (sub != null) addAll(candidates, idx.useCasesByParent.get(sub.getId()));
+        if (pkg != null) addAll(candidates, idx.useCasesByParent.get(pkg.getId()));
+        if (globalSystem != null) addAll(candidates, idx.useCasesByParent.get(globalSystem.getId()));   // spostato da VP nel System
         String key = CosmicJsonModel.actorKey(uc.name);
         for (IUseCase c : candidates) {
             if (!idx.claimed.contains(c.getId()) && key.equals(CosmicJsonModel.actorKey(c.getName()))) {
@@ -973,12 +813,10 @@ public final class UseCaseDiagramGenerator {
         final Map<String, ISystem> systems = new HashMap<>();
         final Map<String, List<IUseCase>> useCasesByParent = new HashMap<>();
         /** id del package che CONTIENE il diagramma -&gt; diagrammi use case al suo interno. */
-        final Map<String, List<IUseCaseDiagramUIModel>> diagramsByParent = new HashMap<>();
+        final Map<String, List<IDiagramUIModel>> diagramsByParent = new HashMap<>();
         final Map<String, IUseCase> useCaseByHeader = new HashMap<>();
         /** chiave non orientata della coppia -&gt; associazioni del model. */
         final Map<String, List<IModelElement>> associationElements = new HashMap<>();
-        /** chiave non orientata della coppia -&gt; dipendenze del model. */
-        final Map<String, List<IModelElement>> dependencyElements = new HashMap<>();
         /** "tipo|from|to" -&gt; elemento relazione del model. */
         final Map<String, IModelElement> relationElements = new LinkedHashMap<>();
         final Set<String> claimed = new HashSet<>();
@@ -1015,15 +853,14 @@ public final class UseCaseDiagramGenerator {
                 }
             }
             for (Object d : VpModelLookup.diagramsOf(p)) {
-                if (d instanceof IUseCaseDiagramUIModel) {
-                    String parentId = VpModelLookup.idOf(VpModelLookup.endOf(d, "getParentModel"));
-                    if (parentId != null) {
-                        diagramsByParent.computeIfAbsent(parentId, k -> new ArrayList<>()).add((IUseCaseDiagramUIModel) d);
-                    }
+                if (d instanceof IUseCaseDiagramUIModel || d instanceof IPackageDiagramUIModel) {
+                    Object parent = VpModelLookup.endOf(d, "getParentModel");
+                    String parentId = parent instanceof IProject ? null : VpModelLookup.idOf(parent);
+                    // v9.0 - i diagrammi alla radice (il package diagram d'insieme) sotto la chiave ""
+                    diagramsByParent.computeIfAbsent(parentId == null ? "" : parentId, k -> new ArrayList<>()).add((IDiagramUIModel) d);
                 }
             }
             collectPairs(IModelElementFactory.MODEL_TYPE_ASSOCIATION, associationElements);
-            collectPairs(IModelElementFactory.MODEL_TYPE_DEPENDENCY, dependencyElements);
             collectRelations("include|", IModelElementFactory.MODEL_TYPE_INCLUDE);
             collectRelations("extend|", IModelElementFactory.MODEL_TYPE_EXTEND);
             collectRelations("generalization|", IModelElementFactory.MODEL_TYPE_GENERALIZATION);
@@ -1061,25 +898,6 @@ public final class UseCaseDiagramGenerator {
         IModelElement firstPair(Map<String, List<IModelElement>> map, IModelElement a, IModelElement b) {
             List<IModelElement> l = map.get(pairKey(a.getId(), b.getId()));
             return l == null || l.isEmpty() ? null : l.get(0);
-        }
-
-        ISystem findRootSystemByCleanName(String cleanName) {
-            List<ISystem> all = rootSystemsByCleanName(cleanName);
-            return all.isEmpty() ? null : all.get(0);
-        }
-
-        List<ISystem> rootSystemsByCleanName(String cleanName) {
-            List<ISystem> out = new ArrayList<>();
-            for (Map.Entry<String, ISystem> e : systems.entrySet()) {
-                if (!e.getKey().startsWith("\u0000")) {
-                    continue;
-                }
-                String n = e.getValue().getName();
-                if (n != null && cleanName.equalsIgnoreCase(CosmicJsonModel.cleanSystemName(n))) {
-                    out.add(e.getValue());
-                }
-            }
-            return out;
         }
 
         IPackage findPackage(String parentId, String name) {
@@ -1123,7 +941,6 @@ public final class UseCaseDiagramGenerator {
     /**
      * Le relazioni del documento fra use case, una per coppia nel MODEL (riusata se c'e' gia'): {@code <<include>>} (base -&gt; incluso),
      * {@code <<extend>>} (from = base, to = estensione, extension point reale, condizione) e generalizzazioni (vedi {@link #generalization}).
-     * Un {@code <<extend>>} di una versione precedente con la direzione INVERTITA viene sostituito da quello corretto.
      */
     private void ensureUseCaseRelations(Structure s, Set<String> wanted) {
         for (UseCase uc : useCaseDtos.values()) {
@@ -1173,23 +990,12 @@ public final class UseCaseDiagramGenerator {
     /**
      * v6.1 (verificato su VP reale): in {@code IExtend} "from" e' lo use case ESTESO (base) e "to" l'ESTENSIONE; la punta della freccia e il
      * compartimento "extension points" cadono su "from". L'extension point ha il nome reale dell'estensione ed e' creato PRIMA di agganciarlo
-     * (senza, VP inventa il segnaposto "ExtensionPoint"). La condizione derivata dagli attori sta nel modello ({@code setCondition}).
+     * (senza, VP inventa il segnaposto "ExtensionPoint", che violerebbe "Each ExtensionPoint has a unique name within a UseCase" [OMG 18.1.3.2,
+     * p. 641]). La condizione (clausola di stato della Entry Condition) sta nel modello ({@code setCondition}).
      */
     private IModelElement extend(IUseCase base, IUseCase extension, String extensionId, String documentLabel, String condition,
                                  IModelElement createdThisSession) {
-        IModelElement reversed = createdThisSession != null ? null : index().relationElement("extend", extension, base);
         IModelElement found = createdThisSession != null ? createdThisSession : index().relationElement("extend", base, extension);
-        if (found == null && reversed != null) {
-            try {
-                reversed.delete();
-                index().relationElements.values().remove(reversed);
-                staleRelationsRemoved++;
-                logSink.accept("<<extend>> " + extension.getName() + " -> " + base.getName() + ": la relazione di una versione precedente aveva la "
-                        + "direzione invertita ed e' stata sostituita da quella corretta (from = base, to = estensione).");
-            } catch (RuntimeException e) {
-                logSink.accept("<<extend>> invertito fra '" + extension.getName() + "' e '" + base.getName() + "' non eliminabile (" + e + ").");
-            }
-        }
         IExtend ext;
         if (found instanceof IExtend) {
             reusedRelations++;
@@ -1259,13 +1065,6 @@ public final class UseCaseDiagramGenerator {
                         rel = association(actor, uc);
                         break;
                     }
-                    case PACKAGE_LINK: {
-                        IActor actor = actorModelFor(plan.actor(l.from.substring(6)).actor);
-                        IPackage pkg = areaPackages.get(l.to.substring(4));
-                        if (pkg == null) break;
-                        rel = packageLink(actor, pkg);
-                        break;
-                    }
                     case ACTOR_GENERALIZATION: {
                         IActor child = actorModelFor(plan.actor(l.from.substring(6)).actor);
                         IActor parent = actorModelFor(plan.actor(l.to.substring(6)).actor);
@@ -1301,29 +1100,6 @@ public final class UseCaseDiagramGenerator {
     }
 
     /**
-     * Collegamento attore - package dei diagrammi di sottosistema e dei package annidati. Si usa l'{@code IAssociation} (come nei diagrammi
-     * di riferimento) e, se VP la rifiuta al momento del disegno, la {@link IDependency} (connettore piu' vicino accettato: in UML 2.x
-     * un'associazione collega classificatori e un package non lo e'). Al rilancio si riusa quella gia' presente.
-     */
-    private IModelElement packageLink(IActor actor, IPackage pkg) {
-        String key = "plink|" + actor.getId() + "|" + pkg.getId();
-        IModelElement known = relationModels.get(key);
-        if (known != null) return known;
-        IModelElement found = index().firstPair(index().associationElements, actor, pkg);
-        if (found == null) found = index().firstPair(index().dependencyElements, actor, pkg);
-        if (found != null) {
-            reusedRelations++;
-        } else {
-            IAssociation a = IModelElementFactory.instance().createAssociation();
-            a.setFrom(actor);
-            a.setTo(pkg);
-            found = a;
-        }
-        relationModels.put(key, found);
-        return found;
-    }
-
-    /**
      * v7.4 - Toglie dal MODELLO le relazioni del plugin che il documento non giustifica piu': associazioni attore - use case (es. verso uno
      * use case solo incluso, ridondanti nella v7.3), collegamenti attore - package, include/extend/generalizzazioni fra use case del documento.
      * Si toccano SOLO elementi i cui due estremi sono use case/package del documento o attori del catalogo: nulla di disegnato a mano su
@@ -1332,11 +1108,8 @@ public final class UseCaseDiagramGenerator {
     private void removeStaleRelations(Set<String> wanted) {
         Set<String> documentIds = new HashSet<>();
         for (IUseCase uc : useCaseElements.values()) documentIds.add(uc.getId());
-        Set<String> packageIds = new HashSet<>();
-        for (IPackage p : areaPackages.values()) packageIds.add(p.getId());
         List<IModelElement> candidates = new ArrayList<>();
         for (List<IModelElement> l : index().associationElements.values()) candidates.addAll(l);
-        for (List<IModelElement> l : index().dependencyElements.values()) candidates.addAll(l);
         candidates.addAll(index().relationElements.values());
         for (IModelElement rel : candidates) {
             if (rel == null || rel.getId() == null || wanted.contains(rel.getId())) continue;
@@ -1346,10 +1119,9 @@ public final class UseCaseDiagramGenerator {
             String toId = VpModelLookup.idOf(to);
             boolean ucUc = documentIds.contains(fromId) && documentIds.contains(toId);
             boolean actorUc = (from instanceof IActor && documentIds.contains(toId)) || (to instanceof IActor && documentIds.contains(fromId));
-            boolean actorPkg = (from instanceof IActor && packageIds.contains(toId)) || (to instanceof IActor && packageIds.contains(fromId));
             boolean actorActor = from instanceof IActor && to instanceof IActor && rel instanceof IGeneralization
                     && actorElements.containsValue(from) && actorElements.containsValue(to);
-            if (!(ucUc || actorUc || actorPkg || actorActor)) continue;
+            if (!(ucUc || actorUc || actorActor)) continue;
             try {
                 rel.delete();
                 staleRelationsRemoved++;
@@ -1446,8 +1218,14 @@ public final class UseCaseDiagramGenerator {
     // VIEW: diagrammi dal piano
     // ------------------------------------------------------------------
 
-    /** Il package che possiede il diagramma del piano: l'area, oppure il sottosistema. */
+    /**
+     * Il package che possiede il diagramma del piano: l'area, oppure il sottosistema; null (radice del progetto) per il package diagram
+     * d'insieme. v9.0: e' il namespace che l'intestazione del diagramma nomina [OMG Annex A, p. 683: "The heading of a diagram represents
+     * the kind, name, and parameters of the namespace enclosing or the model element owning elements that are represented by symbols in
+     * the contents area"].
+     */
     private IPackage ownerOf(Plan plan) {
+        if (plan.kind == DiagramPlanner.Kind.OVERVIEW) return null;
         return plan.kind == DiagramPlanner.Kind.AREA ? areaPackages.get(plan.owner) : ensureSubsystemPackage(plan.owner);
     }
 
@@ -1455,10 +1233,10 @@ public final class UseCaseDiagramGenerator {
      * Il diagramma del piano: riusato (id del modello precedente, poi nome nel package proprietario, compreso il nome "UCD - ..." delle
      * versioni precedenti) o creato nel package proprietario; nome = nome dell'area/sottosistema; contenuto grafico svuotato.
      */
-    private IUseCaseDiagramUIModel prepareDiagram(Plan plan) {
+    private IDiagramUIModel prepareDiagram(Plan plan) {
         IPackage owner = ownerOf(plan);
         // v8.2 - il diagramma gia' disegnato in questa sessione (ridisegno a fine analisi): mai un doppione
-        IUseCaseDiagramUIModel diagram = drawnDiagrams.get(plan.name);
+        IDiagramUIModel diagram = drawnDiagrams.get(plan.name);
         boolean sameSession = diagram != null;
         FunctionalArea area = plan.kind == DiagramPlanner.Kind.AREA ? model.findArea(plan.owner) : null;
         if (diagram == null && area != null) {
@@ -1466,17 +1244,19 @@ public final class UseCaseDiagramGenerator {
             String id = before != null && before.diagramId != null ? before.diagramId : area.diagramId;
             if (id != null) {
                 Object d = VpModelLookup.diagramOf(index().project, id);
-                if (d instanceof IUseCaseDiagramUIModel) {
-                    diagram = (IUseCaseDiagramUIModel) d;
+                if (d instanceof IDiagramUIModel) {
+                    diagram = (IDiagramUIModel) d;
                 }
             }
         }
-        if (diagram == null && owner != null) {
-            List<IUseCaseDiagramUIModel> inside = index().diagramsByParent.get(owner.getId());
+        boolean packageDiagram = plan.kind == DiagramPlanner.Kind.OVERVIEW;
+        if (diagram == null) {
+            List<IDiagramUIModel> inside = index().diagramsByParent.get(owner == null ? "" : owner.getId());
             if (inside != null) {
-                for (IUseCaseDiagramUIModel d : inside) {
+                for (IDiagramUIModel d : inside) {
+                    if ((d instanceof IPackageDiagramUIModel) != packageDiagram) continue;
                     String n = d.getName() == null ? "" : d.getName().trim();
-                    if (n.equals(plan.name) || (area != null && n.equals("UCD - " + area.label()))) {
+                    if (n.equals(plan.name)) {
                         diagram = d;
                         break;
                     }
@@ -1486,8 +1266,8 @@ public final class UseCaseDiagramGenerator {
         try {
             if (diagram == null) {
                 @SuppressWarnings("deprecation")
-                String diagramType = DiagramManager.DIAGRAM_TYPE_USE_CASE_DIAGRAM;
-                diagram = (IUseCaseDiagramUIModel) diagramManager.createDiagram(diagramType);
+                String diagramType = packageDiagram ? DiagramManager.DIAGRAM_TYPE_PACKAGE_DIAGRAM : DiagramManager.DIAGRAM_TYPE_USE_CASE_DIAGRAM;
+                diagram = diagramManager.createDiagram(diagramType);
                 if (owner != null) owner.addSubDiagram(diagram);
             } else {
                 if (!sameSession) reusedDiagrams++;
@@ -1499,8 +1279,14 @@ public final class UseCaseDiagramGenerator {
             if (!plan.name.equals(diagram.getName())) {
                 diagram.setName(plan.name);
             }
-            diagram.setShowDiagramFrame(true);               // cornice "uc <nome>" come nei diagrammi di riferimento
-            diagram.setShowExtendCondition(false);           // la condizione e' gia' nella nota UML ancorata al connettore
+            // v9.0 - cornice con intestazione "uc <nome>" / "pkg <nome>": nomina il namespace (package) che possiede il diagramma, l'unico posto in
+            // cui il diagramma di area dice a quale package appartengono gli use case mostrati [OMG Annex A, p. 683-684]
+            if (diagram instanceof IUseCaseDiagramUIModel) {
+                ((IUseCaseDiagramUIModel) diagram).setShowDiagramFrame(true);
+                ((IUseCaseDiagramUIModel) diagram).setShowExtendCondition(false);   // la condizione e' nella nota sulla freccia [OMG 18.1.4, p. 642]
+            } else if (diagram instanceof IPackageDiagramUIModel) {
+                ((IPackageDiagramUIModel) diagram).setShowDiagramFrame(true);
+            }
         } catch (RuntimeException e) {
             logSink.accept("Diagramma '" + plan.name + "' non preparato (" + e + ").");
             return null;
@@ -1515,7 +1301,7 @@ public final class UseCaseDiagramGenerator {
      * Svuota il contenuto grafico di un diagramma riusato: le note di condizione del plugin (e le loro ancore) si eliminano dal modello, ogni
      * altra forma solo come VISTA ({@code deleteViewOnly}): use case, attori, package e relazioni restano intatti nel modello.
      */
-    private void clearDiagram(IUseCaseDiagramUIModel diagram) {
+    private void clearDiagram(IDiagramUIModel diagram) {
         for (IDiagramElement e : safeElements(diagram)) {
             IModelElement m = e.getModelElement();
             if (m instanceof IAnchor && (isConditionNote(VpModelLookup.endOf(m, "getFrom")) || isConditionNote(VpModelLookup.endOf(m, "getTo")))) {
@@ -1534,7 +1320,7 @@ public final class UseCaseDiagramGenerator {
         }
     }
 
-    private static IDiagramElement[] safeElements(IUseCaseDiagramUIModel diagram) {
+    private static IDiagramElement[] safeElements(IDiagramUIModel diagram) {
         try {
             IDiagramElement[] arr = diagram.toDiagramElementArray();
             return arr == null ? new IDiagramElement[0] : arr;
@@ -1563,9 +1349,13 @@ public final class UseCaseDiagramGenerator {
      *
      * @return la vista del System su questo diagramma
      */
-    private IDiagramElement materialize(Plan plan, IUseCaseDiagramUIModel diagram,
+    private IDiagramElement materialize(Plan plan, IDiagramUIModel diagram,
                                         Map<String, IDiagramElement> masterUseCaseViews, Map<String, IDiagramElement> masterPackageViews) {
         Map<String, IDiagramElement> views = new HashMap<>();
+        if (plan.kind == DiagramPlanner.Kind.OVERVIEW) {
+            materializeOverview(plan, diagram, views, masterPackageViews);
+            return null;
+        }
         IDiagramElement sysView = diagramManager.createDiagramElement(diagram, globalSystem);
         place(sysView, plan.system);
         if (sysView instanceof ISystemUIModel) {
@@ -1574,30 +1364,12 @@ public final class UseCaseDiagramGenerator {
             } catch (RuntimeException ignored) { /* resta l'allineamento di default */ }
         }
 
-        // package: prima i contenitori (il System, poi i package padre), poi i figli
-        List<PackageBox> packages = new ArrayList<>(plan.packages);
-        packages.sort((a, b) -> Integer.compare(depthOf(plan, a), depthOf(plan, b)));
-        for (PackageBox pb : packages) {
-            IPackage pm = areaPackages.get(pb.areaId);
-            if (pm == null) {
-                logSink.accept("Diagramma '" + plan.name + "': package dell'area " + pb.areaId + " assente nel modello.");
-                continue;
-            }
-            IDiagramElement v = diagramManager.createDiagramElement(diagram, pm);
-            IDiagramElement container = pb.parentKey == null ? sysView : views.getOrDefault("pkg:" + pb.parentKey, sysView);
-            contain(container, v);
-            place(v, pb);
-            views.put("pkg:" + pb.areaId, v);
-            if (!pb.collapsed && !pb.auxiliary && plan.kind == DiagramPlanner.Kind.AREA && pb.areaId.equals(plan.owner)) {
-                masterPackageViews.put(pb.areaId, v);
-            }
-        }
+        // v9.0 - nel subject solo ellissi di use case (OMG UML 2.5.1, 18.1.4, pp. 641-642): nessuna forma di package
         for (UcBox ub : plan.useCases) {
             IUseCase um = useCaseElements.get(ub.ucId);
             if (um == null) continue;
             IDiagramElement v = diagramManager.createDiagramElement(diagram, um);
-            IDiagramElement container = ub.containerKey == null ? sysView : views.getOrDefault("pkg:" + ub.containerKey, sysView);
-            contain(container, v);
+            contain(sysView, v);
             place(v, ub);
             views.put("uc:" + ub.ucId, v);
             if (!ub.auxiliary) {
@@ -1617,12 +1389,9 @@ public final class UseCaseDiagramGenerator {
             note.setName(CONDITION_NOTE_NAME);
             note.setDescription(nb.text);
             IDiagramElement v = diagramManager.createDiagramElement(diagram, note);
-            // v7.5 - la nota sta DENTRO il System (o il package) che la racchiude: come forma di primo livello finiva sotto il rettangolo
-            // opaco del System e restava visibile solo la sua ancora tratteggiata (run v7.4, Reservation Management, Check-in management)
-            String holder = DiagramPlanner.innermostContainerOf(plan, nb);
-            if (holder != null) {
-                contain(holder.isEmpty() ? sysView : views.getOrDefault("pkg:" + holder, sysView), v);
-            }
+            // v7.5 - la nota sta DENTRO il System: come forma di primo livello finiva sotto il rettangolo opaco del System e restava visibile
+            // solo la sua ancora tratteggiata (run v7.4, Reservation Management, Check-in management)
+            if (DiagramPlanner.contains(plan.system, nb)) contain(sysView, v);
             place(v, nb);
             if (v instanceof IShapeUIModel) {
                 try {
@@ -1633,8 +1402,8 @@ public final class UseCaseDiagramGenerator {
         }
         // v8.2 (P-8.1.3) - i contenitori riprendono i bordi del piano DOPO il loro contenuto (prima dei connettori): run v8.1, Charge for services,
         // package pianificato 778x472 e disegnato da VP alto ~834 px con le forme interne nelle posizioni del piano
-        reapplyContainerBounds(plan, sysView, views);
-        logContainerMismatch(plan, sysView, views, "dopo le forme");
+        reapplyContainerBounds(plan, sysView);
+        logContainerMismatch(plan, sysView, "dopo le forme");
         if (plan.kind == DiagramPlanner.Kind.SUBSYSTEM) {
             for (FunctionalArea a : model.functionalAreas()) {
                 if (plan.owner.equals(a.subsystem == null ? "" : a.subsystem.trim()) && areaPackages.get(a.id) == null) {
@@ -1680,30 +1449,55 @@ public final class UseCaseDiagramGenerator {
             withCaption.add((IDiagramElement) pc[1]);
         }
         pendingCaptions.clear();
-        logContainerMismatch(plan, sysView, views, "dopo i connettori");
+        logContainerMismatch(plan, sysView, "dopo i connettori");
         return sysView;
     }
 
-    /** v8.2 (P-8.1.3) - Bordi pianificati di package (dal piu' interno) e System, riapplicati dopo che il contenuto e' stato creato e collocato. */
-    private void reapplyContainerBounds(Plan plan, IDiagramElement sysView, Map<String, IDiagramElement> views) {
+    /**
+     * v9.0 - Il package diagram d'insieme: solo forme di package (sottosistemi con dentro le loro aree), dal piu' esterno, poi i bordi
+     * riapplicati dal piu' interno. Nessun subject, nessun attore, nessun connettore [OMG 12.2.4, p. 248; 18.2.1.4, p. 647].
+     */
+    private void materializeOverview(Plan plan, IDiagramUIModel diagram, Map<String, IDiagramElement> views,
+                                     Map<String, IDiagramElement> masterPackageViews) {
         List<PackageBox> packages = new ArrayList<>(plan.packages);
+        packages.sort((a, b) -> Integer.compare(depthOf(plan, a), depthOf(plan, b)));
+        for (PackageBox pb : packages) {
+            IPackage pm = packageModelFor(pb.areaId);
+            if (pm == null) {
+                logSink.accept("Diagramma '" + plan.name + "': package " + pb.name + " assente nel modello.");
+                continue;
+            }
+            IDiagramElement v = diagramManager.createDiagramElement(diagram, pm);
+            if (pb.parentKey != null && views.containsKey("pkg:" + pb.parentKey)) contain(views.get("pkg:" + pb.parentKey), v);
+            place(v, pb);
+            views.put("pkg:" + pb.areaId, v);
+            masterPackageViews.putIfAbsent(pb.areaId, v);
+        }
         packages.sort((a, b) -> Integer.compare(depthOf(plan, b), depthOf(plan, a)));
         for (PackageBox pb : packages) {
             IDiagramElement v = views.get("pkg:" + pb.areaId);
             if (v != null) quietly(() -> place(v, pb));
         }
+        try {
+            diagramManager.openDiagram(diagram);
+        } catch (RuntimeException ignored) { }
+    }
+
+    /** v9.0 - Il package del modello di una chiave di piano: "sub:NOME" = package del sottosistema, altrimenti l'id dell'area. */
+    private IPackage packageModelFor(String key) {
+        if (key == null) return null;
+        return key.startsWith("sub:") ? ensureSubsystemPackage(key.substring(4)) : areaPackages.get(key);
+    }
+
+    /** v8.2 (P-8.1.3) - Bordi pianificati del System, riapplicati dopo che il contenuto e' stato creato e collocato. */
+    private void reapplyContainerBounds(Plan plan, IDiagramElement sysView) {
         quietly(() -> place(sysView, plan.system));
     }
 
-    /**
-     * v8.2 (P-8.1.3) - Una riga di log SOLO per i contenitori (System, package) che su VP hanno dimensioni diverse dal piano (oltre 2 px). Valore atteso
-     * diverso fra i diagrammi: nessuna riga dove il package e' disegnato come pianificato (gli altri 16 diagrammi del run v8.1), una riga per
-     * Charge for services se VP lo allarga ancora; "dopo le forme" o "dopo i connettori" dice in quale fase.
-     */
-    private void logContainerMismatch(Plan plan, IDiagramElement sysView, Map<String, IDiagramElement> views, String phase) {
+    /** v8.2 (P-8.1.3) - Una riga di log SOLO se il System su VP ha dimensioni diverse dal piano (oltre 2 px); {@code phase} dice in quale fase. */
+    private void logContainerMismatch(Plan plan, IDiagramElement sysView, String phase) {
         StringBuilder sb = new StringBuilder();
         appendMismatch(sb, "System", sysView, plan.system);
-        for (PackageBox pb : plan.packages) appendMismatch(sb, "package " + pb.name, views.get("pkg:" + pb.areaId), pb);
         if (sb.length() > 0) logSink.accept("Geometria [" + plan.name + "] " + phase + ": su VP diversa dal piano: " + sb + ".");
     }
 
@@ -1748,7 +1542,7 @@ public final class UseCaseDiagramGenerator {
     }
 
     /** Il connettore di un collegamento del piano, sul suo elemento MODEL, con i punti di bordo calcolati dal pianificatore (linea retta). */
-    private IDiagramElement drawLink(Plan plan, IUseCaseDiagramUIModel diagram, Link l, IDiagramElement from, IDiagramElement to) {
+    private IDiagramElement drawLink(Plan plan, IDiagramUIModel diagram, Link l, IDiagramElement from, IDiagramElement to) {
         IModelElement rel;
         IDiagramElement a = from;
         IDiagramElement b = to;
@@ -1758,9 +1552,6 @@ public final class UseCaseDiagramGenerator {
         switch (l.kind) {
             case ASSOCIATION:
                 rel = relationModels.get("assoc|" + idOf(from) + "|" + idOf(to));
-                break;
-            case PACKAGE_LINK:
-                rel = relationModels.get("plink|" + idOf(from) + "|" + idOf(to));
                 break;
             case INCLUDE:
                 rel = relationModels.get("include|" + l.from.substring(3) + "|" + l.to.substring(3));
@@ -1799,23 +1590,15 @@ public final class UseCaseDiagramGenerator {
             connectorsFailed++;
             return null;
         }
-        // v8.4 - punti intermedi del piano (associazioni instradate, parentesi fra use case della colonna), nel verso del connettore su VP
-        List<int[]> wps = new ArrayList<>(l.waypoints);
-        if (a != from) java.util.Collections.reverse(wps);
-        IDiagramElement c = connect(diagram, rel, a, b, boxA, boxB, wps);
-        if (c == null && l.kind == LinkKind.PACKAGE_LINK && rel instanceof IAssociation) {
-            // VP non accetta l'associazione verso un package: la si sostituisce con la dipendenza (stesso verso, attore -> package)
-            IModelElement actor = from.getModelElement();
-            IModelElement pkg = to.getModelElement();
-            IModelElement refused = rel;
-            quietly(refused::delete);
-            IDependency dep = IModelElementFactory.instance().createDependency();
-            dep.setFrom(actor);
-            dep.setTo(pkg);
-            relationModels.put("plink|" + actor.getId() + "|" + pkg.getId(), dep);
-            packageLinksAsDependency++;
-            c = connect(diagram, dep, a, b, boxA, boxB, null);
+        // v9.0 (P-9.0.14) - i punti passati a VP sono ESATTAMENTE quelli del piano (DiagramPlanner.path: estremi sul bordo, punti intermedi
+        // delle associazioni instradate e delle parentesi), nel verso del connettore su VP. Fino alla v8.5 il generatore li ricalcolava per
+        // conto suo, con la stessa formula: ora una sola fonte, cosi' il piano disegnato in immagine e' quello che riceve VP.
+        List<double[]> pts = DiagramPlanner.path(plan, l);
+        if (pts != null && a != from) {
+            pts = new ArrayList<>(pts);
+            java.util.Collections.reverse(pts);
         }
+        IDiagramElement c = connect(diagram, rel, a, b, pts);
         if (c == null) {
             connectorsFailed++;
             logSink.accept("Diagramma '" + plan.name + "': connettore " + l + " NON creato da VP.");
@@ -1834,26 +1617,14 @@ public final class UseCaseDiagramGenerator {
     }
 
     /**
-     * Connettore fra due forme. v8.4 (P-8.3.1) - {@code waypoints}: punti intermedi del percorso pianificato (associazioni che aggirano gli
-     * ovali, {@link DiagramPlanner#routeAssociations}); i punti passati a VP sono bordo di partenza, punti intermedi, bordo di arrivo.
+     * Connettore fra due forme con i punti del piano: bordo di partenza, eventuali punti intermedi, bordo di arrivo (gia' nel verso del
+     * connettore su VP). Se VP rifiuta i punti, si riprova senza.
      */
-    private IDiagramElement connect(IUseCaseDiagramUIModel diagram, IModelElement rel, IDiagramElement from, IDiagramElement to,
-                                    Box fromBox, Box toBox, List<int[]> waypoints) {
+    private IDiagramElement connect(IDiagramUIModel diagram, IModelElement rel, IDiagramElement from, IDiagramElement to, List<double[]> pts) {
         Point[] points = null;
-        if (fromBox != null && toBox != null && waypoints != null && !waypoints.isEmpty()) {
-            int[] first = waypoints.get(0);
-            int[] last = waypoints.get(waypoints.size() - 1);
-            double[] p0 = DiagramPlanner.border(fromBox, first[0] - fromBox.cx(), first[1] - fromBox.cy());
-            double[] p1 = DiagramPlanner.border(toBox, last[0] - toBox.cx(), last[1] - toBox.cy());
-            points = new Point[waypoints.size() + 2];
-            points[0] = new Point((int) Math.round(p0[0]), (int) Math.round(p0[1]));
-            for (int i = 0; i < waypoints.size(); i++) points[i + 1] = new Point(waypoints.get(i)[0], waypoints.get(i)[1]);
-            points[points.length - 1] = new Point((int) Math.round(p1[0]), (int) Math.round(p1[1]));
-        } else if (fromBox != null && toBox != null) {
-            double[] p0 = DiagramPlanner.border(fromBox, toBox.cx() - fromBox.cx(), toBox.cy() - fromBox.cy());
-            double[] p1 = DiagramPlanner.border(toBox, fromBox.cx() - toBox.cx(), fromBox.cy() - toBox.cy());
-            points = new Point[]{new Point((int) Math.round(p0[0]), (int) Math.round(p0[1])),
-                    new Point((int) Math.round(p1[0]), (int) Math.round(p1[1]))};
+        if (pts != null && pts.size() >= 2) {
+            points = new Point[pts.size()];
+            for (int i = 0; i < pts.size(); i++) points[i] = new Point((int) Math.round(pts.get(i)[0]), (int) Math.round(pts.get(i)[1]));
         }
         try {
             IDiagramElement c = diagramManager.createConnector(diagram, rel, from, to, points);
@@ -1867,7 +1638,7 @@ public final class UseCaseDiagramGenerator {
     }
 
     /** Ancora (linea tratteggiata) dalla nota di condizione al connettore {@code <<extend>>}; se VP non l'accetta, all'ovale dell'estensione. */
-    private void anchor(IUseCaseDiagramUIModel diagram, IDiagramElement noteView, IDiagramElement target, double[][] segment) {
+    private void anchor(IDiagramUIModel diagram, IDiagramElement noteView, IDiagramElement target, double[][] segment) {
         if (noteView == null || target == null) return;
         IAnchor a = IModelElementFactory.instance().createAnchor();
         a.setFrom(noteView.getModelElement());
@@ -1935,7 +1706,6 @@ public final class UseCaseDiagramGenerator {
         IExtensionPoint found = findExtensionPoint(base, clean);
         if (found != null) {
             extensionPoints.put(key, found);
-            renameIfLegacy(found, clean);
             return found;
         }
         IExtensionPoint created = IModelElementFactory.instance().createExtensionPoint();
@@ -1958,15 +1728,6 @@ public final class UseCaseDiagramGenerator {
         }
         extensionPoints.put(key, created);
         return created;
-    }
-
-    private static void renameIfLegacy(IExtensionPoint point, String clean) {
-        try {
-            String current = point.getName();
-            if (current != null && !current.trim().equals(clean)) {
-                point.setName(clean);
-            }
-        } catch (RuntimeException ignored) { /* resta il nome precedente */ }
     }
 
     /**
@@ -2022,11 +1783,6 @@ public final class UseCaseDiagramGenerator {
         return n == null || n.isBlank() || PLACEHOLDER_EP.matcher(n).matches();
     }
 
-    private static boolean isLegacyStepPoint(IExtensionPoint point) {
-        String n = point == null ? null : point.getName();
-        return n != null && STEP_PREFIX.matcher(n.trim()).find();
-    }
-
     /** Riconciliazione finale: ogni extend punta all'extension point col nome reale; via i segnaposto di tutto il progetto. */
     private void reconcileExtensionPoints() {
         for (ExtendRecord record : extendRecords) {
@@ -2047,7 +1803,7 @@ public final class UseCaseDiagramGenerator {
 
     /**
      * Elimina dal MODELLO gli extension point che non rappresentano un'estensione reale: il segnaposto {@code "ExtensionPoint"} (o con nome
-     * vuoto) che VP crea da solo e i vecchi {@code "Step No. N - ..."} non piu' referenziati. Prima di cancellare un segnaposto ancora
+     * vuoto) che VP crea da solo, che violerebbe "Each ExtensionPoint has a unique name within a UseCase" (OMG UML 2.5.1, 18.1.3.2, p. 641). Prima di cancellare un segnaposto ancora
      * referenziato, l'{@code IExtend} e' riagganciato all'extension point col nome reale dell'estensione.
      *
      * @param scope use case da ripulire; {@code null} = tutti gli {@code IUseCase} del progetto (piu' quelli di questa sessione)
@@ -2105,9 +1861,7 @@ public final class UseCaseDiagramGenerator {
         }
         for (IUseCase uc : useCases) {
             for (IExtensionPoint point : listExtensionPoints(uc)) {
-                boolean placeholder = isPlaceholderPoint(point);
-                boolean orphanLegacy = isLegacyStepPoint(point) && !referenced.contains(point.getId());
-                if (!(placeholder || orphanLegacy) || (placeholder && referenced.contains(point.getId()))) {
+                if (!isPlaceholderPoint(point) || referenced.contains(point.getId())) {
                     continue;
                 }
                 try {
@@ -2145,80 +1899,6 @@ public final class UseCaseDiagramGenerator {
         } catch (RuntimeException e) {
             return null;
         }
-    }
-
-    // ------------------------------------------------------------------
-    // Migrazione dalle versioni con un System Boundary per area (v5.1-v6.x)
-    // ------------------------------------------------------------------
-
-    /** I System Boundary per-area sono sostituiti dall'unico ISystem: gli use case rimasti passano al package, il contenitore vuoto si elimina. */
-    private void removeLegacySystems() {
-        int removed = 0;
-        for (Map.Entry<String, ISystem> entry : legacySystems.entrySet()) {
-            ISystem legacy = entry.getValue();
-            IPackage pkg = areaPackages.get(entry.getKey());
-            try {
-                if (pkg != null) {
-                    for (Object child : VpModelLookup.childrenOf(legacy)) {
-                        if (child instanceof IUseCase) {
-                            pkg.addChild((IUseCase) child);
-                            legacyUseCasesMoved++;
-                        }
-                    }
-                }
-                if (!VpModelLookup.childrenOf(legacy).isEmpty()) {
-                    logSink.accept("System Boundary precedente '" + legacy.getName() + "' NON rimosso: contiene elementi non gestiti dal plugin.");
-                    continue;
-                }
-                legacy.delete();
-                removed++;
-            } catch (RuntimeException e) {
-                logSink.accept("System Boundary precedente '" + legacy.getName() + "': pulizia non riuscita (" + e + ").");
-            }
-        }
-        if (!legacySystems.isEmpty()) {
-            logSink.accept("Migrazione da una versione precedente: " + removed + "/" + legacySystems.size() + " System Boundary per-area rimossi.");
-        }
-        legacySystems.clear();
-    }
-
-    // ------------------------------------------------------------------
-    // Auto-layout di VP (solo HIERARCHICAL / ORTHOGONAL)
-    // ------------------------------------------------------------------
-
-    private static String runVpLayoutOn(DiagramManager dm, IUseCaseDiagramUIModel diagram, LayoutStyle style, String label, Consumer<String> log) {
-        try {
-            Object option = createLayoutOptionReflective(dm, style);
-            if (option != null && invokePublic(dm, "openAndLayoutDiagram", diagram, option) != InvocationResult.NOT_FOUND) {
-                return "openAndLayoutDiagram(option)";
-            }
-        } catch (RuntimeException | LinkageError ignored) {
-            // prosegue con il ripiego
-        }
-        try {
-            dm.layout(diagram, style == LayoutStyle.ORTHOGONAL ? DiagramManager.LAYOUT_ORTHOGONAL : DiagramManager.LAYOUT_HIERARCHIC);
-            return "layout(int)";
-        } catch (RuntimeException | LinkageError e) {
-            log.accept("Auto-layout di '" + label + "' non disponibile (" + e + ").");
-            return null;
-        }
-    }
-
-    private static Object createLayoutOptionReflective(DiagramManager dm, LayoutStyle style) {
-        if (style == LayoutStyle.ORTHOGONAL) {
-            Object opt = invokeValue(dm, "createOrthogonalLayoutOption");
-            if (opt != null) {
-                invokePublic(opt, "setLayoutGridSize", 80);
-            }
-            return opt;
-        }
-        Object opt = invokeValue(dm, "createHierarchicalLayoutOption");
-        if (opt != null) {
-            invokePublic(opt, "setMinimumConnectorDistance", 24);
-            invokePublic(opt, "setMinimumLayerDistance", 90);
-            invokePublic(opt, "setMinimumShapeDistance", 50);
-        }
-        return opt;
     }
 
     // ------------------------------------------------------------------
@@ -2289,102 +1969,6 @@ public final class UseCaseDiagramGenerator {
             }
         }
         if (n > 0) logSink.accept("Etichette <<include>>/<<extend>>: richiesta di ricalcolo ripetuta su " + n + " connettori a fine disegno.");
-    }
-
-    /** v8.1 - Attesa dopo l'apertura di un diagramma prima di rileggerne la geometria (VP elabora le richieste al disegno della vista). */
-    static final int DIAGNOSTIC_DELAY_MS = 700;
-
-    /**
-     * v8.1 (P-7.5.1, P-7.5.3) - DATI VERI dal run. La diagnostica della v8.0 leggeva le caption subito dopo il disegno, quando nessun diagramma
-     * era ancora stato visualizzato: segnava 0x0 per tutti i 14 diagrammi con etichette e non distingueva nulla. Ora ogni diagramma viene
-     * APERTO ({@code openDiagram}), si attende che VP lo disegni e si rileggono: le richieste di ricalcolo ancora pendenti
-     * ({@code isRequestResetCaption}), le caption senza geometria, la posizione della prima caption, i contenitori degli estremi dei connettori
-     * e, per le note, i punti reali dell'ancora contro quelli pianificati. Una riga per diagramma: il confronto fra "Hotel stay" / "Charge for
-     * services" e gli altri diagrammi si fa sul log, senza ipotesi.
-     * v8.2 (P-8.1.1, P-7.5.1) - NON piu' nel run normale: al run v8.1 ha dato la stessa riga per tutti i diagrammi (nessuna distinzione) e
-     * riapriva i 17 diagrammi a fine analisi, probabile causa degli scatti. Resta solo con {@code -Dcosmic.diagnosticWalk=true}.
-     */
-    private void walkDiagramsForDiagnostics(final List<IUseCaseDiagramUIModel> all, final IUseCaseDiagramUIModel backTo) {
-        final List<IUseCaseDiagramUIModel> queue = new ArrayList<>();
-        for (IUseCaseDiagramUIModel d : all) {
-            if (d != null && captionConnectors.containsKey(d.getName())) queue.add(d);
-        }
-        final Map<String, List<IDiagramElement>> captions = new LinkedHashMap<>(captionConnectors);
-        final List<Object[]> anchors = new ArrayList<>(anchorConnectors);
-        final java.util.function.Consumer<String> sink = logSink;
-        if (queue.isEmpty()) return;
-        sink.accept("Diagnostica etichette/ancore: apro i " + queue.size() + " diagrammi con etichette uno alla volta e rileggo la geometria dopo "
-                + DIAGNOSTIC_DELAY_MS + " ms.");
-        final int[] index = {0};
-        final Runnable[] step = new Runnable[1];
-        step[0] = () -> {
-            if (index[0] >= queue.size()) {
-                try {
-                    if (backTo != null) diagramManager.openDiagram(backTo);
-                } catch (RuntimeException ignored) { }
-                return;
-            }
-            final IUseCaseDiagramUIModel d = queue.get(index[0]++);
-            try {
-                diagramManager.openDiagram(d);
-            } catch (RuntimeException ignored) { }
-            javax.swing.Timer t = new javax.swing.Timer(DIAGNOSTIC_DELAY_MS, ev -> {
-                try {
-                    sink.accept(describeCaptions(d.getName(), captions.get(d.getName())));
-                    for (Object[] an : anchors) {
-                        if (d.getName().equals(an[0])) sink.accept(describeAnchor(d.getName(), (IDiagramElement) an[1], (double[][]) an[2]));
-                    }
-                } catch (RuntimeException ex) {
-                    sink.accept("Diagnostica di '" + d.getName() + "' non riuscita: " + ex);
-                }
-                step[0].run();
-            });
-            t.setRepeats(false);
-            t.start();
-        };
-        javax.swing.SwingUtilities.invokeLater(step[0]);
-    }
-
-    /** Una riga: richieste pendenti, caption 0x0, caption in (0,0), prima caption, contenitori degli estremi (System / package / altro). */
-    private static String describeCaptions(String diagram, List<IDiagramElement> list) {
-        int pending = 0, zero = 0, origin = 0, visible = 0;
-        Map<String, Integer> ends = new LinkedHashMap<>();
-        String first = "-";
-        for (IDiagramElement c : list) {
-            try {
-                if (c.isRequestResetCaption()) pending++;
-                ICaptionUIModel cap = c.getCaptionUIModel();
-                if (cap != null) {
-                    if (cap.isVisible()) visible++;
-                    if (cap.getWidth() <= 0 && cap.getHeight() <= 0) zero++;
-                    if (cap.getX() <= 0 && cap.getY() <= 0) origin++;
-                    if ("-".equals(first)) {
-                        first = "(" + cap.getX() + "," + cap.getY() + " " + cap.getWidth() + "x" + cap.getHeight() + ", lato " + cap.getSide()
-                                + ", connettore " + c.getX() + "," + c.getY() + " " + c.getWidth() + "x" + c.getHeight() + ")";
-                    }
-                }
-                if (c instanceof com.vp.plugin.diagram.IConnectorUIModel) {
-                    com.vp.plugin.diagram.IConnectorUIModel cc = (com.vp.plugin.diagram.IConnectorUIModel) c;
-                    ends.merge(containerKind(cc.getFromShape()) + "->" + containerKind(cc.getToShape()), 1, Integer::sum);
-                }
-            } catch (RuntimeException ignored) { }
-        }
-        return "Diagnostica etichette [" + diagram + "]: " + list.size() + " etichette; richieste ancora pendenti " + pending + "; senza geometria (0x0) "
-                + zero + "; in (0,0) " + origin + "; visibili " + visible + "; prima " + first + "; estremi " + ends + ".";
-    }
-
-    private static String containerKind(com.vp.plugin.diagram.IShapeUIModel shape) {
-        if (shape == null) return "?";
-        try {
-            IDiagramElement parent = shape.getParent();
-            if (parent == null) return "diagramma";
-            IModelElement m = parent.getModelElement();
-            if (m instanceof com.vp.plugin.model.ISystem) return "System";
-            if (m instanceof IPackage) return "package";
-            return parent.getClass().getSimpleName();
-        } catch (RuntimeException e) {
-            return "?";
-        }
     }
 
     /**
