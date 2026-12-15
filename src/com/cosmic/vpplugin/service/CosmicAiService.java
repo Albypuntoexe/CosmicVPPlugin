@@ -723,14 +723,13 @@ public final class CosmicAiService {
      * v6.2 - Versione del plugin e riepilogo dei comportamenti attesi, scritti nel log di ogni Analizza / Rimisura e nel
      * messaggio di caricamento: e' l'unico modo di sapere QUALE jar sta girando su VP (se manca, e' una build precedente).
      */
-    public static final String PLUGIN_VERSION = "9.1";
+    public static final String PLUGIN_VERSION = "9.2";
     /**
      * Una riga sulle novita' di QUESTA versione (dalla v8.1 niente storico nel log, P-8.0.4). Lo storico delle versioni e' nel DIARIO_TESI.
      */
-    public static final String BUILD_FEATURES = "novita': ovali sopra un subject trasparente (non piu' coperti), niente cornice, "
-            + "<<COSMIC FP>> anche sulle viste ausiliarie, extension point con il passo del documento (\"nome: step N\"), viste ausiliarie "
-            + "senza compartimento, attori distribuiti e pieghe distinte, avviso per frammenti dichiarati anche come estensioni, diagnostica "
-            + "dei connettori";
+    public static final String BUILD_FEATURES = "novita': ovali con il compartimento \"extension points\" dimensionati sulla "
+            + "disposizione del testo di VP (righe dentro l'ovale), keyword <<component>> sul subject, attori nell'ordine con meno incroci, "
+            + "validazione con frammenti a parte, difetti del documento e diagnostica dell'origine dei diagrammi";
 
     /** v6.2 - "Spazi" esotici che l'LLM copia dal .docx: NBSP, U+202F (stretto), spazi larghi, ideografico. */
     private static final java.util.regex.Pattern EXOTIC_SPACES = java.util.regex.Pattern.compile(
@@ -1122,7 +1121,7 @@ public final class CosmicAiService {
         List<String> missing = new ArrayList<>(), extra = new ArrayList<>(), renamed = new ArrayList<>(),
                 omissions = new ArrayList<>(), actors = new ArrayList<>(), includes = new ArrayList<>(),
                 violations = new ArrayList<>(), unmeasured = new ArrayList<>(),
-                wrongArea = new ArrayList<>(), extendsMissing = new ArrayList<>();
+                wrongArea = new ArrayList<>(), extendsMissing = new ArrayList<>(), fragments = new ArrayList<>();
 
         for (UseCaseChunk c : chunks) {
             UseCase uc = modelById.get(c.id);
@@ -1131,7 +1130,13 @@ public final class CosmicAiService {
 
             int measured = 0;
             for (FunctionalProcess fp : uc.functionalProcesses) measured += fp.subProcesses.size();
-            if (measured == 0) unmeasured.add("[" + c.id + "] " + c.name);
+            if (!uc.isMeasurable()) {
+                // v9.2 (P-8.2.3) - frammento o use case astratto: non e' un processo funzionale, i suoi movimenti sono contati negli use case
+                // che lo includono (SPECIFICA C3-C4, [GT]); fino alla v9.1 finiva fra gli use case "senza alcuna misura"
+                List<String> callers = new ArrayList<>();
+                for (UseCase other : model.allUseCases()) if (other.includesIds.contains(uc.id)) callers.add(other.id);
+                fragments.add("[" + c.id + "] " + c.name + (callers.isEmpty() ? "" : " (misurato in " + String.join(", ", callers) + ")"));
+            } else if (measured == 0) unmeasured.add("[" + c.id + "] " + c.name);
             else if (measured < c.sentenceCount) {
                 omissions.add("[" + c.id + "] i requisiti hanno " + c.sentenceCount + " frasi, il modello solo " + measured + " sotto-processi");
             }
@@ -1195,6 +1200,38 @@ public final class CosmicAiService {
                 + section(sb, "Relazioni <<include>> dei requisiti mancanti", includes)
                 + section(sb, "Relazioni <<extend>> (Extension points) dei requisiti mancanti", extendsMissing)
                 + section(sb, "Violazioni della regola minima COSMIC (>= 2 CFP, Entry + Write/Exit)", violations);
+        // v9.2 (P-9.1.7) - difetti del DOCUMENTO letti dai requisiti (non dal modello). Scelta di progetto (SPECIFICA U6; revisione delle
+        // fonti del 2026-12-15: OMG non vieta che uno use case sia insieme incluso ed estensione): un frammento, che non e' un processo
+        // funzionale e si esegue dentro chi lo include (C3), dichiarato anche estensione di un altro use case e' un'incoerenza del documento.
+        // Il plugin disegna come dichiara il documento e non sceglie al posto dell'ingegnere: la sezione gli dice dove guardare
+        List<String> docDefects = new ArrayList<>();
+        for (UseCaseChunk c : chunks) {
+            // solo i frammenti (use case che non sono processi funzionali, eseguiti solo dentro chi li include): uno use case vero puo'
+            // essere incluso da uno ed estendere un altro (View customer details), un frammento che "estende" no (stesso criterio di
+            // UseCaseDiagramGenerator.logExtendingFragments)
+            UseCase asModelled = modelById.get(c.id);
+            if (c.extendsRefs.isEmpty() || asModelled == null || !asModelled.fragment) continue;
+            List<String> includers = new ArrayList<>();
+            for (UseCaseChunk o : chunks) if (o.includedIds.contains(c.id)) includers.add(o.id);
+            if (includers.isEmpty()) continue;
+            List<String> bases = new ArrayList<>();
+            for (UseCaseChunk.ExtendRef r : c.extendsRefs) bases.add(r.targetId);
+            docDefects.add("[" + c.id + "] " + c.name + ": frammento incluso da " + includers + " e dichiarato estensione di " + bases
+                    + ": decidere quale relazione tenere");
+        }
+        int docIssues = section(sb, "Difetti del documento dei requisiti", docDefects);
+        issues += docIssues;
+        // v9.2 (P-9.1.16) - diagnostica grafica letta adesso, dopo che l'utente ha aperto i diagrammi (informativa)
+        if (activeGenerator != null) {
+            try {
+                section(sb, "Diagnostica grafica: elementi vicino all'origine dei diagrammi (P-7.5.1; vuota = diagrammi sani)",
+                        activeGenerator.originDiagnostics());
+            } catch (RuntimeException e) {
+                sb.append("\nDiagnostica grafica non disponibile: ").append(e).append("\n");
+            }
+        }
+        // v9.2 (P-8.2.3) - informativa, non conta fra le segnalazioni
+        section(sb, "Frammenti e use case astratti: non sono processi funzionali (i frammenti si misurano negli use case che li includono)", fragments);
         sb.append(issues == 0 ? "\nEsito: il modello e' coerente con i requisiti.\n"
                 : "\nEsito: " + issues + " segnalazioni da verificare.\n");
         return sb.toString();

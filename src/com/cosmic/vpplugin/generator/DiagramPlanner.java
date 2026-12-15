@@ -170,6 +170,13 @@ public final class DiagramPlanner {
         boolean noteBelow;
         /** v9.0 (P-9.0.14) - L'ovale ha il compartimento "extension points" (VP lo separa con una linea orizzontale). */
         boolean compartment;
+        /**
+         * v9.2 (P-9.1.17) - Il testo dell'ovale come lo dispone VP, per il controllo {@link #textOutsideOval}: lunghezza in caratteri delle
+         * righe sopra la linea del compartimento (stereotipi, nome, tagged value) e righe del compartimento (intestazione compresa). null =
+         * ovale senza compartimento, dimensionato con la regola del rettangolo inscritto.
+         */
+        int[] upperChars;
+        List<String> compartmentLines;
 
         UcBox(String ucId, boolean auxiliary) {
             this.ucId = ucId;
@@ -517,6 +524,10 @@ public final class DiagramPlanner {
      * @param showStereotypes false per le viste ausiliarie (gli stereotipi di misura vi sono nascosti)
      */
     static int[] useCaseSize(UseCase uc, List<String> extensionPoints, boolean master) {
+        if (extensionPoints != null && !extensionPoints.isEmpty()) {
+            int[] wh = compartmentSize(upperLineChars(uc, master), compartmentLines(extensionPoints));
+            if (wh != null) return wh;
+        }
         int maxChars = 0;
         int lines = 0;
         if (uc.isMeasurable()) {
@@ -559,6 +570,149 @@ public final class DiagramPlanner {
 
     static int round10(int v) {
         return ((v + 9) / 10) * 10;
+    }
+
+    // ------------------------------------------------------------------ v9.2 (P-9.1.17) - ovali con il compartimento "extension points"
+
+    /**
+     * Larghezza media di un carattere del testo di VP dentro l'ovale (px). Misurata sullo screenshot del run v9.1 di System configuration,
+     * in scala 1:1 con il piano: "View season configuration details: step 4" (41 caratteri) 199 px, "Remove season configuration: step 4"
+     * (36) 180 px, l'intestazione in grassetto "extension points" (16) 87 px. Si arrotonda per eccesso.
+     */
+    static final double OVAL_CHAR_W = 5.5;
+    /** Margine orizzontale complessivo fra il testo di una riga e l'ellisse (px, meta' per lato). */
+    static final int OVAL_TEXT_PAD = 20;
+    /** Meta' dell'altezza dei caratteri di una riga, attorno al suo centro (px): il punto della riga piu' lontano dal centro dell'ovale. */
+    static final int GLYPH_HALF = 5;
+    /**
+     * Disposizione del compartimento su VP, misurata sul run v9.1 (System configuration, Customers management): la linea di separazione sta
+     * a {@code (1 + n) * LINE_H + COMPARTMENT_BOTTOM} px dal fondo dell'ovale (n extension point, piu' la riga d'intestazione), la prima
+     * riga comincia {@link #COMPARTMENT_TOP} px sotto la linea. Il compartimento e' quindi sempre a filo del fondo, dove l'ellisse e'
+     * stretta: l'ultima riga e' quella che esce per prima (P-9.1.17). Le righe sopra la linea sono centrate fra il bordo alto e la linea.
+     */
+    static final int COMPARTMENT_BOTTOM = 13;
+    static final int COMPARTMENT_TOP = 6;
+    /** Rapporto massimo larghezza/altezza di un ovale con il compartimento: oltre, l'ovale diventa una striscia. */
+    static final double MAX_OVAL_ASPECT = 3.2;
+    /**
+     * Distanza minima della linea del compartimento sotto il centro dell'ovale (px). Le parentesi e i collegamenti orizzontali verso le
+     * viste di destra arrivano e partono entro 14 px dal centro ({@link #setBracketWaypoints}); con la fascia di
+     * {@link #SEPARATOR_TOLERANCE} px la linea non deve salire oltre 30 px sotto il centro, altrimenti quei connettori sembrano continuarla
+     * (lo stesso difetto di P-9.0.14, visto sul piano della v9.2 con gli ovali piu' bassi).
+     */
+    static final int SEPARATOR_MIN_BELOW_CENTRE = 30;
+
+    /** Lunghezza in caratteri delle righe sopra la linea del compartimento: stereotipi, nome (a capo a 24 caratteri), tagged value. */
+    static int[] upperLineChars(UseCase uc, boolean master) {
+        List<Integer> out = new ArrayList<>();
+        if (uc.isMeasurable()) {
+            out.add(("<<" + MEASURE_STEREOTYPE + ">>").length());
+            if (master) out.add(VISIBLE_TAG_SAMPLE.length());
+            if (uc.violation != null && !uc.violation.isBlank()) out.add("<<Violation>>".length());
+        }
+        for (String l : wrap(uc.name, 24)) out.add(l.length());
+        int[] a = new int[out.size()];
+        for (int i = 0; i < a.length; i++) a[i] = out.get(i);
+        return a;
+    }
+
+    /** Le righe del compartimento come le scrive VP: l'intestazione e un extension point per riga, senza a capo (run v9.1). */
+    static List<String> compartmentLines(List<String> extensionPoints) {
+        List<String> out = new ArrayList<>();
+        out.add("extension points");
+        for (String ep : extensionPoints) out.add(ep == null ? "" : ep.trim());
+        return out;
+    }
+
+    /**
+     * Le righe di testo di un ovale con il compartimento, nella disposizione di VP: per ogni riga {centro verticale rispetto al centro
+     * dell'ovale, larghezza in px}. Prima le righe sopra la linea di separazione, poi quelle del compartimento.
+     */
+    static List<double[]> compartmentTextLines(int[] upperChars, List<String> compartment, int h) {
+        List<double[]> out = new ArrayList<>();
+        double half = h / 2.0;
+        double sep = half - (compartment.size() * LINE_H + COMPARTMENT_BOTTOM);
+        double top = (-half + sep) / 2.0 - upperChars.length * LINE_H / 2.0;
+        for (int i = 0; i < upperChars.length; i++) out.add(new double[]{top + i * LINE_H + LINE_H / 2.0, upperChars[i] * OVAL_CHAR_W});
+        for (int i = 0; i < compartment.size(); i++) {
+            out.add(new double[]{sep + COMPARTMENT_TOP + i * LINE_H + LINE_H / 2.0, compartment.get(i).length() * OVAL_CHAR_W});
+        }
+        return out;
+    }
+
+    /** La posizione della linea del compartimento rispetto al centro dell'ovale (px, positiva sotto il centro). */
+    static double separatorOffset(int compartmentLines, int h) {
+        return h / 2.0 - (compartmentLines * LINE_H + COMPARTMENT_BOTTOM);
+    }
+
+    /** Larghezza minima dell'ovale perche' una riga stia dentro l'ellisse alta {@code h}; infinito se la riga esce in verticale. */
+    static double widthForLine(double centre, double textW, int h) {
+        double half = h / 2.0;
+        double worst = Math.abs(centre) + GLYPH_HALF;
+        if (worst >= half - 2) return Double.POSITIVE_INFINITY;
+        return (textW + OVAL_TEXT_PAD) / Math.sqrt(1 - (worst / half) * (worst / half));
+    }
+
+    /**
+     * v9.2 (P-9.1.17) - Dimensioni di un ovale con il compartimento "extension points". Fino alla v9.1 l'ovale circoscriveva il rettangolo del
+     * testo centrato (assi x sqrt(2)) con gli extension point a capo a 30 caratteri, ma VP non li manda a capo e scrive il compartimento a
+     * filo del fondo: al run v9.1 le righe "nome: step N" uscivano dall'ovale in sette diagrammi. Ora ogni riga, nella posizione in cui VP la
+     * scrive, deve stare nella corda dell'ellisse a quell'altezza. Fra le dimensioni ammesse si sceglie l'area minima, con tre vincoli: la
+     * linea del compartimento sta almeno {@link #SEPARATOR_MIN_BELOW_CENTRE} px sotto il centro, cosi' i connettori orizzontali, che
+     * arrivano vicino al centro, e l'arco alto a cui mirano le associazioni ({@link #attachPoint}) restano sopra di essa; le righe del nome ci
+     * stanno sopra; il rapporto larghezza/altezza non supera {@link #MAX_OVAL_ASPECT}. null se nessuna dimensione fino a 900 px soddisfa i vincoli (il chiamante torna alla regola del rettangolo).
+     */
+    static int[] compartmentSize(int[] upperChars, List<String> compartment) {
+        int[] best = null;
+        double bestArea = Double.MAX_VALUE;
+        for (int h = 70; h <= 900; h += 10) {
+            double sep = separatorOffset(compartment.size(), h);
+            // la linea non sale oltre la fascia della v9.0, cosi' l'arco alto (-0,32) resta sopra di essa; le righe sopra la linea ci stanno
+            if (sep < SEPARATOR_MIN_BELOW_CENTRE || upperChars.length * LINE_H + 4 > sep + h / 2.0) continue;
+            double need = 170;
+            for (double[] line : compartmentTextLines(upperChars, compartment, h)) need = Math.max(need, widthForLine(line[0], line[1], h));
+            if (Double.isInfinite(need)) continue;
+            int w = round10((int) Math.ceil(need));
+            if (w > MAX_OVAL_ASPECT * h) continue;
+            if ((double) w * h < bestArea) {
+                bestArea = (double) w * h;
+                best = new int[]{w, h};
+            }
+        }
+        return best;
+    }
+
+    /** v9.2 (P-9.1.17) - Righe del testo di un ovale con il compartimento che escono dall'ellisse nella disposizione di VP (0 = nessuna). */
+    static int textOutsideOval(UcBox b) {
+        if (b.compartmentLines == null || b.upperChars == null) return 0;
+        int n = 0;
+        for (double[] line : compartmentTextLines(b.upperChars, b.compartmentLines, b.h)) if (widthForLine(line[0], line[1], b.h) > b.w) n++;
+        return n;
+    }
+
+    /** Dimensiona l'ovale di uno use case e, se ha il compartimento, ne registra il testo per {@link #textOutsideOval}. */
+    static void size(UcBox b, UseCase uc, List<String> extensionPoints, boolean master) {
+        int[] size = useCaseSize(uc, extensionPoints, master);
+        b.w = size[0];
+        b.h = size[1];
+        if (extensionPoints != null && !extensionPoints.isEmpty()) {
+            b.upperChars = upperLineChars(uc, master);
+            b.compartmentLines = compartmentLines(extensionPoints);
+        }
+    }
+
+    /** Per l'harness {@code PlanRender}: le righe del compartimento di un ovale (null se non ne ha) e la posizione della linea. */
+    public static List<String> compartmentLinesOf(UcBox b) {
+        return b.compartmentLines;
+    }
+
+    /** Per l'harness {@code PlanRender}: le righe di testo dell'ovale nella disposizione di VP, {centro rispetto al centro, larghezza}. */
+    public static List<double[]> textLinesOf(UcBox b) {
+        return b.compartmentLines == null ? null : compartmentTextLines(b.upperChars, b.compartmentLines, b.h);
+    }
+
+    public static double separatorOffsetOf(UcBox b) {
+        return b.compartmentLines == null ? Double.NaN : separatorOffset(b.compartmentLines.size(), b.h);
     }
 
     // ------------------------------------------------------------------ pianificazione
@@ -637,9 +791,7 @@ public final class DiagramPlanner {
         for (String ucId : own) {
             UseCase uc = s.useCases.get(ucId);
             UcBox b = new UcBox(ucId, false);
-            int[] size = useCaseSize(uc, s.extensionPoints.get(ucId), true);
-            b.w = size[0];
-            b.h = size[1];
+            size(b, uc, s.extensionPoints.get(ucId), true);
             b.compartment = hasCompartment(s, ucId);
             plan.useCases.add(b);
             nodes.put("uc:" + ucId, new Node("uc:" + ucId, b, "own"));
@@ -686,9 +838,7 @@ public final class DiagramPlanner {
             for (UseCase uc : a.useCases()) {
                 own.add(uc.id);
                 UcBox b = new UcBox(uc.id, false);
-                int[] size = useCaseSize(uc, s.extensionPoints.get(uc.id), true);
-                b.w = size[0];
-                b.h = size[1];
+                size(b, uc, s.extensionPoints.get(uc.id), true);
                 b.compartment = hasCompartment(s, uc.id);
                 plan.useCases.add(b);
                 nodes.put("uc:" + uc.id, new Node("uc:" + uc.id, b, "own"));
@@ -893,6 +1043,7 @@ public final class DiagramPlanner {
             colX[c] = x;
             x += colW[c] + (c < maxCol ? GAP_X + (noteW[c + 1] > 0 ? Math.max(0, noteW[c + 1] - GAP_X / 2) : 0) : 0);
             if (c == 0) x += bracketRoom;
+            if (c == 0 && maxCol > 0) x = Math.max(x, labelClearX(plan, nodes, brackets, colW[0], 1));
         }
         for (Node n : ownNodes) n.box.x = colX[n.col];
         for (Node n : nodes.values()) n.box.y = (int) Math.round(n.y);
@@ -928,6 +1079,11 @@ public final class DiagramPlanner {
         int ownExtent = ownContent.isEmpty() ? ownRight : Math.max(ownRight, union(ownContent).right());
         // v9.0 - gli use case di altre aree: una colonna a destra, raggruppati per area (gruppi distanziati), senza la forma del loro package
         int otherX = ownExtent + GROUP_GAP;
+        // v9.2 - un collegamento dritto da un ovale della colonna 0 a uno di destra ha l'etichetta a meta': deve cadere oltre le etichette
+        // delle parentesi anche se parte da un ovale piu' stretto della colonna (bracketRoom conta dal bordo dell'ovale piu' largo). Con gli
+        // ovali del compartimento piu' larghi, in Customers management l'include di Insert a new customer (240 px, colonna larga 410) finiva
+        // sull'etichetta della sua parentesi
+        otherX = Math.max(otherX, labelClearX(plan, nodes, brackets, colW[0], -1));
         List<List<Node>> others = new ArrayList<>(auxGroups.values());
         others.sort(Comparator.comparingDouble(g -> minY(g)));
         double prevBottom = Double.NEGATIVE_INFINITY;
@@ -1395,6 +1551,15 @@ public final class DiagramPlanner {
         for (Map.Entry<String, Integer> e : depth.entrySet()) if (e.getValue() == 0 && desired.containsKey(e.getKey())) col.add(e.getKey());
         if (col.size() < 2) return;
         col.sort(Comparator.comparingDouble(desired::get));
+        // v9.2 (P-9.1.19) - l'ordine dall'alto in basso che incrocia meno associazioni (esatto fino a 7 attori), a parita' quello delle altezze
+        // medie; le altezze desiderate si riassegnano in quell'ordine
+        List<String> best = fewestCrossingsOrder(plan, col, targets);
+        if (!best.equals(col)) {
+            List<Double> heights = new ArrayList<>();
+            for (String k : col) heights.add(desired.get(k));
+            for (int i = 0; i < best.size(); i++) desired.put(best.get(i), heights.get(i));
+            col = best;
+        }
         boolean stacked = false;
         for (int i = 0; i + 1 < col.size(); i++) if (desired.get(col.get(i + 1)) - desired.get(col.get(i)) < ACTOR_SLOT) stacked = true;
         if (!stacked) return;
@@ -1409,6 +1574,68 @@ public final class DiagramPlanner {
         }
         if (!(bottom - top >= ACTOR_SLOT * (col.size() - 1))) return;     // colonna troppo bassa: restano impilati come prima
         for (int i = 0; i < col.size(); i++) desired.put(col.get(i), top + (bottom - top) * (i + 0.5) / col.size());
+    }
+
+    /**
+     * v9.2 (P-9.1.19) - Incroci fra le associazioni di due attori della stessa colonna, con gli attori nell'ordine dato dall'alto in basso:
+     * l'attore piu' in alto verso uno use case piu' in basso incrocia l'attore piu' in basso verso uno use case piu' in alto. Due attori
+     * associati agli stessi n use case si incrociano n(n-1)/2 volte in qualunque ordine (Customers management: Hotel Manager e Operator,
+     * 4 use case, 6 incroci): l'ordine decide solo quando gli insiemi sono diversi.
+     */
+    static int associationCrossings(Plan plan, List<String> order, Map<String, List<String>> targets) {
+        int n = 0;
+        for (int i = 0; i < order.size(); i++) {
+            for (int j = i + 1; j < order.size(); j++) {
+                for (String t : targets.getOrDefault(order.get(i), Collections.emptyList())) {
+                    Box bt = plan.boxOf(t);
+                    if (bt == null) continue;
+                    for (String u : targets.getOrDefault(order.get(j), Collections.emptyList())) {
+                        Box bu = plan.boxOf(u);
+                        if (bu != null && bt.cy() > bu.cy()) n++;
+                    }
+                }
+            }
+        }
+        return n;
+    }
+
+    /** v9.2 (P-9.1.19) - L'ordine con meno incroci (permutazioni, fino a 7 attori); a parita', il primo trovato partendo da {@code start}. */
+    static List<String> fewestCrossingsOrder(Plan plan, List<String> start, Map<String, List<String>> targets) {
+        if (start.size() < 2 || start.size() > 7) return start;
+        List<String> best = new ArrayList<>(start);
+        int[] bestCount = {associationCrossings(plan, start, targets)};
+        permute(new ArrayList<>(start), 0, perm -> {
+            int c = associationCrossings(plan, perm, targets);
+            if (c < bestCount[0]) {
+                bestCount[0] = c;
+                best.clear();
+                best.addAll(perm);
+            }
+        });
+        return best;
+    }
+
+    private static void permute(List<String> a, int k, java.util.function.Consumer<List<String>> sink) {
+        if (k == a.size()) {
+            sink.accept(a);
+            return;
+        }
+        for (int i = k; i < a.size(); i++) {
+            Collections.swap(a, k, i);
+            permute(a, k + 1, sink);
+            Collections.swap(a, k, i);
+        }
+    }
+
+    /** v9.2 (P-9.1.19) - Incroci fra associazioni nel piano, con gli attori della colonna vicina al subject nell'ordine in cui stanno. */
+    public static int associationCrossings(Plan plan) {
+        Map<String, List<String>> targets = new LinkedHashMap<>();
+        for (Link l : plan.links) {
+            if (l.kind == LinkKind.ASSOCIATION) targets.computeIfAbsent(l.from.substring(6), k -> new ArrayList<>()).add(l.to);
+        }
+        List<String> order = new ArrayList<>(targets.keySet());
+        order.sort(Comparator.comparingDouble(k -> plan.actor(k).cy()));
+        return associationCrossings(plan, order, targets);
     }
 
     // ------------------------------------------------------------------ note e normalizzazione
@@ -1736,6 +1963,36 @@ public final class DiagramPlanner {
         return n.y + n.box.h / 2.0;
     }
 
+    /**
+     * v9.2 - Ascissa minima del bordo sinistro degli ovali a destra della colonna 0 ({@code col} = 1: la colonna propria successiva; -1: gli
+     * use case di altre aree) perche' l'etichetta di un collegamento dritto da un ovale della colonna 0 cada oltre le etichette delle
+     * parentesi. {@link #bracketRoom} la garantisce solo per l'ovale piu' largo della colonna: con gli ovali del compartimento piu' larghi
+     * (P-9.1.17), in Customers management l'include di Insert a new customer (240 px, colonna larga 410) finiva sull'etichetta della sua
+     * parentesi. 0 se non ci sono parentesi.
+     */
+    private static int labelClearX(Plan plan, Map<String, Node> nodes, Map<Link, Integer> brackets, int column0Width, int col) {
+        if (brackets.isEmpty()) return 0;
+        int maxLevel = 0;
+        for (int lv : brackets.values()) maxLevel = Math.max(maxLevel, lv);
+        int trunk = column0Width + BRACKET_GAP + maxLevel * BRACKET_STEP;
+        int out = 0;
+        for (Link l : plan.links) {
+            if (l.kind == LinkKind.ASSOCIATION || brackets.containsKey(l)) continue;
+            Node a = nodes.get(l.from);
+            Node b = nodes.get(l.to);
+            if (a == null || b == null) continue;
+            for (Node[] pair : new Node[][]{{a, b}, {b, a}}) {
+                Node first = pair[0];
+                Node other = pair[1];
+                if (!first.own() || first.col != 0) continue;
+                boolean target = col < 0 ? !other.own() : other.own() && other.col == col;
+                // l'etichetta di una parentesi sta sul tronco o a sinistra, quindi finisce entro mezza etichetta oltre il tronco
+                if (target) out = Math.max(out, 2 * (trunk + LABEL_W + 10) - first.box.w);
+            }
+        }
+        return out;
+    }
+
     /** Spazio orizzontale fra la colonna 0 e la colonna 1: canali delle parentesi, etichette e note di condizione accanto. */
     private static int bracketRoom(Plan plan, Map<Link, Integer> brackets) {
         if (brackets.isEmpty()) return 0;
@@ -2015,6 +2272,25 @@ public final class DiagramPlanner {
     static final double SEPARATOR_BAND_DOWN = 0.25;
     /** Pendenza sotto la quale una linea che arriva nella fascia si confonde con la linea di separazione (circa 25 gradi). */
     static final double SEPARATOR_SLOPE = 0.47;
+    /**
+     * v9.2 - Mezza altezza della fascia attorno alla linea del compartimento quando la sua posizione e' nota dal modello di VP
+     * ({@link #separatorOffset}): lo scarto fra piano e disegno degli estremi (5-30 px, P-7.5.3) resta, ma la linea non e' piu' stimata.
+     */
+    static final int SEPARATOR_TOLERANCE = 12;
+
+    /**
+     * v9.2 - La fascia della linea del compartimento di un ovale, {sopra, sotto} rispetto al centro (px). Se il piano conosce il testo
+     * dell'ovale ({@link #size}) la linea e' quella del modello di VP misurato al run v9.1, piu' o meno {@link #SEPARATOR_TOLERANCE};
+     * altrimenti la fascia empirica della v9.0, fra -0,17 e +0,25 volte l'altezza (con 6 px di margine). Con il dimensionamento della v9.2 la
+     * linea puo' stare sotto +0,25 (compartimento di una o due righe in un ovale basso), e la fascia fissa non la vedrebbe.
+     */
+    static double[] separatorBand(UcBox b) {
+        if (b.compartmentLines != null) {
+            double sep = separatorOffset(b.compartmentLines.size(), b.h);
+            return new double[]{sep - SEPARATOR_TOLERANCE, sep + SEPARATOR_TOLERANCE};
+        }
+        return new double[]{-SEPARATOR_BAND_UP * b.h - 6, SEPARATOR_BAND_DOWN * b.h + 6};
+    }
 
     /** true se lo use case mostra il compartimento "extension points" (e' il base di almeno un extend). */
     static boolean hasCompartment(Structure s, String ucId) {
@@ -2033,10 +2309,12 @@ public final class DiagramPlanner {
         if (!(b instanceof UcBox) || !((UcBox) b).compartment) return plain;
         double a = b.w / 2.0;
         double c = b.h / 2.0;
-        double dy = -ASSOCIATION_AIM * b.h;
+        double[] band = separatorBand((UcBox) b);
+        double dy = Math.min(-ASSOCIATION_AIM * b.h, band[0] - 6);
         // v9.1 - chi arriva da sotto il centro tocca l'arco basso, oltre la fascia della linea del compartimento (Customers management: con
-        // gli attori distribuiti l'Hotel Manager sta sotto Search for customers e la linea, dal basso, arrivava nella fascia)
-        if (from[1] > b.cy()) dy = ASSOCIATION_AIM_LOW * b.h;
+        // gli attori distribuiti l'Hotel Manager sta sotto Search for customers e la linea, dal basso, arrivava nella fascia). v9.2: sotto la
+        // linea del modello di VP, se e' piu' in basso di +0,36
+        if (from[1] > b.cy()) dy = Math.max(ASSOCIATION_AIM_LOW * b.h, band[1] + 6);
         double k = dy / c;
         if (Math.abs(k) >= 1) return plain;
         double side = from[0] < b.cx() ? -1 : 1;
@@ -2377,11 +2655,13 @@ public final class DiagramPlanner {
         public int separatorTouches;
         /** v9.1 (P-9.1.5) - Coppie di associazioni diverse che piegano nello stesso punto (entro {@link #SHARED_BEND} px). */
         public int sharedBends;
+        /** v9.2 (P-9.1.17) - Righe di testo che escono da un ovale con il compartimento, nella disposizione di VP ({@link #textOutsideOval}). */
+        public int textOutsideOval;
         public final List<String> details = new ArrayList<>();
 
         public int total() {
             return ovalOverlaps + lineThroughOval + labelOnOval + labelOverlaps + outsideContainer + marginalOverlaps + anchorThroughShape
-                    + packageOverlaps + oversizedPackages + separatorTouches + sharedBends;
+                    + packageOverlaps + oversizedPackages + separatorTouches + sharedBends + textOutsideOval;
         }
 
         @Override
@@ -2390,7 +2670,8 @@ public final class DiagramPlanner {
                     + ", etichette sovrapposte=" + labelOverlaps + ", fuori dal contenitore=" + outsideContainer
                     + ", sovrapposizioni marginali=" + marginalOverlaps + ", ancore su forme=" + anchorThroughShape
                     + ", package sovrapposti=" + packageOverlaps + ", package sovradimensionati=" + oversizedPackages
-                    + ", associazioni sulla linea degli extension point=" + separatorTouches + ", pieghe condivise=" + sharedBends;
+                    + ", associazioni sulla linea degli extension point=" + separatorTouches + ", pieghe condivise=" + sharedBends
+                    + ", testo fuori dall'ovale=" + textOutsideOval;
         }
     }
 
@@ -2420,6 +2701,13 @@ public final class DiagramPlanner {
                     q.ovalOverlaps++;
                     q.details.add(plan.name + ": la nota '" + nb.text + "' copre " + u.ucId);
                 }
+            }
+        }
+        for (UcBox u : ovals) {
+            int out = textOutsideOval(u);
+            if (out > 0) {
+                q.textOutsideOval += out;
+                q.details.add(plan.name + ": " + out + " righe del testo di " + u.ucId + " escono dall'ovale");
             }
         }
         for (UcBox u : ovals) {
@@ -2459,14 +2747,21 @@ public final class DiagramPlanner {
                 }
             }
             List<double[]> pts = path(plan, l);                  // v8.4: l'associazione puo' avere punti intermedi
-            if (l.kind == LinkKind.ASSOCIATION && b instanceof UcBox && ((UcBox) b).compartment && pts.size() >= 2) {
-                double[] e = pts.get(pts.size() - 1);
-                double[] before = pts.get(pts.size() - 2);
-                double slope = Math.abs(e[1] - before[1]) / Math.max(1, Math.abs(e[0] - before[0]));
-                double rel = e[1] - b.cy();
-                if (slope < SEPARATOR_SLOPE && rel > -SEPARATOR_BAND_UP * b.h - 6 && rel < SEPARATOR_BAND_DOWN * b.h + 6) {
+            // v9.2 - le associazioni (linee continue, come la linea del compartimento) e le parentesi, a entrambi gli estremi: le parentesi
+            // arrivano orizzontali entro 14 px dal centro. I collegamenti dritti tratteggiati non si contano: i loro estremi li sceglie VP
+            // (P-7.5.3; Book a room, run v9.1: l'include verso Search for available rooms arriva 30 px piu' in basso del piano)
+            boolean counted = l.kind == LinkKind.ASSOCIATION || isBracket(plan, l);
+            for (int end = 0; end < 2 && pts.size() >= 2 && counted; end++) {
+                Box eb = end == 0 ? a : b;
+                if (!(eb instanceof UcBox) || !((UcBox) eb).compartment) continue;
+                double[] e = end == 0 ? pts.get(0) : pts.get(pts.size() - 1);
+                double[] next = end == 0 ? pts.get(1) : pts.get(pts.size() - 2);
+                double slope = Math.abs(e[1] - next[1]) / Math.max(1, Math.abs(e[0] - next[0]));
+                double rel = e[1] - eb.cy();
+                double[] band = separatorBand((UcBox) eb);
+                if (slope < SEPARATOR_SLOPE && rel > band[0] && rel < band[1]) {
                     q.separatorTouches++;
-                    q.details.add(plan.name + ": " + l + " arriva quasi orizzontale sulla linea degli extension point di " + ((UcBox) b).ucId);
+                    q.details.add(plan.name + ": " + l + " tocca quasi orizzontale la linea degli extension point di " + ((UcBox) eb).ucId);
                 }
             }
             for (UcBox u : ovals) {

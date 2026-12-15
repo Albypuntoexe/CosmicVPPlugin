@@ -369,8 +369,11 @@ public final class UseCaseDiagramGenerator {
     /**
      * v9.1 (P-9.1.7) - Segnala gli use case che il documento dichiara insieme come frammento incluso e come estensione di un altro use case
      * (Albergate: Reserve rooms, incluso da Book a room ed estensione di Search for available rooms; Select customer, incluso da Reserve
-     * rooms ed estensione di View customer details). L'inclusione inserisce sempre il comportamento nell'includente (OMG 18.1.3.3, p. 641),
-     * l'estensione lo inserisce sotto condizione in un altro caso base: i due ruoli descrivono flussi diversi della stessa interazione. La
+     * rooms ed estensione di View customer details). Scelta di progetto (SPECIFICA U6): un frammento non e' un processo funzionale e si esegue
+     * dentro chi lo include (C3), quindi dichiararlo anche estensione di un altro use case e' un'incoerenza del documento; OMG non vieta che
+     * uno use case sia insieme incluso ed estensione (revisione delle fonti del 2026-12-15). v9.2: tolta l'attribuzione a OMG di "include =
+     * sempre" (18.1.3.3 dice solo "executed at a single location") ed "extend = sotto condizione" (senza vincolo l'extend e' incondizionato,
+     * 18.2.2.4, p. 647). La
      * relazione si disegna comunque, perche' e' il documento a dichiararla (regola U6 A); la riga dice al lettore dove il documento e'
      * incoerente. Non e' una {@code <<Violation>>}: quella classifica i processi che violano la regola minima COSMIC, non i difetti del documento.
      */
@@ -391,7 +394,7 @@ public final class UseCaseDiagramGenerator {
         }
         if (!out.isEmpty()) {
             logSink.accept("ATTENZIONE: " + out.size() + " use case dichiarati dal documento sia come frammento incluso sia come estensione "
-                    + "(include = sempre, extend = sotto condizione; relazioni disegnate come dichiarate): " + out + ".");
+                    + "(frammento = eseguito dentro chi lo include; relazioni disegnate come dichiarate, decide l'ingegnere): " + out + ".");
         }
     }
 
@@ -573,7 +576,7 @@ public final class UseCaseDiagramGenerator {
             logSink.accept("Fine analisi: nessun diagramma da ridisegnare (i piani coincidono con quelli disegnati all'inizio).");
         }
         logAnchorMismatches();
-        for (Plan p : plans) logConnectorGeometry(p);
+        logOriginDiagnostics();
 
         int areaDiagrams = 0;
         int subsystemDiagrams = 0;
@@ -622,6 +625,9 @@ public final class UseCaseDiagramGenerator {
     // MODEL: System, package, use case
     // ------------------------------------------------------------------
 
+    /** v9.2 (P-9.1.12) - Keyword della metaclasse del subject (SPECIFICA U1). */
+    static final String SUBJECT_KEYWORD = "component";
+
     /** L'UNICO ISystem del software (il subject), alla radice del progetto: riusato per id (modello precedente), poi per nome, o creato. */
     private ISystem ensureGlobalSystem(CosmicJsonModel model) {
         if (globalSystem != null) {
@@ -646,6 +652,15 @@ public final class UseCaseDiagramGenerator {
         if (sys == null) {
             sys = IModelElementFactory.instance().createSystem();
             sys.setName(name);
+        }
+        // v9.2 (P-9.1.12, SPECIFICA U1) - keyword della metaclasse sopra il nome: "In cases where the metaclass of a subject is ambiguous, the
+        // keyword corresponding to the notation for the metaclass of Classifier (see 9.2.4) shall be shown in guillemets above the name"
+        // [OMG 18.1.4, p. 641]. L'ISystem di VP non dice quale Classifier sia; «component» come nella Figure 18.2 (p. 643). Keyword libera
+        // di VP, non uno stereotipo del Profile COSMIC; VP la scrive <<component>> (stesso limite di U8)
+        try {
+            if (!sys.hasStereotype(SUBJECT_KEYWORD)) sys.addStereotype(SUBJECT_KEYWORD);
+        } catch (RuntimeException e) {
+            logSink.accept("Subject '" + name + "': keyword <<" + SUBJECT_KEYWORD + ">> non applicata (" + e + ").");
         }
         globalSystem = sys;
         model.vpSystemId = sys.getId();
@@ -2081,48 +2096,56 @@ public final class UseCaseDiagramGenerator {
     }
 
     /**
-     * v9.1 (P-9.1.4) - Confronto finale fra i connettori reali su VP e il piano, una riga per diagramma e solo se qualcosa non torna: quanti
-     * connettori hanno un estremo a piu' di 12 px dall'estremo pianificato e quante etichette {@code <<include>>}/{@code <<extend>>} sono
-     * vuote o invisibili. Al run v9.0 cinque diagrammi (Room management, Services management, Room services management, Charge for services,
-     * Hotel stay) avevano insieme etichette mancanti ed estremi dentro gli ovali; gli altri nove nessuno dei due difetti. La riga dice al run
-     * se i due difetti vanno davvero insieme, e in quali diagrammi.
+     * v9.2 (P-9.1.16, P-7.5.1) - Elementi di un diagramma che VP tiene vicino all'origine (entro {@link #ORIGIN_ZONE} px), dove il piano non
+     * mette nulla (attori da x = 60, subject da y = 80): forme, connettori e loro etichette. Sostituisce le due diagnostiche della v9.1 (estremi
+     * dei connettori a piu' di 12 px dal piano, etichette vuote), che al run davano lo stesso valore in diagrammi sani e rotti. L'unico segno
+     * che al run v9.1 distingueva Charge for services dagli altri dodici e' l'export che parte dall'origine: qualcosa di invisibile sta
+     * nell'angolo in alto a sinistra. Ipotesi da verificare: sono le etichette, rimaste a (0, 0). Un diagramma sano deve dare una lista vuota,
+     * ma solo se letto DOPO che VP ha ricalcolato le etichette: a fine analisi le etichette possono non essere ancora calcolate (lo mostrava la
+     * diagnostica della v9.1), quindi la stessa lettura si ripete da "Valida modello vs requisiti", dopo aver aperto i diagrammi.
      */
-    private void logConnectorGeometry(Plan plan) {
-        Map<Link, IDiagramElement> connectors = planConnectors.get(plan.name);
-        if (connectors == null || connectors.isEmpty()) return;
-        int offPlan = 0, measured = 0, captionsMissing = 0, captions = 0;
-        List<String> examples = new ArrayList<>();
-        for (Map.Entry<Link, IDiagramElement> e : connectors.entrySet()) {
-            Link l = e.getKey();
-            IDiagramElement c = e.getValue();
+    public List<String> originDiagnostics() {
+        List<String> out = new ArrayList<>();
+        for (Map.Entry<String, IDiagramUIModel> d : drawnDiagrams.entrySet()) {
+            List<String> near = new ArrayList<>();
+            int captionsZero = 0, captions = 0;
             try {
-                List<double[]> planned = DiagramPlanner.path(plan, l);
-                Point[] real = c instanceof com.vp.plugin.diagram.IConnectorUIModel ? ((com.vp.plugin.diagram.IConnectorUIModel) c).getPoints() : null;
-                if (planned != null && planned.size() >= 2 && real != null && real.length >= 2) {
-                    measured++;
-                    double[] p0 = planned.get(0), p1 = planned.get(planned.size() - 1);
-                    Point r0 = real[0], r1 = real[real.length - 1];
-                    double same = Math.max(Math.hypot(r0.x - p0[0], r0.y - p0[1]), Math.hypot(r1.x - p1[0], r1.y - p1[1]));
-                    double swapped = Math.max(Math.hypot(r0.x - p1[0], r0.y - p1[1]), Math.hypot(r1.x - p0[0], r1.y - p0[1]));
-                    double off = Math.min(same, swapped);
-                    if (off > 12) {
-                        offPlan++;
-                        if (examples.size() < 2) examples.add(l.kind + " " + l.from + " -> " + l.to + ": VP (" + r0.x + "," + r0.y + ")-(" + r1.x
-                                + "," + r1.y + "), piano (" + Math.round(p0[0]) + "," + Math.round(p0[1]) + ")-(" + Math.round(p1[0]) + ","
-                                + Math.round(p1[1]) + ")");
+                for (IDiagramElement e : d.getValue().toDiagramElementArray()) {
+                    String what = e.getModelElement() == null ? e.getClass().getSimpleName() : e.getModelElement().getModelType() + " '"
+                            + e.getModelElement().getName() + "'";
+                    if (e.getX() < ORIGIN_ZONE && e.getY() < ORIGIN_ZONE) near.add(what + " a (" + e.getX() + "," + e.getY() + ")");
+                    ICaptionUIModel cap = e.getCaptionUIModel();
+                    if (cap != null && e instanceof com.vp.plugin.diagram.IConnectorUIModel) {
+                        captions++;
+                        if (cap.getWidth() <= 0 || cap.getHeight() <= 0) captionsZero++;
+                        if (cap.getX() < ORIGIN_ZONE && cap.getY() < ORIGIN_ZONE) {
+                            near.add("etichetta di " + what + " a (" + cap.getX() + "," + cap.getY() + ", " + cap.getWidth() + "x" + cap.getHeight() + ")");
+                        }
                     }
                 }
-                if (l.kind == LinkKind.INCLUDE || l.kind == LinkKind.EXTEND) {
-                    captions++;
-                    ICaptionUIModel cap = c.getCaptionUIModel();
-                    if (cap == null || !cap.isVisible() || cap.getWidth() <= 0) captionsMissing++;
-                }
-            } catch (RuntimeException ignored) { /* connettore eliminato */ }
+            } catch (RuntimeException ex) {
+                out.add(d.getKey() + ": diagramma non leggibile (" + ex + ")");
+                continue;
+            }
+            if (!near.isEmpty() || captionsZero > 0) {
+                out.add(d.getKey() + ": " + near.size() + " elementi vicino all'origine" + (near.isEmpty() ? "" : " " + near.subList(0, Math.min(3, near.size())))
+                        + ", " + captionsZero + "/" + captions + " etichette di connettore di dimensione nulla");
+            }
         }
-        if (offPlan > 0 || captionsMissing > 0) {
-            logSink.accept("Connettori [" + plan.name + "] su VP: " + offPlan + "/" + measured + " con un estremo a piu' di 12 px dal piano, "
-                    + captionsMissing + "/" + captions + " etichette <<include>>/<<extend>> vuote" + (examples.isEmpty() ? "" : "; es. " + examples) + ".");
+        return out;
+    }
+
+    /** v9.2 (P-9.1.16) - Lato del quadrato attorno all'origine in cui il piano non mette nulla (px). */
+    static final int ORIGIN_ZONE = 30;
+
+    /** v9.2 (P-9.1.16) - La diagnostica dell'origine nel log di fine analisi (vedi {@link #originDiagnostics}). */
+    private void logOriginDiagnostics() {
+        List<String> lines = originDiagnostics();
+        if (lines.isEmpty()) {
+            logSink.accept("Diagnostica dell'origine (P-7.5.1): nessun elemento vicino all'origine e nessuna etichetta vuota nei diagrammi disegnati.");
+            return;
         }
+        for (String l : lines) logSink.accept("Diagnostica dell'origine (P-7.5.1) [fine analisi, etichette forse non ancora ricalcolate] " + l + ".");
     }
 
     /** v8.0 (P-7.5.1) - Ripete la richiesta differita di ricalcolo su tutte le etichette del run. */
