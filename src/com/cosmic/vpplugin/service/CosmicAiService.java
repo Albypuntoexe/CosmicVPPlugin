@@ -723,13 +723,13 @@ public final class CosmicAiService {
      * v6.2 - Versione del plugin e riepilogo dei comportamenti attesi, scritti nel log di ogni Analizza / Rimisura e nel
      * messaggio di caricamento: e' l'unico modo di sapere QUALE jar sta girando su VP (se manca, e' una build precedente).
      */
-    public static final String PLUGIN_VERSION = "9.2";
+    public static final String PLUGIN_VERSION = "9.3";
     /**
      * Una riga sulle novita' di QUESTA versione (dalla v8.1 niente storico nel log, P-8.0.4). Lo storico delle versioni e' nel DIARIO_TESI.
      */
-    public static final String BUILD_FEATURES = "novita': ovali con il compartimento \"extension points\" dimensionati sulla "
-            + "disposizione del testo di VP (righe dentro l'ovale), keyword <<component>> sul subject, attori nell'ordine con meno incroci, "
-            + "validazione con frammenti a parte, difetti del documento e diagnostica dell'origine dei diagrammi";
+    public static final String BUILD_FEATURES = "novita': a fine analisi ogni diagramma si chiude e si riapre con forme e connettori "
+            + "riportati al piano e le etichette <<include>>/<<extend>> richieste di nuovo (niente piu' salva e riapri il progetto), connettori "
+            + "dritti passati a VP con un punto intermedio (VP non li raddrizza), diagnostica delle sole etichette <<include>>/<<extend>>";
 
     /** v6.2 - "Spazi" esotici che l'LLM copia dal .docx: NBSP, U+202F (stretto), spazi larghi, ideografico. */
     private static final java.util.regex.Pattern EXOTIC_SPACES = java.util.regex.Pattern.compile(
@@ -1224,7 +1224,7 @@ public final class CosmicAiService {
         // v9.2 (P-9.1.16) - diagnostica grafica letta adesso, dopo che l'utente ha aperto i diagrammi (informativa)
         if (activeGenerator != null) {
             try {
-                section(sb, "Diagnostica grafica: elementi vicino all'origine dei diagrammi (P-7.5.1; vuota = diagrammi sani)",
+                section(sb, "Diagnostica grafica: etichette «include»/«extend» non calcolate da VP (P-7.5.1; vuota = etichette presenti)",
                         activeGenerator.originDiagnostics());
             } catch (RuntimeException e) {
                 sb.append("\nDiagnostica grafica non disponibile: ").append(e).append("\n");

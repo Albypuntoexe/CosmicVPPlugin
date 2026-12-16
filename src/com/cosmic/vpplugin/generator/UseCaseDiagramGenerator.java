@@ -54,6 +54,7 @@ import java.util.Collection;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -183,6 +184,11 @@ public final class UseCaseDiagramGenerator {
     private final Map<String, List<IDiagramElement>> captionConnectors = new LinkedHashMap<>();
     /** v9.1 (P-9.1.4) - Per ogni diagramma disegnato: collegamento del piano -&gt; connettore su VP, per il confronto finale con il piano. */
     private final Map<String, Map<Link, IDiagramElement>> planConnectors = new LinkedHashMap<>();
+    /** v9.3 (P-9.2.2) - Per ogni diagramma disegnato: il piano e le forme (chiave del piano -&gt; vista), per la sistemazione finale. */
+    private final Map<String, Plan> drawnPlans = new LinkedHashMap<>();
+    private final Map<String, Map<String, IDiagramElement>> planViews = new LinkedHashMap<>();
+    /** v9.3 (P-9.2.5) - I punti passati a VP per ogni connettore (gia' nel verso del connettore), per la sistemazione finale. */
+    private final Map<IDiagramElement, Point[]> passedPoints = new IdentityHashMap<>();
     /** v8.1 (P-7.5.3) - Ancore create nel run: {nome del diagramma, connettore, segmento pianificato}. */
     private final List<Object[]> anchorConnectors = new ArrayList<>();
     /** v8.0 - Richieste di etichetta del diagramma in costruzione: eseguite dopo le ancore delle note. */
@@ -248,6 +254,9 @@ public final class UseCaseDiagramGenerator {
         captionDiagnostics = 0;
         captionConnectors.clear();
         planConnectors.clear();
+        drawnPlans.clear();
+        planViews.clear();
+        passedPoints.clear();
         pendingCaptions.clear();
         anchorConnectors.clear();
         pendingPlans.clear();
@@ -575,6 +584,7 @@ public final class UseCaseDiagramGenerator {
         } else {
             logSink.accept("Fine analisi: nessun diagramma da ridisegnare (i piani coincidono con quelli disegnati all'inizio).");
         }
+        finalizeDiagrams(structure);
         logAnchorMismatches();
         logOriginDiagnostics();
 
@@ -1410,6 +1420,8 @@ public final class UseCaseDiagramGenerator {
     private IDiagramElement materialize(Plan plan, IDiagramUIModel diagram,
                                         Map<String, IDiagramElement> masterUseCaseViews, Map<String, IDiagramElement> masterPackageViews) {
         Map<String, IDiagramElement> views = new HashMap<>();
+        drawnPlans.put(plan.name, plan);
+        planViews.put(plan.name, views);
         if (plan.kind == DiagramPlanner.Kind.OVERVIEW) {
             materializeOverview(plan, diagram, views, masterPackageViews);
             return null;
@@ -1755,13 +1767,26 @@ public final class UseCaseDiagramGenerator {
     private IDiagramElement connect(IDiagramUIModel diagram, IModelElement rel, IDiagramElement from, IDiagramElement to, List<double[]> pts) {
         Point[] points = null;
         if (pts != null && pts.size() >= 2) {
-            points = new Point[pts.size()];
-            for (int i = 0; i < pts.size(); i++) points[i] = new Point((int) Math.round(pts.get(i)[0]), (int) Math.round(pts.get(i)[1]));
+            // v9.3 (P-7.5.3, P-9.0.14, P-8.4.3) - un connettore DRITTO si passa con un punto intermedio sulla retta (al centro). Verificato sugli
+            // screenshot del run v9.2: VP rispetta al pixel i connettori con punti intermedi (System configuration, associazione piegata verso
+            // Search for Seasons configuration: attore, piega ed estremo identici al piano) e altera quelli a due punti (associazione verso
+            // View season configuration details resa orizzontale; Reservation Management, Operator -> List customer's reservations portata
+            // sull'estremo della linea del compartimento; Hotel stay, extend da Calculate total bill fatto partire dal fondo dell'ovale e
+            // passato sopra una nota). Il punto e' collineare: il disegno e il punto medio (etichetta, ancora della nota) non cambiano.
+            List<double[]> p2 = pts;
+            if (pts.size() == 2) {
+                p2 = new ArrayList<>(pts);
+                p2.add(1, new double[]{(pts.get(0)[0] + pts.get(1)[0]) / 2, (pts.get(0)[1] + pts.get(1)[1]) / 2});
+            }
+            points = new Point[p2.size()];
+            for (int i = 0; i < p2.size(); i++) points[i] = new Point((int) Math.round(p2.get(i)[0]), (int) Math.round(p2.get(i)[1]));
         }
         try {
             IDiagramElement c = diagramManager.createConnector(diagram, rel, from, to, points);
             if (c == null && points != null) {
                 c = diagramManager.createConnector(diagram, rel, from, to, null);
+            } else if (c != null && points != null) {
+                passedPoints.put(c, points);              // v9.3 (P-9.2.5): per la sistemazione finale
             }
             return c;
         } catch (RuntimeException e) {
@@ -2109,13 +2134,18 @@ public final class UseCaseDiagramGenerator {
         for (Map.Entry<String, IDiagramUIModel> d : drawnDiagrams.entrySet()) {
             List<String> near = new ArrayList<>();
             int captionsZero = 0, captions = 0;
+            // v9.3 - solo le etichette che si vedono: «include»/«extend». Le associazioni hanno una caption vuota, sempre 0x0, che alla
+            // validazione del run v9.2 mescolava i conteggi (Services management 4/7 = le 4 associazioni, con le 3 etichette calcolate)
+            Set<IDiagramElement> labelled = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+            List<IDiagramElement> cc = captionConnectors.get(d.getKey());
+            if (cc != null) labelled.addAll(cc);
             try {
                 for (IDiagramElement e : d.getValue().toDiagramElementArray()) {
                     String what = e.getModelElement() == null ? e.getClass().getSimpleName() : e.getModelElement().getModelType() + " '"
                             + e.getModelElement().getName() + "'";
                     if (e.getX() < ORIGIN_ZONE && e.getY() < ORIGIN_ZONE) near.add(what + " a (" + e.getX() + "," + e.getY() + ")");
                     ICaptionUIModel cap = e.getCaptionUIModel();
-                    if (cap != null && e instanceof com.vp.plugin.diagram.IConnectorUIModel) {
+                    if (cap != null && e instanceof com.vp.plugin.diagram.IConnectorUIModel && labelled.contains(e)) {
                         captions++;
                         if (cap.getWidth() <= 0 || cap.getHeight() <= 0) captionsZero++;
                         if (cap.getX() < ORIGIN_ZONE && cap.getY() < ORIGIN_ZONE) {
@@ -2129,7 +2159,7 @@ public final class UseCaseDiagramGenerator {
             }
             if (!near.isEmpty() || captionsZero > 0) {
                 out.add(d.getKey() + ": " + near.size() + " elementi vicino all'origine" + (near.isEmpty() ? "" : " " + near.subList(0, Math.min(3, near.size())))
-                        + ", " + captionsZero + "/" + captions + " etichette di connettore di dimensione nulla");
+                        + ", " + captionsZero + "/" + captions + " etichette «include»/«extend» di dimensione nulla");
             }
         }
         return out;
@@ -2137,6 +2167,125 @@ public final class UseCaseDiagramGenerator {
 
     /** v9.2 (P-9.1.16) - Lato del quadrato attorno all'origine in cui il piano non mette nulla (px). */
     static final int ORIGIN_ZONE = 30;
+
+    /**
+     * v9.3 (P-7.5.1, P-9.2.5, P-9.2.2) - Ultima operazione dell'analisi, a misura conclusa: l'equivalente, dentro la sessione, di "salva e
+     * riapri il progetto". Prova dell'utente al run v9.2: nei tre diagrammi senza etichette (Room management, Room services management,
+     * Charge for services) aprirli in VP non bastava, mentre salvando e riaprendo il progetto le etichette comparivano in tutti e tre: la
+     * richiesta di ricalcolo ({@code setRequestResetCaption}) e' una proprieta' persistente che VP esegue quando costruisce la vista dal
+     * modello. Negli stessi diagrammi gli estremi dei connettori erano dentro gli ovali anche dopo la riapertura (punti salvati cosi'), e in
+     * Room management gli ovali erano piu' bassi del piano. Per ogni use case diagram, a vista CHIUSA:
+     * <ol>
+     *   <li>ovali e attori tornano ai bordi del piano, se VP li ha cambiati (oltre 2 px);</li>
+     *   <li>ogni connettore torna ai punti passati alla creazione, se VP li ha cambiati (oltre 2 px);</li>
+     *   <li>si ripete la richiesta di etichetta sui connettori «include»/«extend»;</li>
+     *   <li>il diagramma si riapre: VP ne costruisce una vista nuova dal modello, come al caricamento del progetto.</li>
+     * </ol>
+     * Ipotesi da verificare al run (non verificata): chiudere e riaprire il diagramma produce la stessa vista nuova del caricamento del
+     * progetto. La riga di log di ogni diagramma riporta gli scarti trovati PRIMA della correzione: e' la diagnostica che distingue (valore
+     * atteso: scarti dei connettori fino a ~30 px nei diagrammi sani, P-7.5.3; 47-79 px nei tre diagrammi rotti del run v9.2).
+     */
+    private void finalizeDiagrams(Structure structure) {
+        int diagrams = 0;
+        int shapesFixed = 0;
+        int connectorsFixed = 0;
+        List<String> deviations = new ArrayList<>();
+        for (Map.Entry<String, IDiagramUIModel> d : drawnDiagrams.entrySet()) {
+            Plan plan = drawnPlans.get(d.getKey());
+            Map<String, IDiagramElement> views = planViews.get(d.getKey());
+            if (plan == null || views == null || plan.kind == DiagramPlanner.Kind.OVERVIEW) continue;
+            IDiagramUIModel diagram = d.getValue();
+            quietly(diagram::closeDiagram);
+            int shapes = 0;
+            int maxShape = 0;
+            List<Box> boxes = new ArrayList<>();
+            List<IDiagramElement> shapeViews = new ArrayList<>();
+            for (UcBox ub : plan.useCases) {
+                boxes.add(ub);
+                shapeViews.add(views.get("uc:" + ub.ucId));
+            }
+            for (ActorBox ab : plan.actors) {
+                boxes.add(ab);
+                shapeViews.add(views.get("actor:" + ab.key));
+            }
+            for (int i = 0; i < boxes.size(); i++) {
+                IDiagramElement v = shapeViews.get(i);
+                Box b = boxes.get(i);
+                if (!(v instanceof IShapeUIModel)) continue;
+                try {
+                    int dev = Math.max(Math.max(Math.abs(v.getX() - b.x), Math.abs(v.getY() - b.y)),
+                            Math.max(Math.abs(v.getWidth() - b.w), Math.abs(v.getHeight() - b.h)));
+                    maxShape = Math.max(maxShape, dev);
+                    if (dev > 2) {
+                        place(v, b);
+                        shapes++;
+                    }
+                } catch (RuntimeException ignored) { /* forma rimossa */ }
+            }
+            int conns = 0;
+            int maxPoint = 0;
+            Map<Link, IDiagramElement> connectors = planConnectors.get(d.getKey());
+            if (connectors != null) {
+                for (IDiagramElement c : connectors.values()) {
+                    Point[] want = passedPoints.get(c);
+                    if (want == null || !(c instanceof com.vp.plugin.diagram.IConnectorUIModel)) continue;
+                    com.vp.plugin.diagram.IConnectorUIModel cm = (com.vp.plugin.diagram.IConnectorUIModel) c;
+                    try {
+                        int dev = pointsDeviation(cm.getPoints(), want);
+                        maxPoint = Math.max(maxPoint, dev);
+                        if (dev > 2) {
+                            cm.clearPoints();
+                            for (Point p : want) cm.addPoint(new Point(p));
+                            conns++;
+                        }
+                    } catch (RuntimeException ignored) { /* connettore rimosso */ }
+                }
+            }
+            List<IDiagramElement> withCaption = captionConnectors.get(d.getKey());
+            if (withCaption != null) {
+                for (IDiagramElement c : withCaption) {
+                    try {
+                        c.setRequestResetCaptionSize(true);
+                        c.setRequestResetCaption(true);
+                    } catch (RuntimeException ignored) { /* connettore rimosso */ }
+                }
+            }
+            try {
+                diagramManager.openDiagram(diagram);
+            } catch (RuntimeException e) {
+                logSink.accept("Sistemazione finale [" + d.getKey() + "]: diagramma non riaperto (" + e + ").");
+            }
+            diagrams++;
+            shapesFixed += shapes;
+            connectorsFixed += conns;
+            deviations.add(d.getKey() + " " + maxPoint + "/" + maxShape);
+            if (shapes > 0 || conns > 0) {
+                logSink.accept("Sistemazione finale [" + d.getKey() + "]: " + shapes + " forme riportate al piano (scarto massimo " + maxShape
+                        + " px), " + conns + " connettori riportati ai punti del piano (scarto massimo " + maxPoint + " px).");
+            }
+        }
+        if (shapesFixed > 0) settleOwnership(structure);          // un ovale rimesso al suo posto non deve cambiare proprietario
+        if (firstDiagram != null) {
+            try {
+                diagramManager.openDiagram(firstDiagram);
+            } catch (RuntimeException ignored) { }
+        }
+        logSink.accept("Sistemazione finale: " + diagrams + " diagrammi chiusi e riaperti, " + shapesFixed + " forme e " + connectorsFixed
+                + " connettori riportati al piano, etichette richieste di nuovo. Scarto massimo connettori/forme in px per diagramma: " + deviations
+                + ".");
+    }
+
+    /** v9.3 - Scarto massimo (px) fra i punti di un connettore su VP e quelli passati; numero di punti diverso = scarto massimo dei punti comuni + 1000. */
+    static int pointsDeviation(Point[] got, Point[] want) {
+        if (got == null || want == null) return 0;
+        int dev = 0;
+        int n = Math.min(got.length, want.length);
+        for (int i = 0; i < n; i++) {
+            if (got[i] == null || want[i] == null) continue;
+            dev = Math.max(dev, Math.max(Math.abs(got[i].x - want[i].x), Math.abs(got[i].y - want[i].y)));
+        }
+        return got.length == want.length ? dev : dev + 1000;
+    }
 
     /** v9.2 (P-9.1.16) - La diagnostica dell'origine nel log di fine analisi (vedi {@link #originDiagnostics}). */
     private void logOriginDiagnostics() {
