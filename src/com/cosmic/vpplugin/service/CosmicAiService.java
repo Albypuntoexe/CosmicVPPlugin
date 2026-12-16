@@ -723,13 +723,14 @@ public final class CosmicAiService {
      * v6.2 - Versione del plugin e riepilogo dei comportamenti attesi, scritti nel log di ogni Analizza / Rimisura e nel
      * messaggio di caricamento: e' l'unico modo di sapere QUALE jar sta girando su VP (se manca, e' una build precedente).
      */
-    public static final String PLUGIN_VERSION = "9.3";
+    public static final String PLUGIN_VERSION = "9.4";
     /**
      * Una riga sulle novita' di QUESTA versione (dalla v8.1 niente storico nel log, P-8.0.4). Lo storico delle versioni e' nel DIARIO_TESI.
      */
-    public static final String BUILD_FEATURES = "novita': a fine analisi ogni diagramma si chiude e si riapre con forme e connettori "
-            + "riportati al piano e le etichette <<include>>/<<extend>> richieste di nuovo (niente piu' salva e riapri il progetto), connettori "
-            + "dritti passati a VP con un punto intermedio (VP non li raddrizza), diagnostica delle sole etichette <<include>>/<<extend>>";
+    public static final String BUILD_FEATURES = "novita': etichette <<include>>/<<extend>> calcolate subito da VP (resetCaption, come i "
+            + "nomi di attori e subject) invece della richiesta differita; nessun diagramma chiuso o riaperto; connettori dritti di nuovo a due "
+            + "punti; a fine analisi forme e connettori riportati al piano e etichette ricalcolate, con il conteggio nel log; linea dei "
+            + "connettori attraverso le etichette (trasparenti); diagnostica dei pin dei connettori su tre diagrammi campione";
 
     /** v6.2 - "Spazi" esotici che l'LLM copia dal .docx: NBSP, U+202F (stretto), spazi larghi, ideografico. */
     private static final java.util.regex.Pattern EXOTIC_SPACES = java.util.regex.Pattern.compile(
