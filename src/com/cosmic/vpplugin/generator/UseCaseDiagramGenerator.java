@@ -2255,7 +2255,7 @@ public final class UseCaseDiagramGenerator {
      * pixel in tutti i diagrammi, senza distinguere nulla).
      */
     private void finalizeDiagrams(Structure structure) {
-        logPinDiagnostics();
+        logPinDiagnostics("prima della sistemazione finale");
         int diagrams = 0;
         int shapesFixed = 0;
         int connectorsFixed = 0;
@@ -2325,14 +2325,93 @@ public final class UseCaseDiagramGenerator {
             }
         }
         if (shapesFixed > 0) settleOwnership(structure);          // un ovale rimesso al suo posto non deve cambiare proprietario
+        if (USE_PINS) pinAll();
         logSink.accept("Sistemazione finale (diagrammi aperti, nessuna chiusura): " + diagrams + " diagrammi, " + shapesFixed + " forme e "
                 + connectorsFixed + " connettori riportati al piano, " + countChanged + " connettori con un numero di punti diverso da quello"
                 + " passato. Scarto massimo connettori/forme in px per diagramma: " + deviations + ".");
         recomputeCaptions("fine analisi");
     }
 
+    /**
+     * v10.1.3 (P-7.5.3, P-9.3.2, P-8.4.3) - Pin degli estremi. Con i pin di tipo "nessuno" (tutti, nei run v9.4-v10.1.2) VP ricalcola gli
+     * estremi con una regola propria: per un attore usa il riquadro di figura ED etichetta, e un'associazione che scende ripida parte
+     * dall'angolo sotto l'etichetta, staccata dalla figura (log v10.1.2, Room management: "relativo (1.480, 1.200)" della forma dell'attore;
+     * Services management); in Hotel stay l'extend Calculate total bill -> View reservation details parte dal fondo dell'ovale invece che dal
+     * lato del piano e barra una nota. Qui ogni connettore riceve pin di tipo ratio sui due estremi del piano. Il significato del ratio non e'
+     * documentato (Javadoc di IConnectorUIModel senza descrizioni; guida utente, "Pinning connector ends": un pin permanente resta anche se le
+     * forme si spostano): si usa la posizione relativa nella forma, da 0 a 1 dall'angolo in alto a sinistra, la stessa della diagnostica. Se
+     * subito dopo VP riporta un estremo a piu' di {@link #PIN_TOLERANCE} px dal piano, il connettore torna a pin "nessuno" con i punti del
+     * piano, come prima della v10.1.3: il pin non peggiora mai il disegno che VP accetta. Da verificare al run (diagnostica dopo i pin).
+     */
+    static final boolean USE_PINS = true;
+    static final int PIN_TOLERANCE = 6;
+
+    private void pinAll() {
+        int pinned = 0, reverted = 0, failed = 0;
+        List<String> revertedSamples = new ArrayList<>();
+        for (Map.Entry<String, Map<Link, IDiagramElement>> d : planConnectors.entrySet()) {
+            Plan plan = drawnPlans.get(d.getKey());
+            if (plan == null || plan.kind == DiagramPlanner.Kind.OVERVIEW) continue;
+            for (Map.Entry<Link, IDiagramElement> e : d.getValue().entrySet()) {
+                IDiagramElement c = e.getValue();
+                Point[] want = passedPoints.get(c);
+                if (want == null || want.length < 2 || !(c instanceof com.vp.plugin.diagram.IConnectorUIModel)) continue;
+                com.vp.plugin.diagram.IConnectorUIModel cm = (com.vp.plugin.diagram.IConnectorUIModel) c;
+                try {
+                    java.awt.geom.Point2D rf = pinRatio(cm.getFromShape(), want[0]);
+                    java.awt.geom.Point2D rt = pinRatio(cm.getToShape(), want[want.length - 1]);
+                    if (rf == null || rt == null) {
+                        failed++;
+                        continue;
+                    }
+                    cm.setFromPinType(com.vp.plugin.diagram.IConnectorUIModel.PINTYPE_RATIO);
+                    cm.setFromPinRatio(rf);
+                    cm.setToPinType(com.vp.plugin.diagram.IConnectorUIModel.PINTYPE_RATIO);
+                    cm.setToPinRatio(rt);
+                    Point[] got = cm.getPoints();
+                    int dev = got == null || got.length < 2 ? Integer.MAX_VALUE
+                            : Math.max(endDeviation(got[0], want[0]), endDeviation(got[got.length - 1], want[want.length - 1]));
+                    if (dev > PIN_TOLERANCE) {
+                        cm.setFromPinType(com.vp.plugin.diagram.IConnectorUIModel.PINTYPE_NONE);
+                        cm.setToPinType(com.vp.plugin.diagram.IConnectorUIModel.PINTYPE_NONE);
+                        cm.clearPoints();
+                        for (Point p : want) cm.addPoint(new Point(p));
+                        reverted++;
+                        if (revertedSamples.size() < 5) revertedSamples.add(d.getKey() + ": " + e.getKey() + " (" + (dev == Integer.MAX_VALUE ? "nessun punto" : dev + " px") + ")");
+                    } else {
+                        pinned++;
+                    }
+                } catch (RuntimeException ex) {
+                    failed++;
+                }
+            }
+        }
+        logSink.accept("Pin degli estremi (P-7.5.3): " + pinned + " connettori con pin di tipo ratio, " + reverted + " riportati a pin \"nessuno\" perche' "
+                + "VP spostava un estremo di oltre " + PIN_TOLERANCE + " px dal piano" + (revertedSamples.isEmpty() ? "" : " " + revertedSamples) + ", "
+                + failed + " non impostati.");
+        logPinDiagnostics("dopo i pin");
+    }
+
+    /** Posizione relativa di un punto nella forma (0..1 dall'angolo in alto a sinistra), limitata alla forma; null se la forma non c'e'. */
+    static java.awt.geom.Point2D pinRatio(IShapeUIModel shape, Point p) {
+        if (shape == null || p == null || shape.getWidth() <= 0 || shape.getHeight() <= 0) return null;
+        return pinRatio(shape.getX(), shape.getY(), shape.getWidth(), shape.getHeight(), p);
+    }
+
+    static java.awt.geom.Point2D pinRatio(int x, int y, int w, int h, Point p) {
+        double rx = Math.max(0, Math.min(1, (p.x - x) / (double) w));
+        double ry = Math.max(0, Math.min(1, (p.y - y) / (double) h));
+        return new java.awt.geom.Point2D.Double(rx, ry);
+    }
+
+    private static int endDeviation(Point a, Point b) {
+        if (a == null || b == null) return Integer.MAX_VALUE;
+        return Math.max(Math.abs(a.x - b.x), Math.abs(a.y - b.y));
+    }
+
     /** v9.4 (P-7.5.3) - Diagrammi campione della diagnostica dei pin: un diagramma senza note, quello di P-9.0.14, quello di P-8.4.3. */
-    static final List<String> PIN_SAMPLE_DIAGRAMS = java.util.Arrays.asList("Room management", "Reservation Management", "Hotel stay");
+    static final List<String> PIN_SAMPLE_DIAGRAMS = java.util.Arrays.asList("Room management", "Reservation Management", "Hotel stay",
+            "Services management", "Customers management");
 
     /**
      * v9.4 (P-7.5.3, P-9.0.14, P-8.4.3, P-9.3.2) - SOLA LETTURA, prima che la sistemazione finale tocchi i punti: per ogni connettore dei
@@ -2343,7 +2422,7 @@ public final class UseCaseDiagramGenerator {
      * pin di tipo ratio fissa l'estremo in un punto della forma: e' la premessa per far rispettare a VP gli estremi del piano (VP oggi li
      * ricalcola, P-7.5.3). Nessuna modifica: la scelta si fa dopo il run, sui valori.
      */
-    private void logPinDiagnostics() {
+    private void logPinDiagnostics(String stage) {
         int lines = 0;
         for (String name : PIN_SAMPLE_DIAGRAMS) {
             Map<Link, IDiagramElement> connectors = planConnectors.get(name);
@@ -2355,7 +2434,7 @@ public final class UseCaseDiagramGenerator {
                     Point[] pts = c.getPoints();
                     Point first = pts == null || pts.length == 0 ? null : pts[0];
                     Point last = pts == null || pts.length == 0 ? null : pts[pts.length - 1];
-                    logSink.accept("Diagnostica pin [" + name + "] " + e.getKey().kind + " " + e.getKey().from + " -> " + e.getKey().to + " ("
+                    logSink.accept("Diagnostica pin, " + stage + " [" + name + "] " + e.getKey().kind + " " + e.getKey().from + " -> " + e.getKey().to + " ("
                             + (pts == null ? 0 : pts.length) + " punti): DA " + pinEnd(c.getFromPinType(), c.getFromPinRatio(), c.isUseFromShapeCenter(),
                             c.getFromShapeXDiff(), c.getFromShapeYDiff(), first, c.getFromShape()) + "; A " + pinEnd(c.getToPinType(), c.getToPinRatio(),
                             c.isUseToShapeCenter(), c.getToShapeXDiff(), c.getToShapeYDiff(), last, c.getToShape()) + ".");
@@ -2365,7 +2444,7 @@ public final class UseCaseDiagramGenerator {
                 }
             }
         }
-        if (lines > 0) logSink.accept("Diagnostica pin: " + lines + " connettori letti (PINTYPE_NONE = 1, PINTYPE_RATIO = 2), prima della sistemazione finale.");
+        if (lines > 0) logSink.accept("Diagnostica pin: " + lines + " connettori letti (PINTYPE_NONE = 1, PINTYPE_RATIO = 2), " + stage + ".");
     }
 
     /** v9.4 - Un estremo nella diagnostica dei pin: tipo, ratio, centro, diff, punto reale, forma e posizione relativa del punto nella forma. */

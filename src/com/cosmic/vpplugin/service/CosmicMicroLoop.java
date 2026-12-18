@@ -102,9 +102,12 @@ public final class CosmicMicroLoop {
             return label == null || !ALT_LABEL.matcher(label.trim()).matches();
         }
 
-        /** v7.0 - true se la frase e' un "Include UC-..." (use case incluso: si misura per conto suo, qui nessun data movement). */
+        /**
+         * v7.0 - true se la frase e' un "Include UC-..." (use case incluso: si misura per conto suo, qui nessun data movement). v10.1.2
+         * (P-10.1.12): anche una riga di richiamo di un'estensione ("Extend [id] (...)"), che non ha movimenti propri.
+         */
         public boolean isInclude() {
-            return com.cosmic.vpplugin.document.UseCaseChunk.includeTargetOf(text) != null;
+            return com.cosmic.vpplugin.document.UseCaseChunk.callTargetOf(text) != null;
         }
     }
 
@@ -207,6 +210,14 @@ public final class CosmicMicroLoop {
         knownCells.addAll(knownActorCells);
         original = parseSentences(originalText, knownCells);
         List<Sentence> sentences = parseSentences(splitText, knownCells);
+        if (!sentences.isEmpty() && !original.isEmpty() && splitText != originalText && !sharesWords(sentences, original)) {
+            // v10.1.2 (P-10.1.11): una risposta dello Split che non ha nessuna parola significativa del testo ricevuto non ne e' una divisione
+            // (un rifiuto, "I'm sorry, but I can't complete that request."): si misurano le righe originali
+            observer.onLog("Split non affidabile (nessuna parola in comune con lo scenario ricevuto: \"" + abbreviate(splitText, 60)
+                    + "\"): uso le righe originali.");
+            result.splitFallback = true;
+            sentences = original;
+        }
         if (sentences.isEmpty() || sentences.size() < original.size()) {
             if (!original.isEmpty()) {
                 result.splitFallback = true;
@@ -379,6 +390,13 @@ public final class CosmicMicroLoop {
 
     private static Hint hintFor(List<StepAnalyzer.Row> rows, int index) {
         StepAnalyzer.Row r = rows.get(index);
+        String recipient = StepAnalyzer.systemSendsTo(r.actor(), r.text());
+        if (recipient != null) {
+            // v10.1.2 (P-10.1.13): la frase del sistema arrivava senza suggerimento (la colonna attore non e' "System") e l'LLM dava Entry o Exit da
+            // un run all'altro; [Prompt] misura questa forma come Exit verso l'attore della colonna
+            return new Hint(null, SystemKind.NONE, "the system sends a request or data to " + recipient + ", the functional user named in the actor "
+                    + "column of this step: Exit (X), functional user = " + recipient + ".");
+        }
         if (StepAnalyzer.isSystemStep(r.actor(), r.text())) {
             if (StepAnalyzer.isBlankForm(r.text())) {
                 return new Hint(null, SystemKind.BLANK_FORM,
@@ -1114,7 +1132,7 @@ public final class CosmicMicroLoop {
                 @Override public String actor() { return implicit ? "System" : null; }
                 @Override public String text() { return text; }
                 @Override public boolean main() { return true; }
-                @Override public boolean include() { return com.cosmic.vpplugin.document.UseCaseChunk.includeTargetOf(text) != null; }
+                @Override public boolean include() { return com.cosmic.vpplugin.document.UseCaseChunk.callTargetOf(text) != null; }
             });
         }
         for (int i = 0; i < subs.size(); i++) {
@@ -1373,11 +1391,11 @@ public final class CosmicMicroLoop {
         boolean changed = false;
         for (int oi = 0; oi < original.size(); oi++) {
             Sentence inc = original.get(oi);
-            String target = com.cosmic.vpplugin.document.UseCaseChunk.includeTargetOf(inc.text);
+            String target = com.cosmic.vpplugin.document.UseCaseChunk.callTargetOf(inc.text);
             if (target == null) continue;
             boolean present = false;
             for (Sentence x : out) {
-                String t = com.cosmic.vpplugin.document.UseCaseChunk.includeTargetOf(x.text);
+                String t = com.cosmic.vpplugin.document.UseCaseChunk.callTargetOf(x.text);
                 if (t != null && ScenarioExpander.normalizeId(t).equals(ScenarioExpander.normalizeId(target))) present = true;
             }
             if (present) continue;
@@ -1421,6 +1439,14 @@ public final class CosmicMicroLoop {
         int i = 1;
         for (Sentence x : out) renumbered.add(new Sentence(i++, x.text, x.actorHint, x.section, x.label));
         return renumbered;
+    }
+
+    /** true se almeno una parola significativa delle frasi dello Split compare nelle righe originali (P-10.1.11). */
+    private static boolean sharesWords(List<Sentence> split, List<Sentence> original) {
+        java.util.Set<String> o = new java.util.HashSet<>();
+        for (Sentence s : original) o.addAll(words(s.text));
+        for (Sentence s : split) for (String w : words(s.text)) if (o.contains(w)) return true;
+        return false;
     }
 
     /** Soglia di somiglianza fra una riga di include e la sua riscrittura nello Split. */

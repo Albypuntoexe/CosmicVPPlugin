@@ -364,6 +364,8 @@ public final class UseCaseMeasurer {
             // 2) i punti di include scritti dentro una frase diventano righe di include (vi si inseriranno i movimenti dell'incluso)
             o.notes.addAll(ScenarioExpander.rewriteExecuteReferences(exp));
             o.notes.addAll(ScenarioExpander.rewriteIncludedReferences(exp, includedNormalizedIds(chunk)));
+            // v10.1.2 (P-10.1.12): le righe che avviano un'estensione di questo use case (ne scrivono l'id o il nome esatto) sono richiami
+            o.notes.addAll(ScenarioExpander.rewriteExtensionCalls(exp, extensionsOf(id)));
             o.expanded = exp;
 
             // 3) classificazione strutturale
@@ -431,6 +433,16 @@ public final class UseCaseMeasurer {
         } finally {
             visiting.remove(id);
         }
+    }
+
+    /** v10.1.2 (P-10.1.12): {id, nome} degli use case che estendono {@code id} (relazioni extend della struttura). */
+    private List<String[]> extensionsOf(String id) {
+        List<String[]> out = new ArrayList<>();
+        for (String[] ext : extendersOf.getOrDefault(id, Collections.<String[]>emptyList())) {
+            UseCaseChunk ec = byId.get(ext[0]);
+            if (ec != null) out.add(new String[]{ec.id.replaceFirst("~\\d+$", ""), ec.name});
+        }
+        return out;
     }
 
     /** Il corpo misurato dello use case {@code id} (misurandolo se serve), o null. */
@@ -575,7 +587,7 @@ public final class UseCaseMeasurer {
     static String triggeringEventOf(FunctionalProcess fp) {
         for (SubProcess sp : fp.subProcesses) {
             String t = sp.description == null ? "" : sp.description.trim();
-            if (t.isEmpty() || UseCaseChunk.includeTargetOf(t) != null || t.startsWith(CosmicMicroLoop.IMPLICIT_READ_PREFIX)) continue;
+            if (t.isEmpty() || UseCaseChunk.callTargetOf(t) != null || t.startsWith(CosmicMicroLoop.IMPLICIT_READ_PREFIX)) continue;
             while (t.endsWith(".")) t = t.substring(0, t.length() - 1).trim();
             return t;
         }
@@ -590,7 +602,7 @@ public final class UseCaseMeasurer {
                 @Override public String actor() { return r.actor; }
                 @Override public String text() { return r.text; }
                 @Override public boolean main() { return r.main; }
-                @Override public boolean include() { return UseCaseChunk.includeTargetOf(r.text) != null; }
+                @Override public boolean include() { return UseCaseChunk.callTargetOf(r.text) != null; }
                 @Override public String label() { return r.label; }
             });
         }
@@ -604,6 +616,12 @@ public final class UseCaseMeasurer {
     private FunctionalProcess measureRows(Outcome o, UseCaseChunk chunk, ScenarioExpander.Expanded exp) throws IOException, InterruptedException {
         List<StepRow> rows = exp.rows;
         List<String> lines = rows.isEmpty() ? new ArrayList<>(chunk.scenarioLines) : FpSegmenter.wholeUseCase(rows).toScenarioLines();
+        if (rows.isEmpty() && !hasStepText(lines)) {
+            // v10.1.2 (P-10.1.11): senza righe dello scenario lo Split riceveva un testo vuoto e rispondeva con un rifiuto, che il Micro-Loop
+            // misurava come un'Exit (K01726, US1.003, fase 4: un FP da 1 CFP). Nessuna chiamata: la misura fallisce con il motivo, visibile
+            throw new IOException("lo use case non ha righe dello scenario nel testo letto: non misurato (nessuna chiamata allo Split). "
+                    + "Da controllare sul documento e sulle segnalazioni della lettura della struttura.");
+        }
         hooks.checkCancelled();
         UseCaseChunk segChunk = chunk.withScenarioLines(lines);
         List<String> parts = segChunk.toParts(maxChunkChars);
@@ -633,6 +651,15 @@ public final class UseCaseMeasurer {
             hooks.onLog(chunk, o.failedSentences + "/" + o.sentences + " frasi non misurate (evidenziate nella tab Struttura: correggile a mano).");
         }
         return fp;
+    }
+
+    /** true se fra le righe c'e' almeno un passo (testo che non e' un'intestazione di sezione). */
+    private static boolean hasStepText(List<String> lines) {
+        for (String l : lines) {
+            if (l == null || l.trim().isEmpty()) continue;
+            if (UseCaseChunk.STEP_ROW.matcher(l).matches() || !UseCaseChunk.SECTION_HEADER.matcher(l.trim()).matches()) return true;
+        }
+        return false;
     }
 
     private CosmicMicroLoop.Observer observerFor(final UseCaseChunk chunk, final String stage) {

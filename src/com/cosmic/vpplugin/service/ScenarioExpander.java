@@ -128,7 +128,7 @@ public final class ScenarioExpander {
 
     /** Id dello use case richiamato con "executes (the main scenario of) UC-X", altrimenti null. Le righe "Include UC-..." non contano. */
     public static String executesTargetOf(String sentence) {
-        if (sentence == null || UseCaseChunk.includeTargetOf(sentence) != null) return null;
+        if (sentence == null || UseCaseChunk.callTargetOf(sentence) != null) return null;
         Matcher m = EXEC_REF.matcher(UseCaseChunk.normalizeDashes(sentence));
         if (!m.find()) return null;
         return m.group(1).replaceAll("[.\\-_]+$", "");
@@ -171,6 +171,59 @@ public final class ScenarioExpander {
         return notes;
     }
 
+    /**
+     * v10.1.2 (P-10.1.12) - Una riga dello use case base che scrive l'id (o il nome esatto) di uno use case che lo estende e' il punto in cui il
+     * base avvia l'estensione: un richiamo, non un passo del base. Diventa una riga {@link UseCaseChunk#extendCallRow} (il testo del documento
+     * resta fra parentesi): nessun data movement, mai l'evento scatenante, nessuna espansione (C4: l'estensione e' un processo a se').
+     * K01726: "In step 3, the user executes the use case MTC: US1.003- Remove a televist request." nel flusso alternativo di US1.001 era misurata
+     * come movimento del base, che il [GT] di [CosMet] non conta (FP1 = 1/1/1/0). Si applica dopo le riscritture degli include, solo alle righe
+     * che non sono gia' richiami. Scelta di progetto (revisione delle fonti: NON COPERTO), retta dal [GT].
+     *
+     * @param extensions {id, nome} degli use case che estendono quello misurato
+     */
+    public static List<String> rewriteExtensionCalls(Expanded e, List<String[]> extensions) {
+        List<String> notes = new ArrayList<>();
+        if (extensions == null || extensions.isEmpty()) return notes;
+        for (int i = 0; i < e.rows.size(); i++) {
+            StepRow r = e.rows.get(i);
+            if (r.text == null || UseCaseChunk.callTargetOf(r.text) != null) continue;
+            for (String[] ext : extensions) {
+                if (!writesId(r.text, ext[0]) && !writesName(r.text, ext[1])) continue;
+                e.rows.set(i, new StepRow(r.label, r.actor, UseCaseChunk.extendCallRow(ext[0], r.text), r.section, r.main));
+                notes.add("Passo " + (r.label == null ? "" : r.label) + ": avvia l'estensione [" + ext[0] + "] " + ext[1] + " (\""
+                        + abbreviateText(r.text, 70) + "\"): richiamo, nessun data movement in questo processo (l'estensione e' un processo a se').");
+                break;
+            }
+        }
+        return notes;
+    }
+
+    /**
+     * true se il testo scrive l'id (trattini normalizzati, maiuscole indifferenti, spazi dell'id facoltativi), non preceduto da lettere o cifre e
+     * non seguito da cifre o da ".cifra" ("UC.1" non vale dentro "UC.10" o "UC.1.2").
+     */
+    static boolean writesId(String text, String id) {
+        String k = id == null ? "" : UseCaseChunk.normalizeDashes(id).trim();
+        if (k.isEmpty() || text == null) return false;
+        StringBuilder re = new StringBuilder("(?<![\\p{L}\\p{N}])");
+        boolean first = true;
+        for (String part : k.split("\\s+")) {
+            if (!first) re.append("\\s*");
+            re.append(Pattern.quote(part));
+            first = false;
+        }
+        re.append("(?![0-9]|\\.[0-9])");
+        return Pattern.compile(re.toString(), Pattern.CASE_INSENSITIVE).matcher(UseCaseChunk.normalizeDashes(text)).find();
+    }
+
+    /** true se il testo scrive il nome esatto (minuscole, punteggiatura come spazi). */
+    static boolean writesName(String text, String name) {
+        String n = name == null ? "" : name.toLowerCase(Locale.ROOT).replaceAll("[^\\p{L}\\p{N}]+", " ").trim();
+        if (n.isEmpty()) return false;
+        String t = " " + UseCaseChunk.normalizeDashes(text).toLowerCase(Locale.ROOT).replaceAll("[^\\p{L}\\p{N}]+", " ") + " ";
+        return t.contains(" " + n + " ");
+    }
+
     /** Riferimento a uno use case citato fra parentesi dentro una frase: "... searches for available services (UC-GES-02.1)". */
     private static final Pattern PAREN_UC_REF = Pattern.compile("(?i)\\(\\s*(UC[-_]?[A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)*)\\s*\\)");
 
@@ -189,7 +242,7 @@ public final class ScenarioExpander {
         if (caseBIds == null || caseBIds.isEmpty()) return notes;
         for (int i = 0; i < e.rows.size(); i++) {
             StepRow r = e.rows.get(i);
-            if (r.text == null || UseCaseChunk.includeTargetOf(r.text) != null) continue;
+            if (r.text == null || UseCaseChunk.callTargetOf(r.text) != null) continue;
             Matcher m = PAREN_UC_REF.matcher(UseCaseChunk.normalizeDashes(r.text));
             String target = null;
             while (m.find()) {

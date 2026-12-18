@@ -94,6 +94,29 @@ public final class StepAnalyzer {
         return t.startsWith("the system") || t.startsWith("system ") || t.startsWith("c-reg ");
     }
 
+    /** "The system requests / sends ... <destinatario>": il sistema manda qualcosa a qualcuno (P-10.1.13). */
+    private static final Pattern SYSTEM_SENDS = Pattern.compile(
+            "^(?:the\\s+)?system\\s+(?:requests|asks|sends|notifies|commands|instructs|signals|transmits|forwards)\\b(.*)$");
+
+    /**
+     * v10.1.2 (P-10.1.13) - Passo del sistema verso un attore: la frase ha per soggetto il sistema e un verbo con cui manda qualcosa a qualcuno, e
+     * la colonna attore della riga nomina un attore diverso dal sistema che la frase nomina dopo il verbo ("Switch device | The system requests
+     * the Switch device to process the 'Remove line' command."). E' la forma dell'esempio "Activate sensor" di [Prompt] (prompt.py, righe 511-512:
+     * "Sensor | The system requests the Sensor to process the "activate" command." -> FU (Sensor) ... Exit). Restituisce l'attore della colonna
+     * (il destinatario), altrimenti null. Serve solo al suggerimento: l'LLM decide.
+     */
+    public static String systemSendsTo(String actorCell, String text) {
+        if (actorCell == null || actorCell.trim().isEmpty()) return null;
+        String a = norm(actorCell);
+        if (a.equals("system") || a.equals("the system")) return null;
+        String t = norm(text);
+        if (NON_HUMAN_USER.matcher(t).find()) return null;
+        Matcher m = SYSTEM_SENDS.matcher(t);
+        if (!m.matches()) return null;
+        String bare = a.replaceFirst("^the\\s+", "");
+        return Pattern.compile("\\b" + Pattern.quote(bare) + "\\b").matcher(m.group(1)).find() ? actorCell.trim() : null;
+    }
+
     // ======================================================================
     // Passi dell'utente
     // ======================================================================

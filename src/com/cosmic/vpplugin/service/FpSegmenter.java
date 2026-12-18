@@ -58,7 +58,7 @@ public final class FpSegmenter {
     static StepRow triggerRow(List<StepRow> rows, int from, int to) {
         for (int i = from; i < to && i < rows.size(); i++) {
             StepRow r = rows.get(i);
-            if (r.main && UseCaseChunk.includeTargetOf(r.text) == null && ScenarioExpander.executesTargetOf(r.text) == null) return r;
+            if (r.main && UseCaseChunk.callTargetOf(r.text) == null && ScenarioExpander.executesTargetOf(r.text) == null) return r;
         }
         return rows.get(from);
     }

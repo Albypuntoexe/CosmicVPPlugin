@@ -34,6 +34,20 @@ public final class StructurePrompts {
             + "\"own_heading\":{\"type\":\"string\"},\"groups\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},"
             + "\"required\":[\"id\",\"name\",\"title_line\",\"own_heading\",\"groups\"]}}},\"required\":[\"use_cases\"]}";
 
+    /** v10.1.2 (P-10.1.7): l'id di uno use case a cui il passo 1 non ne da' uno, letto sul solo testo dello use case. */
+    public static final String P1ID = String.join("\n",
+            "You read the text of ONE use case taken from a requirements document. Return, as JSON, \"id\": the identifier of THIS use case "
+                    + "exactly as the text writes it (for example next to its title or in an identifier field of its table), or \"\" if the text "
+                    + "writes none. Do not return the identifier of another use case that the text mentions (for example in a condition or in a "
+                    + "step). Use only what this text states.");
+
+    public static final String S1ID = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}";
+
+    /** Messaggio dell'utente della richiesta dell'id. */
+    public static String pass1idUser(String name, String segment) {
+        return "TEXT OF THE USE CASE " + name + ":\n\n" + segment + "\n\nReturn its identifier as JSON.";
+    }
+
     /** Passo 1b: codice e nome dei titoli di sezione distinti trovati nel passo 1 (richiesta piccola). */
     public static final String P1B = String.join("\n",
             "You receive section headings copied from a requirements document, one per line. For each heading return \"line\" (copied exactly), "
@@ -119,6 +133,40 @@ public final class StructurePrompts {
                 .append("\n\nLINES LEFT OUT BY THE PREVIOUS EXTRACTION:\n");
         for (String l : leftOut) sb.append("- ").append(l.replaceAll("\\s+", " ").trim()).append('\n');
         return sb.append("\nReturn all its flows of events, complete, as JSON.").toString();
+    }
+
+    /** v10.1.3 (P-10.1.16): il flusso e la riga di UNA riga dello scenario rimasta fuori dopo la riparazione. */
+    public static final String P2ROW = String.join("\n",
+            "You read the text of ONE use case taken from a requirements document and ONE line of that text that belongs to its flows of events "
+                    + "(main scenario, alternative flows or exceptions) but was left out. Return, as JSON, the flow the line belongs to: \"kind\" "
+                    + "(main, alternative or exception) and \"title\" (the title of that flow as written in the text, \"\" if none); and the row: "
+                    + "\"label\" (the step number, \"\" if none), \"actor\" (the actor column, \"\" if none) and \"text\" (the sentence of the "
+                    + "step copied exactly, without label and actor). Use only what this text states.");
+
+    public static final String S2ROW = "{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"main\",\"alternative\","
+            + "\"exception\"]},\"title\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"},\"actor\":{\"type\":\"string\"},"
+            + "\"text\":{\"type\":\"string\"}},\"required\":[\"kind\",\"title\",\"label\",\"actor\",\"text\"]}";
+
+    /** Messaggio dell'utente della richiesta di una riga rimasta fuori. */
+    public static String pass2rowUser(String id, String name, String segment, String line) {
+        return "TEXT OF THE USE CASE " + id + " " + name + ":\n\n" + segment + "\n\nLINE LEFT OUT:\n" + line.replaceAll("\\s+", " ").trim()
+                + "\n\nReturn its flow and its row as JSON.";
+    }
+
+    /** v10.1.3 (P-10.1.8): lo use case che parte da UNA voce degli extension point a cui il passo 2a non ne attribuisce nessuno. */
+    public static final String P2EP = String.join("\n",
+            "You read ONE entry of the extension points of a use case taken from a requirements document, and the catalogue of all the use "
+                    + "cases of that document (identifier | name). The entry names the point of the use case where another use case starts. "
+                    + "Return, as JSON, \"extending_id\" and \"extending_name\" of the use case of the catalogue that starts at that point, as "
+                    + "written in the catalogue, or two empty strings if the entry refers to no use case of the catalogue.");
+
+    public static final String S2EP = "{\"type\":\"object\",\"properties\":{\"extending_id\":{\"type\":\"string\"},"
+            + "\"extending_name\":{\"type\":\"string\"}},\"required\":[\"extending_id\",\"extending_name\"]}";
+
+    /** Messaggio dell'utente della richiesta dello use case di una voce degli extension point. */
+    public static String pass2epUser(String catalogue, String id, String name, String entry) {
+        return "CATALOGUE OF THE USE CASES (identifier | name):\n" + catalogue + "\n\nEXTENSION POINT OF THE USE CASE " + id + " " + name + ":\n"
+                + entry + "\n\nReturn the use case that starts at this point as JSON.";
     }
 
     /** v10.0 (fase 2): gli attori di uno use case a cui il passo 2a non ne attribuisce nessuno (stessa regola del punto 3 di P2A). */

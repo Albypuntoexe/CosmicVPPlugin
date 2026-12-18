@@ -856,13 +856,14 @@ public final class CosmicAiService {
      * v6.2 - Versione del plugin e riepilogo dei comportamenti attesi, scritti nel log di ogni Analizza / Rimisura e nel
      * messaggio di caricamento: e' l'unico modo di sapere QUALE jar sta girando su VP (se manca, e' una build precedente).
      */
-    public static final String PLUGIN_VERSION = "10.1.1";
+    public static final String PLUGIN_VERSION = "10.1.3";
     /**
      * Una riga sulle novita' di QUESTA versione (dalla v8.1 niente storico nel log, P-8.0.4). Lo storico delle versioni e' nel DIARIO_TESI.
      */
-    public static final String BUILD_FEATURES = "novita': il passo 2c della struttura (extend dalla Entry Condition) parte anche sugli id "
-            + "scritti senza gli zeri iniziali (P-10.1.1); nel dialogo dell'ambito lo use case che apre un'area sta nella sezione dei suoi use "
-            + "case (P-10.1.2); tempi della lettura senza l'attesa sul dialogo (P-10.1.3); misura e regole grafiche invariate";
+    public static final String BUILD_FEATURES = "novita': pin di tipo ratio sugli estremi dei connettori, con ritorno al pin 'nessuno' se VP "
+            + "sposta l'estremo (P-7.5.3); riga dello scenario rimasta fuori chiesta da sola all'LLM (P-10.1.16); seconda domanda sulle voci degli "
+            + "extension point senza use case, solo per extend gia' dichiarati (P-10.1.8); dalla v10.1.2: righe che avviano un'estensione senza "
+            + "movimento (P-10.1.12), suggerimento Exit verso l'attore della colonna (P-10.1.13), id e ancora degli use case (P-10.1.7, P-10.1.10)";
 
     /** v6.2 - "Spazi" esotici che l'LLM copia dal .docx: NBSP, U+202F (stretto), spazi larghi, ideografico. */
     private static final java.util.regex.Pattern EXOTIC_SPACES = java.util.regex.Pattern.compile(

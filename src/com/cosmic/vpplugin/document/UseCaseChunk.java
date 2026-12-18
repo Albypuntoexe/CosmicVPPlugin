@@ -17,10 +17,10 @@ import java.util.regex.Pattern;
 public final class UseCaseChunk {
 
     /** Riga "numerata" di uno scenario: "1<TAB>Actor<TAB>frase", "5.a1 ..." oppure "3. frase". */
-    static final Pattern STEP_ROW = Pattern.compile("^\\s*(\\d+(?:\\.\\d+)*(?:\\.?[A-Za-z]\\d*)?)[.)]?[\\t ]+(.+)$");
+    public static final Pattern STEP_ROW = Pattern.compile("^\\s*(\\d+(?:\\.\\d+)*(?:\\.?[A-Za-z]\\d*)?)[.)]?[\\t ]+(.+)$");
 
     /** Intestazioni di sezione dello scenario (non sono frasi da misurare). */
-    static final Pattern SECTION_HEADER = Pattern.compile(
+    public static final Pattern SECTION_HEADER = Pattern.compile(
             "(?i)^\\s*(?:main\\s+(?:success\\s+)?scenario|basic\\s+flow|main\\s+flow|normal\\s+(?:flow|scenario)"
                     + "|alternat(?:ive|e)\\s+(?:flows?|scenarios?)\\b.*|exceptions?\\b.*|extensions?\\b.*)\\s*:?\\s*$");
 
@@ -381,6 +381,30 @@ public final class UseCaseChunk {
         Matcher m = INCLUDE_STEP.matcher(normalizeDashes(sentence));
         if (!m.find()) return null;
         return m.group(1).replaceAll("[.\\-_]+$", "");
+    }
+
+    /** v10.1.2 (P-10.1.12): riga di richiamo di un'estensione scritta dalla misura, "Extend [id] (testo del documento)". */
+    private static final Pattern EXTEND_CALL = Pattern.compile("^\\s*Extend\\s+\\[([^\\]]+)\\]\\s*\\(");
+
+    /** La riga di richiamo dell'estensione {@code id}: il testo del documento resta fra parentesi. */
+    public static String extendCallRow(String id, String text) {
+        return "Extend [" + id + "] (" + (text == null ? "" : text.trim()) + ")";
+    }
+
+    /** Id dell'estensione richiamata se {@code sentence} e' una riga {@link #extendCallRow}, altrimenti null. */
+    public static String extendCallTargetOf(String sentence) {
+        if (sentence == null) return null;
+        Matcher m = EXTEND_CALL.matcher(sentence);
+        return m.find() ? m.group(1).trim() : null;
+    }
+
+    /**
+     * v10.1.2 (P-10.1.12): id dello use case richiamato se {@code sentence} e' una riga di include o di richiamo di un'estensione, altrimenti null.
+     * Le due righe non hanno movimenti propri e non sono l'evento scatenante; solo quelle di include si espandono (C4).
+     */
+    public static String callTargetOf(String sentence) {
+        String t = includeTargetOf(sentence);
+        return t != null ? t : extendCallTargetOf(sentence);
     }
 
     private static String blankToNull(String s) {
