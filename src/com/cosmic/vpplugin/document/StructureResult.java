@@ -83,19 +83,23 @@ public final class StructureResult {
     public final List<Finding> findings;
     public final List<Relation> relations;
     public final List<UseCaseDetail> details;
+    /** Durata della lettura, senza l'attesa sul dialogo dell'ambito (v10.1.1, P-10.1.3). */
     public final double seconds;
+    /** Tempo passato dall'utente sul dialogo dell'ambito di misura (0 senza dialogo). */
+    public final double scopeWaitSeconds;
     public final double pass1Seconds;
     public final int pass1PromptTokens;
     public final int pass1ReasoningTokens;
     public final int llmCalls;
 
     StructureResult(DocumentStructure chunking, List<Finding> findings, List<Relation> relations, List<UseCaseDetail> details,
-                    double seconds, double pass1Seconds, int pass1PromptTokens, int pass1ReasoningTokens, int llmCalls) {
+                    double seconds, double scopeWaitSeconds, double pass1Seconds, int pass1PromptTokens, int pass1ReasoningTokens, int llmCalls) {
         this.chunking = chunking;
         this.findings = Collections.unmodifiableList(new ArrayList<>(findings));
         this.relations = Collections.unmodifiableList(new ArrayList<>(relations));
         this.details = Collections.unmodifiableList(new ArrayList<>(details));
         this.seconds = seconds;
+        this.scopeWaitSeconds = scopeWaitSeconds;
         this.pass1Seconds = pass1Seconds;
         this.pass1PromptTokens = pass1PromptTokens;
         this.pass1ReasoningTokens = pass1ReasoningTokens;

@@ -803,6 +803,7 @@ public final class CosmicPrompts {
      */
     public static String withFormatRule(String systemPrompt) {
         if (systemPrompt == null || systemPrompt.startsWith("OUTPUT FORMAT")) return systemPrompt;
+        if (systemPrompt == SYSTEM_COSMIC_MEASURE) return systemPrompt;     // v10.1 (fase 3, braccio C): [CosMet] alla lettera, risposta testuale
         return (systemPrompt == SYSTEM_SPLIT_UC ? FORMAT_RULE_SPLIT : FORMAT_RULE_JSON) + systemPrompt;
     }
 
@@ -852,6 +853,128 @@ public final class CosmicPrompts {
     public static final String USER_MICRO_STRICT_SUFFIX =
             "\n\nIMPORTANT: your previous reply could not be parsed. Reply with the JSON object ONLY, starting with '{' and ending with '}', " +
             "with the keys functionalUser, dataMovementType, dataGroup, objectOfInterest. dataMovementType must be exactly one of \"E\", \"X\", \"R\", \"W\" or null.";
+
+    // ---------------------------------------------------------------- v10.1 (fase 3): UNA chiamata per processo
+
+    /** Intestazione del prompt di sistema della misura per processo: sostituisce le sezioni "WHAT YOU RECEIVE / WHAT YOU RETURN" di V7. */
+    static final String PROCESS_MEASURE_HEADER =
+            "You are an expert COSMIC (ISO/IEC 19761) functional size measurer. You measure ALL the steps of ONE functional process in one answer.\n" +
+            "\n" +
+            "WHAT YOU RECEIVE\n" +
+            "- \"FP <name>\": the numbered steps of ONE functional process (one triggering event), written as \"number<TAB>actor<TAB>sentence\" or \"number. sentence\", with the section headings (main scenario, alternative flows, exceptions).\n" +
+            "- Possibly PROGRAM HINTS for some step numbers, computed from the wording of the step and the rules below: they are indications, not orders.\n" +
+            "\n" +
+            "WHAT YOU RETURN\n" +
+            "Exactly one JSON object and nothing else (no markdown fences, no comments, no text before or after):\n" +
+            "{\"steps\": [{\"step\": <number>, \"functionalUser\": \"<who gives the data, or null>\", \"dataMovementType\": \"E\" | \"X\" | \"R\" | \"W\" | null, \"dataGroup\": \"<data group or null>\", \"objectOfInterest\": \"<object of interest or null>\"}, ...]}\n" +
+            "One element for EVERY numbered step, in the same order, with \"step\" equal to the number of the step. " +
+            "E = Entry, X = Exit, R = Read, W = Write. Use null (not a string) when the step has NO data movement. A step has AT MOST ONE data movement. If several actors are listed, use the first one as functionalUser. " +
+            "In the examples below the answer of each step is written as \"number -> {...}\": you return the same objects, each with its \"step\", inside the \"steps\" array.\n" +
+            "\n";
+
+    /**
+     * v10.1 (fase 3, braccio B di {@code out/fase3/PIANO_FASE3.md}) - Prompt di sistema della misura PER PROCESSO: le stesse regole, la stessa
+     * procedura decisionale e gli stessi esempi del Micro-Loop ({@link #SYSTEM_MICRO_MEASURE_V7}, dalla sezione "THE FOUR DATA MOVEMENTS" in
+     * poi); cambiano solo che cosa riceve e che cosa restituisce (tutti i passi, un oggetto per passo). Cosi' il confronto con il Micro-Loop
+     * isola la granularita' della chiamata.
+     */
+    public static String systemProcessMeasure() {
+        String rules = SYSTEM_MICRO_MEASURE_V7.substring(SYSTEM_MICRO_MEASURE_V7.indexOf("THE FOUR DATA MOVEMENTS"));
+        return PROCESS_MEASURE_HEADER + rules.replace("DECISION PROCEDURE - read the target sentence and apply the FIRST rule that fits:",
+                "DECISION PROCEDURE - for EACH numbered step, apply the FIRST rule that fits:");
+    }
+
+    /**
+     * Messaggio utente della misura per processo: il processo numerato e, se ce ne sono, i suggerimenti del programma per numero di passo.
+     *
+     * @param hints testo del suggerimento per numero di passo (solo i passi che ne hanno uno), nell'ordine dei passi
+     */
+    public static String userMeasureProcess(String ucName, String numberedSteps, java.util.Map<Integer, String> hints, int steps) {
+        StringBuilder sb = new StringBuilder("FP \"").append(ucName).append("\":\n").append(numberedSteps).append("\n\n");
+        if (hints != null && !hints.isEmpty()) {
+            sb.append("PROGRAM HINTS (computed from the wording of each step and the rules above):\n");
+            for (java.util.Map.Entry<Integer, String> e : hints.entrySet()) sb.append("step ").append(e.getKey()).append(": ").append(e.getValue()).append('\n');
+            sb.append('\n');
+        }
+        return sb.append("Measure EVERY numbered step (1 to ").append(steps).append(") and return ONLY the JSON object.").toString();
+    }
+
+    /** Seconda domanda mirata della misura per processo: una sola chiamata con tutte le righe in cui l'Entry attesa manca. */
+    public static String userReaskProcess(String firstPrompt, java.util.Map<Integer, String> reasons) {
+        StringBuilder sb = new StringBuilder(firstPrompt).append("\n\nCHECK BEFORE ANSWERING, for these steps only:\n");
+        for (java.util.Map.Entry<Integer, String> e : reasons.entrySet()) sb.append("- step ").append(e.getKey()).append(": ").append(e.getValue()).append('\n');
+        return sb.append("If, after re-reading a step, you still believe that it carries no data, answer null for it. ")
+                .append("Return ONLY the JSON object, with one element for each of these steps.").toString();
+    }
+
+    /** Promemoria del secondo tentativo della misura per processo. */
+    public static final String USER_PROCESS_STRICT_SUFFIX =
+            "\n\nIMPORTANT: your previous reply could not be parsed or missed some steps. Reply with the JSON object ONLY, starting with '{' and " +
+            "ending with '}', with one element in \"steps\" for EVERY numbered step.";
+
+    /**
+     * v10.1 (fase 3, braccio C) - Secondo tentativo della misura di [CosMet] quando la risposta non si legge: la riga che la Fig. 8 di [CosMet]
+     * (p. 6) aggiunge al messaggio utente e che {@code USER_COSMIC_MEASURE} di prompt.py non ha.
+     */
+    public static final String USER_COSMET_STRICT_SUFFIX = "\nDo not add any explanation or anything else.";
+
+    /**
+     * v10.1 (fase 3, braccio C2) - Formato JSON della misura con i few-shot di [CosMet]: le regole restano quelle degli esempi; cambia solo
+     * la forma della risposta, un oggetto per movimento (come le righe "FU (..) - DG (..) - OOI (..) - Entry" del report), piu' oggetti con lo
+     * stesso passo quando il passo ha piu' movimenti, un oggetto con null quando non ne ha.
+     */
+    public static final String COSMET_JSON_ADDENDUM =
+            "\n\n###\n\n" +
+            "OUTPUT FORMAT (this section overrides ONLY the output format shown in the examples above):\n" +
+            "Apply EXACTLY the same measurement rules and the same Data Movement identification shown in the examples above, but do not write the textual report. " +
+            "Return ONLY one JSON object: {\"movements\": [{\"step\": <number of the sub-process>, \"functionalUser\": \"<FU or null>\", " +
+            "\"dataMovementType\": \"E\" | \"X\" | \"R\" | \"W\" | null, \"dataGroup\": \"<DG or null>\", \"objectOfInterest\": \"<OOI or null>\", " +
+            "\"countedOnlyOnce\": true | false}]}\n" +
+            "- One object for every data movement line of the report, in the same order. A sub-process with several data movements has several objects with the same \"step\". " +
+            "A sub-process with \"No data movement\" has one object with dataMovementType null.\n" +
+            "- Every numbered sub-process must appear at least once. E = Entry, X = Exit, R = Read, W = Write.\n" +
+            "- countedOnlyOnce is true exactly when the report line would say \"It must be counted only once\" (error and confirmation messages).\n";
+
+    /** Prompt di sistema del braccio C2: few-shot di [CosMet] (prompt.py, alla lettera) + formato JSON. */
+    public static String systemCosmetJson() {
+        return SYSTEM_COSMIC_MEASURE + COSMET_JSON_ADDENDUM;
+    }
+
+    /** Messaggio utente del braccio C2: quello di [CosMet] ({@link #userMeasure}) con il promemoria del formato. */
+    public static String userCosmetJson(String ucName, String uc) {
+        return userMeasure(ucName, uc) + "\n\nReturn ONLY the JSON object described in the OUTPUT FORMAT section.";
+    }
+
+    /** Promemoria del secondo tentativo del braccio C2. */
+    public static final String USER_COSMET_JSON_STRICT_SUFFIX =
+            "\n\nIMPORTANT: your previous reply could not be parsed or missed some sub-processes. Reply with the JSON object ONLY, with at least " +
+            "one element in \"movements\" for EVERY numbered sub-process.";
+
+    /** Schema JSON della risposta del braccio C2. */
+    public static final String SCHEMA_COSMET =
+            "{\"type\":\"object\",\"properties\":{\"movements\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{"
+            + "\"step\":{\"type\":\"integer\"},\"functionalUser\":{\"type\":[\"string\",\"null\"]},"
+            + "\"dataMovementType\":{\"type\":[\"string\",\"null\"],\"enum\":[\"E\",\"X\",\"R\",\"W\",null]},"
+            + "\"dataGroup\":{\"type\":[\"string\",\"null\"]},\"objectOfInterest\":{\"type\":[\"string\",\"null\"]},"
+            + "\"countedOnlyOnce\":{\"type\":\"boolean\"}},"
+            + "\"required\":[\"step\",\"functionalUser\",\"dataMovementType\",\"dataGroup\",\"objectOfInterest\",\"countedOnlyOnce\"],\"additionalProperties\":false}}},"
+            + "\"required\":[\"movements\"],\"additionalProperties\":false}";
+
+    /** Schema JSON (response_format) della risposta del Micro-Loop: un movimento. */
+    public static final String SCHEMA_MOVEMENT =
+            "{\"type\":\"object\",\"properties\":{\"functionalUser\":{\"type\":[\"string\",\"null\"]},"
+            + "\"dataMovementType\":{\"type\":[\"string\",\"null\"],\"enum\":[\"E\",\"X\",\"R\",\"W\",null]},"
+            + "\"dataGroup\":{\"type\":[\"string\",\"null\"]},\"objectOfInterest\":{\"type\":[\"string\",\"null\"]}},"
+            + "\"required\":[\"functionalUser\",\"dataMovementType\",\"dataGroup\",\"objectOfInterest\"],\"additionalProperties\":false}";
+
+    /** Schema JSON della risposta della misura per processo: un movimento per passo. */
+    public static final String SCHEMA_PROCESS =
+            "{\"type\":\"object\",\"properties\":{\"steps\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{"
+            + "\"step\":{\"type\":\"integer\"},\"functionalUser\":{\"type\":[\"string\",\"null\"]},"
+            + "\"dataMovementType\":{\"type\":[\"string\",\"null\"],\"enum\":[\"E\",\"X\",\"R\",\"W\",null]},"
+            + "\"dataGroup\":{\"type\":[\"string\",\"null\"]},\"objectOfInterest\":{\"type\":[\"string\",\"null\"]}},"
+            + "\"required\":[\"step\",\"functionalUser\",\"dataMovementType\",\"dataGroup\",\"objectOfInterest\"],\"additionalProperties\":false}}},"
+            + "\"required\":[\"steps\"],\"additionalProperties\":false}";
 
     /** Prompt di sistema completo dello Step 2 (SYSTEM_COSMIC_MEASURE del professore + addendum JSON). */
     public static String systemCosmicMeasureJson() {

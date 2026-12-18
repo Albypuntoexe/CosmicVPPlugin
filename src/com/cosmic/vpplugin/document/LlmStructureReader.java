@@ -200,15 +200,25 @@ public final class LlmStructureReader {
         splitHeadings(anchor, anchored);
         segment(anchor, anchored);
         String catalogue = catalogue(anchored);
+        double waitSeconds = 0;
         if (listingHook != null) {
+            // v10.1.1 (P-10.1.2): uno use case il cui titolo e' anche il titolo di gruppo di altri use case (apre un'area: "F-PRE-00: Book a
+            // room") si mostra nello stesso gruppo di quegli use case, come nel modello; prima stava nel gruppo superiore e "Solo le sezioni
+            // selezionate" lo lasciava fuori
+            Set<Integer> groupStarts = new HashSet<>();
+            for (Uc u : anchored) for (Heading g : u.groups) groupStarts.add(g.start);
             List<ListedUseCase> listed = new ArrayList<>();
             for (int i = 0; i < anchored.size(); i++) {
                 Uc u = anchored.get(i);
                 List<String> gs = new ArrayList<>();
                 for (Heading g : u.groups) gs.add(g.line);
+                if (u.own != null && groupStarts.contains(u.own.start) && !gs.contains(u.own.line)) gs.add(u.own.line);
                 listed.add(new ListedUseCase(i, u.writtenId, u.name, gs));
             }
+            // v10.1.1 (P-10.1.3): il tempo passato dall'utente sul dialogo dell'ambito non e' tempo di lettura
+            long tw = System.nanoTime();
             listingHook.listed(listed);
+            waitSeconds = (System.nanoTime() - tw) / 1e9;
         }
 
         // --- passo 2 ---
@@ -239,9 +249,10 @@ public final class LlmStructureReader {
             d.ownHeading = u.own == null ? null : u.own.line;
             details.add(d);
         }
-        double secs = (System.nanoTime() - t0) / 1e9;
-        log.accept("Struttura letta: " + chunking.chunks.size() + " use case, " + findings.size() + " segnalazioni, " + Math.round(secs) + " s.");
-        return new StructureResult(chunking, findings, relations, details, secs, pass1Seconds, r1.promptTokens, r1.reasoningTokens, calls);
+        double secs = (System.nanoTime() - t0) / 1e9 - waitSeconds;
+        log.accept("Struttura letta: " + chunking.chunks.size() + " use case, " + findings.size() + " segnalazioni, " + Math.round(secs) + " s"
+                + (listingHook != null ? " (piu' " + Math.round(waitSeconds) + " s sul dialogo dell'ambito di misura)" : "") + ".");
+        return new StructureResult(chunking, findings, relations, details, secs, waitSeconds, pass1Seconds, r1.promptTokens, r1.reasoningTokens, calls);
     }
 
     // ------------------------------------------------------------------ chiamate
@@ -936,13 +947,17 @@ public final class LlmStructureReader {
         }
     }
 
-    /** true se il testo contiene l'id (forma normalizzata, senza spazi) o il nome esatto di un altro use case del catalogo. */
+    /**
+     * true se il testo contiene l'id (forma normalizzata, senza spazi) o il nome esatto di un altro use case del catalogo. v10.1.1 (P-10.1.1):
+     * l'id vale anche scritto senza gli zeri iniziali, con la stessa equivalenza della verifica ({@link #namesUseCase}); prima il passo 2c non
+     * partiva sulla Entry Condition di Checkout ("UC-SOG-4" per UC-SOG-04) e l'extend si perdeva quando il passo 2a non lo dava.
+     */
     private static boolean namesCatalogue(String text, List<Uc> ucs, Uc self) {
         String compact = idKey(text);
         for (Uc c : ucs) {
             if (c == self) continue;
             String k = idKey(c.writtenId);
-            if (!k.isEmpty() && compact.contains(k)) return true;
+            if (!k.isEmpty() && (compact.contains(k) || writesIdWithoutZeros(compact, k))) return true;
         }
         Uc n = nameInside(text, ucs);
         return n != null && n != self;
@@ -1260,6 +1275,14 @@ public final class LlmStructureReader {
         if (id.trim().isEmpty() && name.trim().isEmpty()) return;
         TextAnchor.Match em = a.find(evidence, u.segStart, u.segEnd, true, false);
         if (em == null) {
+            // v10.1.1 (P-10.1.6): la prova racchiusa dall'LLM fra virgolette che il testo non ha ("\"The main scenario of UC-SOG-4 ...\"",
+            // Albergate, passo 2c): si cerca il contenuto fra le virgolette esterne; resta una sottostringa del documento (S1)
+            String q = TextAnchor.normalize(evidence).trim();
+            if (q.length() > 2 && q.charAt(0) == '"' && q.charAt(q.length() - 1) == '"') {
+                em = a.find(q.substring(1, q.length() - 1), u.segStart, u.segEnd, true, false);
+            }
+        }
+        if (em == null) {
             flag("PROVA_NON_TROVATA", label(u), kindName(kind) + " verso '" + id + " " + name + "': la prova '" + abbreviate(evidence, 80)
                     + "' non e' scritta nel testo dello use case: esclusa.");
             return;
@@ -1340,14 +1363,22 @@ public final class LlmStructureReader {
     private boolean namesUseCase(String text, Uc u) {
         String k = idKey(u.writtenId);
         if ((!k.isEmpty() && idKey(text).contains(k)) || writesName(text, u.name)) return true;
-        String lk = noLeadingZeros(k);
-        if (lk.isEmpty()) return false;
-        boolean loose = Pattern.compile(Pattern.quote(lk) + "(?![0-9]|\\.[0-9])").matcher(noLeadingZeros(idKey(text))).find();
+        boolean loose = writesIdWithoutZeros(idKey(text), k);
         if (loose) {
             flag("ID_SCRITTO_DIVERSAMENTE", u.writtenId, "il documento scrive l'id '" + u.writtenId + "' senza gli zeri iniziali ('" + abbreviate(text, 80)
                     + "'): riconosciuto come lo stesso use case.");
         }
         return loose;
+    }
+
+    /**
+     * true se il testo compatto ({@link #idKey}) scrive l'id {@code idKey} a meno degli zeri iniziali dei numeri ("UC-SOG-4" per UC-SOG-04), senza
+     * cifre o un livello numerico in piu' subito dopo ("UC-SOG-41", "UC-SOG-4.1" non valgono). Comune alla verifica e all'avvio del passo 2c.
+     */
+    static boolean writesIdWithoutZeros(String compactText, String idKey) {
+        String lk = noLeadingZeros(idKey);
+        if (lk.isEmpty()) return false;
+        return Pattern.compile(Pattern.quote(lk) + "(?![0-9]|\\.[0-9])").matcher(noLeadingZeros(compactText)).find();
     }
 
     /** Toglie gli zeri iniziali dei numeri che seguono un carattere non numerico ("UC-SOG-04" -> "UC-SOG-4"). */

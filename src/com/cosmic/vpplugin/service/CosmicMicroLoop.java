@@ -49,6 +49,14 @@ public final class CosmicMicroLoop {
     @FunctionalInterface
     public interface LlmCall {
         String call(String systemPrompt, String userPrompt) throws IOException, InterruptedException;
+
+        /**
+         * v10.1 (fase 3) - Come {@link #call(String, String)} con lo schema JSON della risposta attesa (null per le risposte testuali). Il
+         * trasporto lo usa solo se {@link MeasureConfig#jsonSchema} lo chiede; per default lo ignora.
+         */
+        default String call(String systemPrompt, String userPrompt, String jsonSchema) throws IOException, InterruptedException {
+            return call(systemPrompt, userPrompt);
+        }
     }
 
     /** Callback di avanzamento/annullamento. Tutte le implementazioni vengono chiamate sul thread di lavoro. */
@@ -143,6 +151,8 @@ public final class CosmicMicroLoop {
     private final LlmCall llm;
     private final Observer observer;
     private final String systemPrompt = CosmicPrompts.systemMicroMeasure();
+    /** v10.1 (fase 3) - Come si chiede la misura all'LLM: per frase (default) o per processo ({@link MeasureConfig.Mode}). */
+    private MeasureConfig.Mode mode = MeasureConfig.current().mode;
 
     /** v8.0 (P-7.5.6) - Celle "attore" note (attori dichiarati dello use case): servono a separarle dal testo del passo. */
     private final java.util.Set<String> knownActorCells = new java.util.LinkedHashSet<>();
@@ -154,6 +164,12 @@ public final class CosmicMicroLoop {
 
     /** v8.0 (P-7.5.7) - Catalogo degli oggetti di interesse del documento (archivi nominati): coerenza dei nomi. */
     private com.cosmic.vpplugin.document.ObjectCatalog objectCatalog;
+
+    /** v10.1 (fase 3) - Granularita' della chiamata di misura (per default quella di {@link MeasureConfig#current()}). */
+    public CosmicMicroLoop withMode(MeasureConfig.Mode mode) {
+        if (mode != null) this.mode = mode;
+        return this;
+    }
 
     /** v8.0 (P-7.5.7) - Oggetti di interesse del documento: i nomi degli OOI vengono ricondotti al catalogo (nessuna deduplica). */
     public CosmicMicroLoop withObjectCatalog(com.cosmic.vpplugin.document.ObjectCatalog catalog) {
@@ -216,6 +232,15 @@ public final class CosmicMicroLoop {
         IOException lastTransportError = null;
         final List<Hint> hints = new ArrayList<>(total);       // v7.3: suggerimento di ogni frase (serve alla verifica dei nomi del dominio)
 
+        if (mode != MeasureConfig.Mode.MICRO) {
+            // v10.1 (fase 3) - una chiamata per processo; poi le stesse correzioni deterministiche del Micro-Loop
+            measureWholeProcess(fpName, sentences, contextLines, rows, hints, result);
+            result.functionalProcess.triggeringEvent = triggeringEventOf(sentences.get(0));
+            sanitizeDomainNames(result, hints, sentences, objectCatalog);
+            if (IMPLICIT_READ_FOR_PRINT_OR_CALC) addImplicitReads(result, sentences);
+            return result;
+        }
+
         for (Sentence s : sentences) {
             observer.checkCancelled();
             observer.onSentence(s.index, total, s.text);
@@ -244,7 +269,7 @@ public final class CosmicMicroLoop {
                 if (attempt > 1) result.retried++;
                 String prompt = attempt == 1 ? user : user + CosmicPrompts.USER_MICRO_STRICT_SUFFIX;
                 try {
-                    String raw = llm.call(systemPrompt, prompt);
+                    String raw = llm.call(systemPrompt, prompt, CosmicPrompts.SCHEMA_MOVEMENT);
                     movement = parseMovement(raw);
                     transportFailure = false;
                     if (movement == null) {
@@ -407,6 +432,12 @@ public final class CosmicMicroLoop {
      */
     private Movement enforceRules(Sentence s, Hint hint, Movement m, String firstPrompt, int total, Result result)
             throws InterruptedException {
+        return enforceRules(s, hint, m, firstPrompt, total, result, true);
+    }
+
+    /** @param allowReask false = solo i declassamenti (misura per processo: la domanda mirata e' una chiamata per processo) */
+    private Movement enforceRules(Sentence s, Hint hint, Movement m, String firstPrompt, int total, Result result, boolean allowReask)
+            throws InterruptedException {
         // 1) declassamenti
         if (m.type != null) {
             String why = null;
@@ -432,22 +463,11 @@ public final class CosmicMicroLoop {
         }
 
         // 2) Entry attesa e non restituita: una sola domanda mirata
-        if (hint.user == null || !hint.user.expectsEntry() || m.type != null) return m;
-        String reason;
-        switch (hint.user) {
-            case DATA_ENTRY:
-                reason = "In this sentence the functional user SUPPLIES data values (rule 7): that is an Entry (E). Give the data group that holds the values entered and the object of interest.";
-                break;
-            case CLICK_IDENTIFIES:
-                reason = "This click names the item the process works on (\"relating to ...\", \"for the given ...\"): by rule 8 it is an Entry (E) whose data group is the identifier of the item (e.g. \"Reservation ID\") and whose object of interest is the item.";
-                break;
-            default:
-                reason = "This click asks the system to retrieve or process something and no form is shown first for entering data: by rule 8 the click is the Entry (E) of the process; its data group is what is requested.";
-                break;
-        }
+        if (!allowReask || !expectsEntryButNone(hint, m)) return m;
+        String reason = reaskReason(hint);
         observer.checkCancelled();
         try {
-            String raw = llm.call(systemPrompt, CosmicPrompts.userReaskExpectedEntry(firstPrompt, reason));
+            String raw = llm.call(systemPrompt, CosmicPrompts.userReaskExpectedEntry(firstPrompt, reason), CosmicPrompts.SCHEMA_MOVEMENT);
             Movement second = parseMovement(raw);
             if (second != null && "E".equals(second.type)) {
                 observer.onLog("Frase " + s.index + "/" + total + ": Entry confermata alla seconda domanda mirata.");
@@ -457,6 +477,298 @@ public final class CosmicMicroLoop {
             observer.onLog("Frase " + s.index + "/" + total + ": seconda domanda non riuscita (" + e.getMessage() + "), tengo la prima risposta.");
         }
         return m;      // l'LLM insiste: nessuna Entry forzata
+    }
+
+    private static boolean expectsEntryButNone(Hint hint, Movement m) {
+        return hint.user != null && hint.user.expectsEntry() && m.type == null;
+    }
+
+    private static String reaskReason(Hint hint) {
+        switch (hint.user) {
+            case DATA_ENTRY:
+                return "In this sentence the functional user SUPPLIES data values (rule 7): that is an Entry (E). Give the data group that holds the values entered and the object of interest.";
+            case CLICK_IDENTIFIES:
+                return "This click names the item the process works on (\"relating to ...\", \"for the given ...\"): by rule 8 it is an Entry (E) whose data group is the identifier of the item (e.g. \"Reservation ID\") and whose object of interest is the item.";
+            default:
+                return "This click asks the system to retrieve or process something and no form is shown first for entering data: by rule 8 the click is the Entry (E) of the process; its data group is what is requested.";
+        }
+    }
+
+    // ======================================================================
+    // v10.1 (fase 3) - Misura con UNA chiamata per processo (bracci B e C di out/fase3/PIANO_FASE3.md)
+    // ======================================================================
+
+    /**
+     * Misura tutte le frasi del processo con una chiamata (piu' un secondo tentativo se la risposta non si legge o salta righe):
+     * <ul>
+     *   <li>{@link MeasureConfig.Mode#PROCESS}: prompt V7 per processo ({@link CosmicPrompts#systemProcessMeasure()}), suggerimenti del
+     *       programma per riga, risposta JSON con un oggetto per passo; la domanda mirata sull'Entry attesa e' UNA chiamata per processo sulle
+     *       righe interessate;</li>
+     *   <li>{@link MeasureConfig.Mode#COSMET}: [CosMet] alla lettera ({@code SYSTEM_COSMIC_MEASURE} + {@code USER_COSMIC_MEASURE}), risposta
+     *       testuale letta come {@code print_analysis} di functions.py; un passo puo' avere piu' movimenti; nessun suggerimento, nessuna
+     *       domanda mirata.</li>
+     * </ul>
+     * Le righe di include non hanno movimento (come nel Micro-Loop). Poi, per ogni movimento, gli stessi declassamenti deterministici del
+     * Micro-Loop. Una riga senza risposta resta "non misurata". Un errore di trasporto fa fallire lo use case (come tre frasi di fila nel
+     * Micro-Loop).
+     */
+    private void measureWholeProcess(String fpName, List<Sentence> sentences, String[] contextLines, List<StepAnalyzer.Row> rows,
+                                     List<Hint> hints, Result result) throws IOException, InterruptedException {
+        final int total = sentences.size();
+        List<Hint> sentenceHints = new ArrayList<>(total);
+        java.util.Map<Integer, String> hintTexts = new java.util.LinkedHashMap<>();
+        for (Sentence s : sentences) {
+            Hint h = s.isInclude() ? Hint.NONE : hintFor(rows, s.index - 1);
+            sentenceHints.add(h);
+            if (h.text != null) hintTexts.put(s.index, h.text);
+        }
+        String context = String.join("\n", contextLines);
+        boolean cosmetText = mode == MeasureConfig.Mode.COSMET;
+        boolean cosmetJson = mode == MeasureConfig.Mode.COSMET_JSON;
+        boolean cosmet = cosmetText || cosmetJson;
+        String system = cosmetText ? CosmicPrompts.SYSTEM_COSMIC_MEASURE : cosmetJson ? CosmicPrompts.systemCosmetJson() : CosmicPrompts.systemProcessMeasure();
+        String user = cosmetText ? CosmicPrompts.userMeasure(fpName, context) : cosmetJson ? CosmicPrompts.userCosmetJson(fpName, context)
+                : CosmicPrompts.userMeasureProcess(fpName, context, hintTexts, total);
+        String schema = cosmetText ? null : cosmetJson ? CosmicPrompts.SCHEMA_COSMET : CosmicPrompts.SCHEMA_PROCESS;
+        observer.onSentence(1, total, "(processo intero, una chiamata)");
+
+        java.util.Map<Integer, List<Movement>> answers = null;
+        IOException transport = null;
+        for (int attempt = 1; attempt <= ATTEMPTS_PER_SENTENCE; attempt++) {
+            observer.checkCancelled();
+            if (attempt > 1) result.retried++;
+            String prompt = attempt == 1 ? user : user + (cosmetText ? CosmicPrompts.USER_COSMET_STRICT_SUFFIX
+                    : cosmetJson ? CosmicPrompts.USER_COSMET_JSON_STRICT_SUFFIX : CosmicPrompts.USER_PROCESS_STRICT_SUFFIX);
+            try {
+                String raw = llm.call(system, prompt, schema);
+                java.util.Map<Integer, List<Movement>> parsed = cosmetText ? parseCosmetReport(raw, total)
+                        : cosmetJson ? parseCosmetJson(raw, total) : parseProcessAnswer(raw);
+                transport = null;
+                if (answers == null || parsed.size() > answers.size()) answers = parsed;
+                int expected = 0;
+                for (Sentence s : sentences) if (!s.isInclude()) expected++;
+                int got = 0;
+                for (Sentence s : sentences) if (!s.isInclude() && parsed.containsKey(s.index)) got++;
+                if (got >= expected) break;
+                observer.onLog("Processo: risposta con " + got + "/" + expected + " passi misurati"
+                        + (attempt < ATTEMPTS_PER_SENTENCE ? ", secondo tentativo con promemoria di formato." : "."));
+            } catch (IOException e) {
+                transport = e;
+                observer.onLog("Processo: errore LLM (" + e.getMessage() + ")" + (attempt < ATTEMPTS_PER_SENTENCE ? ", retry." : "."));
+            }
+        }
+        if (answers == null) {
+            throw transport != null ? transport : new IOException("risposta della misura per processo non interpretabile");
+        }
+
+        // domanda mirata (solo PROCESS): una chiamata per le righe in cui l'Entry attesa manca
+        if (!cosmet) {
+            java.util.Map<Integer, String> reasons = new java.util.LinkedHashMap<>();
+            for (int i = 0; i < total; i++) {
+                Sentence s = sentences.get(i);
+                List<Movement> ms = answers.get(s.index);
+                if (s.isInclude() || ms == null || ms.isEmpty()) continue;
+                Hint h = sentenceHints.get(i);
+                Movement m = ms.get(0);
+                if (expectsEntryButNone(h, m)) reasons.put(s.index, reaskReason(h));
+            }
+            if (!reasons.isEmpty()) {
+                observer.checkCancelled();
+                try {
+                    String raw = llm.call(system, CosmicPrompts.userReaskProcess(user, reasons), CosmicPrompts.SCHEMA_PROCESS);
+                    java.util.Map<Integer, List<Movement>> second = parseProcessAnswer(raw);
+                    for (Integer idx : reasons.keySet()) {
+                        List<Movement> ms = second.get(idx);
+                        if (ms != null && !ms.isEmpty() && "E".equals(ms.get(0).type)) {
+                            answers.put(idx, ms);
+                            observer.onLog("Passo " + idx + "/" + total + ": Entry confermata alla seconda domanda mirata.");
+                        }
+                    }
+                } catch (IOException e) {
+                    observer.onLog("Seconda domanda per processo non riuscita (" + e.getMessage() + "), tengo la prima risposta.");
+                }
+            }
+        }
+
+        int step = 0;
+        for (int i = 0; i < total; i++) {
+            Sentence s = sentences.get(i);
+            Hint h = sentenceHints.get(i);
+            if (s.isInclude()) {
+                SubProcess inc = new SubProcess();
+                inc.step = ++step;
+                inc.description = s.text;
+                result.functionalProcess.subProcesses.add(inc);
+                result.labels.add(s.label);
+                hints.add(Hint.NONE);
+                continue;
+            }
+            List<Movement> ms = answers.get(s.index);
+            if (ms == null || ms.isEmpty()) {
+                SubProcess sp = new SubProcess();
+                sp.step = ++step;
+                sp.description = s.text;
+                sp.unmeasured = true;
+                result.failed.add(s.index + ". " + s.text);
+                observer.onLog("Frase " + s.index + "/" + total + " NON misurata (assente nella risposta per processo): " + abbreviate(s.text, 90));
+                result.functionalProcess.subProcesses.add(sp);
+                result.labels.add(s.label);
+                hints.add(h);
+                continue;
+            }
+            for (Movement raw : ms) {
+                Movement m = enforceRules(s, h, raw, user, total, result, false);
+                SubProcess sp = new SubProcess();
+                sp.step = ++step;
+                sp.description = s.text;
+                sp.dataMovementType = m.type;
+                sp.dataGroup = m.dataGroup;
+                sp.objectOfInterest = m.objectOfInterest;
+                sp.functionalUser = m.functionalUser;
+                if (sp.functionalUser == null && "E".equals(m.type)) sp.functionalUser = firstActor(s.actorHint);
+                result.functionalProcess.subProcesses.add(sp);
+                result.labels.add(s.label);
+                hints.add(h);
+            }
+        }
+    }
+
+    /** Risposta JSON della misura per processo: numero del passo -&gt; movimento (al piu' uno). Passi illeggibili assenti. */
+    @SuppressWarnings("unchecked")
+    static java.util.Map<Integer, List<Movement>> parseProcessAnswer(String raw) {
+        java.util.Map<Integer, List<Movement>> out = new java.util.LinkedHashMap<>();
+        if (raw == null) return out;
+        String content = stripFences(raw).trim();
+        for (String candidate : balancedObjects(content)) {
+            Map<String, Object> root;
+            try {
+                root = MiniJsonParser.parseObject(candidate.replaceAll(",\\s*([}\\]])", "$1"));
+            } catch (RuntimeException e) {
+                continue;
+            }
+            Object steps = root.get("steps");
+            if (!(steps instanceof List)) continue;
+            for (Object o : (List<Object>) steps) {
+                if (!(o instanceof Map)) continue;
+                Map<String, Object> m = (Map<String, Object>) o;
+                Integer idx = stepNumber(m.get("step"));
+                if (idx == null) continue;
+                Object dmRaw = firstPresent(m, "dataMovementType", "dataMovement", "movement", "dm", "type");
+                String type = canonicalMovement(dmRaw == null ? null : String.valueOf(dmRaw));
+                if (INVALID.equals(type)) continue;
+                List<Movement> one = new ArrayList<>(1);
+                one.add(new Movement(nullIfBlank(asText(firstPresent(m, "functionalUser", "fu"))), type,
+                        nullIfBlank(asText(firstPresent(m, "dataGroup", "dg"))), nullIfBlank(asText(firstPresent(m, "objectOfInterest", "ooi")))));
+                out.put(idx, one);
+            }
+            if (!out.isEmpty()) return out;
+        }
+        return out;
+    }
+
+    /** Risposta JSON del braccio C2: passo -&gt; movimenti (piu' di uno ammesso); "countedOnlyOnce" su un Exit = messaggio. */
+    @SuppressWarnings("unchecked")
+    static java.util.Map<Integer, List<Movement>> parseCosmetJson(String raw, int total) {
+        java.util.Map<Integer, List<Movement>> out = new java.util.LinkedHashMap<>();
+        if (raw == null) return out;
+        for (String candidate : balancedObjects(stripFences(raw).trim())) {
+            Map<String, Object> root;
+            try {
+                root = MiniJsonParser.parseObject(candidate.replaceAll(",\\s*([}\\]])", "$1"));
+            } catch (RuntimeException e) {
+                continue;
+            }
+            Object list = root.get("movements");
+            if (!(list instanceof List)) continue;
+            for (Object o : (List<Object>) list) {
+                if (!(o instanceof Map)) continue;
+                Map<String, Object> m = (Map<String, Object>) o;
+                Integer idx = stepNumber(m.get("step"));
+                if (idx == null || idx < 1 || idx > total) continue;
+                Object dmRaw = firstPresent(m, "dataMovementType", "dataMovement", "movement", "dm", "type");
+                String type = canonicalMovement(dmRaw == null ? null : String.valueOf(dmRaw));
+                if (INVALID.equals(type)) continue;
+                String dg = nullIfBlank(asText(firstPresent(m, "dataGroup", "dg")));
+                String ooi = nullIfBlank(asText(firstPresent(m, "objectOfInterest", "ooi")));
+                if ("X".equals(type) && Boolean.TRUE.equals(m.get("countedOnlyOnce"))) {
+                    dg = "Messages";
+                    ooi = "Message";
+                }
+                List<Movement> ms = out.computeIfAbsent(idx, k -> new ArrayList<>());
+                if (type == null) {
+                    if (ms.isEmpty()) ms.add(new Movement(null, null, null, null));
+                    continue;
+                }
+                ms.removeIf(x -> x.type == null);
+                ms.add(new Movement(nullIfBlank(asText(firstPresent(m, "functionalUser", "fu"))), type, dg, ooi));
+            }
+            if (!out.isEmpty()) return out;
+        }
+        return out;
+    }
+
+    private static Integer stepNumber(Object o) {
+        if (o == null) return null;
+        if (o instanceof Number) return ((Number) o).intValue();
+        Matcher m = Pattern.compile("^\\s*(\\d+)").matcher(String.valueOf(o));
+        return m.find() ? Integer.valueOf(m.group(1)) : null;
+    }
+
+    /** Movimento di [CosMet] in un punto qualunque della riga: "[FU (..) - ]DG (..) - OOI (..) - Entry". */
+    private static final Pattern COSMET_MOVEMENT = Pattern.compile(
+            "(?i)(?:FU\\s*\\(([^)]*)\\)\\s*[-\u2013\u2014]\\s*)?DG\\s*\\(([^)]*)\\)\\s*[-\u2013\u2014]\\s*OOI\\s*\\(([^)]*)\\)\\s*[-\u2013\u2014]\\s*(?:\\*\\*)?\\s*(Entry|Exit|Read|Write|Delete)\\b");
+    /** Numero del passo all'inizio della riga (dopo aver tolto le barre di tabella e il grassetto): "3. ...", "3 ...", "| 3 | ...". */
+    private static final Pattern COSMET_STEP_START = Pattern.compile("^(\\d+)(?:[.)]|\\s|$)");
+
+    /**
+     * Report di [CosMet] (Fig. 12, p. 8; few-shot di prompt.py): righe "N. frase" seguite da una o piu' righe "FU (..) - DG (..) - OOI (..) -
+     * Entry." oppure "No data movement.". Come {@code print_analysis} di functions.py la lettura si ferma a "### Explanation of Data
+     * Movements" e un passo puo' avere piu' movimenti.
+     *
+     * <p><b>Lettura tollerante</b> (fase 3, scelta di progetto): con gpt-oss-20b il prompt di [CosMet] produce spesso il movimento sulla
+     * stessa riga del passo ("1. Hotel manager - DG (Room ID) - OOI (Room) - Entry.") o una tabella markdown ("| 3 | frase | DG (..) - OOI
+     * (..) - Read | ..."). {@code print_analysis} perde quelle righe (riconosce un movimento solo se la riga comincia con "FU (" o "DG (");
+     * qui si leggono: il numero del passo e' la prima cella o l'inizio della riga, i movimenti si cercano in tutta la riga. Cosi' il confronto
+     * misura il prompt, non il formato. Esito della lettura alla lettera nella batteria del 2026-12-18 ({@code out/fase3/granularita}).</p>
+     */
+    static java.util.Map<Integer, List<Movement>> parseCosmetReport(String raw, int total) {
+        java.util.Map<Integer, List<Movement>> out = new java.util.LinkedHashMap<>();
+        if (raw == null) return out;
+        Integer current = null;
+        for (String rawLine : stripFences(raw).split("\\r?\\n")) {
+            String line = rawLine.trim();
+            if (line.startsWith("### Explanation of Data Movements")) break;
+            String body = line.replace("**", "").replaceAll("^[|\\s]+", "").replaceFirst("^[-*]\\s+", "").trim();
+            if (body.isEmpty()) continue;
+            Matcher st = COSMET_STEP_START.matcher(body);
+            if (st.find()) {
+                int n = Integer.parseInt(st.group(1));
+                current = n >= 1 && n <= total ? n : null;
+            }
+            if (current == null) continue;
+            Matcher mv = COSMET_MOVEMENT.matcher(body);
+            boolean any = false;
+            while (mv.find()) {
+                String type = canonicalMovement(mv.group(4));
+                if (INVALID.equals(type) || type == null) continue;
+                String dg = nullIfBlank(mv.group(2));
+                String ooi = nullIfBlank(mv.group(3));
+                String tail = body.substring(mv.end()).toLowerCase(java.util.Locale.ROOT);
+                if ("X".equals(type) && tail.contains("counted only once")) {
+                    dg = "Messages";
+                    ooi = "Message";
+                }
+                if (!any) out.computeIfAbsent(current, k -> new ArrayList<>()).removeIf(m -> m.type == null);
+                any = true;
+                out.get(current).add(new Movement(nullIfBlank(mv.group(1)), type, dg, ooi));
+            }
+            if (!any && NO_DM_TEXT.matcher(body).matches() && !out.containsKey(current)) {
+                List<Movement> none = new ArrayList<>(1);
+                none.add(new Movement(null, null, null, null));
+                out.put(current, none);
+            }
+        }
+        return out;
     }
 
     // ======================================================================

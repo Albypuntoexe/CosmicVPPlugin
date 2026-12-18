@@ -488,8 +488,12 @@ public final class CosmicAiService {
     // Il loop principale (thread di lavoro)
     // ----------------------------------------------------------------------
 
+    /** v10.1.1 (P-10.1.3): tempo passato dall'utente sul dialogo dell'ambito nell'ultima analisi, riportato a parte nei tempi. */
+    private volatile long scopeWaitMs;
+
     private void runPipeline(String text, String projectName, CosmicAnalysisListener ui) throws Exception {
         final long t0 = System.currentTimeMillis();
+        scopeWaitMs = 0;
 
         // --- v6.0: se l'LLM locale e' spento NON si inizia nulla (ne' sessione, ne' diagrammi, ne' .cosmic.json) ---
         // v10.0: il controllo viene PRIMA della lettura della struttura, che dalla v10.0 usa l'LLM
@@ -516,8 +520,10 @@ public final class CosmicAiService {
         pendingStructure = StructureRecord.of(read, text, outOfScope);
 
         final int total = chunks.size();
+        scopeWaitMs = Math.round(read.scopeWaitSeconds * 1000);
         postLog(ui, "Struttura letta dall'LLM: " + total + " use case in " + formatDuration(Math.round(read.seconds * 1000)) + " ("
-                + read.llmCalls + " chiamate; passo 1 " + Math.round(read.pass1Seconds) + " s).");
+                + read.llmCalls + " chiamate; passo 1 " + Math.round(read.pass1Seconds) + " s"
+                + (scopeWaitMs > 0 ? "; in piu' " + formatDuration(scopeWaitMs) + " sul dialogo dell'ambito di misura" : "") + ").");
         if (!outOfScope.isEmpty()) {
             postLog(ui, "Ambito di misura scelto: " + (total - outOfScope.size()) + " use case su " + total + "; fuori ambito (nel modello e nei "
                     + "diagrammi, senza misura): " + outOfScope + ".");
@@ -795,7 +801,16 @@ public final class CosmicAiService {
 
     /** Il motore di misura (vedi {@link UseCaseMeasurer}) collegato all'LLM e allo Step 1 (Split) di questo servizio. */
     private UseCaseMeasurer newMeasurer(List<UseCaseChunk> chunks, UseCaseMeasurer.Hooks hooks) {
-        return new UseCaseMeasurer(chunks, lastSectionScenarios, this::callLlmWithRetry, this::splitScenarioPart, hooks, MAX_CHUNK_CHARS);
+        // v10.1 (fase 3) - la misura passa lo schema JSON della risposta attesa; lo usa solo se MeasureConfig lo chiede
+        CosmicMicroLoop.LlmCall measureCall = new CosmicMicroLoop.LlmCall() {
+            @Override public String call(String systemPrompt, String userPrompt) throws IOException, InterruptedException {
+                return callLlmWithRetry(systemPrompt, userPrompt, null);
+            }
+            @Override public String call(String systemPrompt, String userPrompt, String jsonSchema) throws IOException, InterruptedException {
+                return callLlmWithRetry(systemPrompt, userPrompt, jsonSchema);
+            }
+        };
+        return new UseCaseMeasurer(chunks, lastSectionScenarios, measureCall, this::splitScenarioPart, hooks, MAX_CHUNK_CHARS);
     }
 
     /**
@@ -841,14 +856,13 @@ public final class CosmicAiService {
      * v6.2 - Versione del plugin e riepilogo dei comportamenti attesi, scritti nel log di ogni Analizza / Rimisura e nel
      * messaggio di caricamento: e' l'unico modo di sapere QUALE jar sta girando su VP (se manca, e' una build precedente).
      */
-    public static final String PLUGIN_VERSION = "10.0";
+    public static final String PLUGIN_VERSION = "10.1.1";
     /**
      * Una riga sulle novita' di QUESTA versione (dalla v8.1 niente storico nel log, P-8.0.4). Lo storico delle versioni e' nel DIARIO_TESI.
      */
-    public static final String BUILD_FEATURES = "novita': la struttura del documento (use case, attori, include, extend, aree, righe dello "
-            + "scenario) la legge l'LLM (LlmStructureReader: elenco, una chiamata per use case, verifica di ogni prova sul testo) al posto del "
-            + "chunker; ambito di misura scelto dall'utente dopo l'elenco; segnalazioni dei difetti del documento nel log e nella validazione; "
-            + "validazione modello vs requisiti sulle prove del testo; misura e regole grafiche invariate";
+    public static final String BUILD_FEATURES = "novita': il passo 2c della struttura (extend dalla Entry Condition) parte anche sugli id "
+            + "scritti senza gli zeri iniziali (P-10.1.1); nel dialogo dell'ambito lo use case che apre un'area sta nella sezione dei suoi use "
+            + "case (P-10.1.2); tempi della lettura senza l'attesa sul dialogo (P-10.1.3); misura e regole grafiche invariate";
 
     /** v6.2 - "Spazi" esotici che l'LLM copia dal .docx: NBSP, U+202F (stretto), spazi larghi, ideografico. */
     private static final java.util.regex.Pattern EXOTIC_SPACES = java.util.regex.Pattern.compile(
@@ -1078,7 +1092,9 @@ public final class CosmicAiService {
                .append(processed).append("/").append(total).append(" use case");
             if (lastReport != null) sum.append(", ").append(lastReport.totalCfp).append(" CFP totali");
             sum.append(", ").append(violations).append(" con violazioni COSMIC, ")
-               .append(failures).append(" non misurati, in ").append(formatDuration(System.currentTimeMillis() - t0)).append(".");
+               .append(failures).append(" non misurati, in ").append(formatDuration(System.currentTimeMillis() - t0));
+            if (scopeWaitMs > 0) sum.append(" (di cui ").append(formatDuration(scopeWaitMs)).append(" sul dialogo dell'ambito di misura)");   // v10.1.1, P-10.1.3
+            sum.append(".");
             ui.onLog(sum.toString());
             if (!result.failedIds.isEmpty()) ui.onLog("Use case non misurati: " + String.join(", ", result.failedIds));
             if (!result.notReached.isEmpty()) {
@@ -2787,6 +2803,15 @@ public final class CosmicAiService {
      * </ul>
      */
     private String callLlmWithRetry(String systemPrompt, String userText) throws IOException, InterruptedException {
+        return callLlmWithRetry(systemPrompt, userText, null);
+    }
+
+    /**
+     * v10.1 (fase 3) - Chiamata della MISURA (Split compreso) con i parametri di {@link MeasureConfig}: temperatura, top_p, sforzo di
+     * ragionamento e, se la configurazione lo chiede e la chiamata ne ha uno, lo schema JSON della risposta ({@code jsonSchema}, null per le
+     * risposte testuali). Con la configurazione di default la richiesta e' identica a quella di sempre.
+     */
+    private String callLlmWithRetry(String systemPrompt, String userText, String jsonSchema) throws IOException, InterruptedException {
         IOException last = null;
         boolean freeRetryUsed = false;
         int attempt = 1;
@@ -2794,7 +2819,10 @@ public final class CosmicAiService {
             checkCancelled();
             final long started = System.currentTimeMillis();
             try {
-                return extractAssistantContent(callLlm(CosmicPrompts.withFormatRule(systemPrompt), userText));   // v7.4: regola di formato in testa
+                List<String[]> messages = new ArrayList<>();
+                messages.add(new String[]{"system", CosmicPrompts.withFormatRule(systemPrompt)});   // v7.4: regola di formato in testa
+                messages.add(new String[]{"user", userText});
+                return extractAssistantContent(callLlmMessages(messages, MeasureConfig.current(), jsonSchema));
             } catch (LlmConfigException e) {
                 throw e;    // URL non valido: riprovare non serve
             } catch (LlmHttpException e) {
@@ -2859,17 +2887,21 @@ public final class CosmicAiService {
         if (l != null) postLog(l, message); else System.out.println("[COSMIC AI][llm] " + message);
     }
 
-    private String callLlm(String systemPrompt, String userText) throws IOException, InterruptedException {
-        List<String[]> messages = new ArrayList<>();
-        messages.add(new String[]{"system", systemPrompt});
-        messages.add(new String[]{"user", userText});
-        return callLlmMessages(messages);
+    private String callLlmMessages(List<String[]> messages) throws IOException, InterruptedException {
+        return callLlmMessages(messages, null, null);
     }
 
-    private String callLlmMessages(List<String[]> messages) throws IOException, InterruptedException {
+    /**
+     * v10.1 (fase 3) - Osservatore delle richieste e risposte grezze della misura (solo per l'harness, che le registra su disco: usage,
+     * ragionamento). Null nel plugin.
+     */
+    public static volatile java.util.function.BiConsumer<String, String> exchangeObserver;
+
+    /** @param measure parametri della misura ({@link MeasureConfig}); null = richiesta di sempre (chat) */
+    private String callLlmMessages(List<String[]> messages, MeasureConfig measure, String jsonSchema) throws IOException, InterruptedException {
         // Le impostazioni si rileggono a ogni richiesta: una modifica nella tab "Impostazioni" vale dalla chiamata successiva.
         CosmicSettings.Snapshot cfg = CosmicSettings.load();
-        String requestBody = buildChatCompletionRequestJson(cfg.modelName, messages);
+        String requestBody = buildChatCompletionRequestJson(cfg.modelName, messages, measure, jsonSchema);
         HttpRequest.Builder builder;
         try {
             builder = HttpRequest.newBuilder().uri(URI.create(cfg.endpointUrl));
@@ -2884,13 +2916,27 @@ public final class CosmicAiService {
         }
         HttpRequest request = builder.build();
         HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        java.util.function.BiConsumer<String, String> obs = exchangeObserver;
+        if (obs != null) obs.accept(requestBody, response.statusCode() + " " + response.body());
         if (response.statusCode() / 100 != 2) throw new LlmHttpException(response.statusCode(), response.body());
         return response.body();
     }
 
-    private String buildChatCompletionRequestJson(String model, List<String[]> messages) {
+    private String buildChatCompletionRequestJson(String model, List<String[]> messages, MeasureConfig measure, String jsonSchema) {
         StringBuilder sb = new StringBuilder();
-        sb.append("{\"model\":\"").append(escapeJson(model)).append("\",\"temperature\":0,\"stream\":false,\"messages\":[");
+        if (measure == null || MeasureConfig.DEFAULT.tag().equals(measure.tag()) && (jsonSchema == null || !measure.jsonSchema)) {
+            sb.append("{\"model\":\"").append(escapeJson(model)).append("\",\"temperature\":0,\"stream\":false,\"messages\":[");
+        } else {
+            // v10.1 (fase 3) - parametri della misura (MeasureConfig); i campi non impostati non si inviano
+            sb.append("{\"model\":\"").append(escapeJson(model)).append("\",\"temperature\":").append(measure.temperature);
+            if (measure.topP != null) sb.append(",\"top_p\":").append(measure.topP);
+            if (measure.reasoningEffort != null) sb.append(",\"reasoning_effort\":\"").append(escapeJson(measure.reasoningEffort)).append('"');
+            if (measure.jsonSchema && jsonSchema != null) {
+                sb.append(",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"out\",\"strict\":true,\"schema\":")
+                  .append(jsonSchema).append("}}");
+            }
+            sb.append(",\"stream\":false,\"messages\":[");
+        }
         for (int i = 0; i < messages.size(); i++) {
             if (i > 0) sb.append(',');
             sb.append("{\"role\":\"").append(messages.get(i)[0]).append("\",\"content\":\"")
