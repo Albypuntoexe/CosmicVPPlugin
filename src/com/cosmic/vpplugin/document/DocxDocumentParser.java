@@ -30,7 +30,7 @@ import java.util.zip.ZipFile;
  * e delle risposte dell'LLM mappate su "UC1/FP1".
  *
  * Questo parser invece legge l'XML in streaming (word/document.xml pesa ~4,6 MB) e produce un testo che
- * PRESERVA LA STRUTTURA, in un formato che {@link UseCaseChunker} sa interpretare e che coincide con quello
+ * PRESERVA LA STRUTTURA, in un formato che la lettura della struttura (fino alla v9.4 {@code UseCaseChunker}) sa interpretare e che coincide con quello
  * degli esempi 7-14 del prompt di Split del professore:
  *
  *  - paragrafi con stile Titolo/Heading N  ->  riga "#" (N volte) + testo   (gerarchia modulo / gruppo / use case)

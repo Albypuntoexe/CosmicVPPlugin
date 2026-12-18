@@ -98,7 +98,7 @@ public final class CosmicCalculator {
                 // violazione (i suoi passi sono contati nei figli concreti / negli use case che lo includono)
                 if (!uc.isMeasurable()) {
                     ucReport.measurable = false;
-                    ucReport.role = uc.abstractUc ? "abstract" : "fragment";
+                    ucReport.role = uc.abstractUc ? "abstract" : (uc.fragment ? "fragment" : "out-of-scope");
                     areaReport.useCases.add(ucReport);
                     continue;
                 }

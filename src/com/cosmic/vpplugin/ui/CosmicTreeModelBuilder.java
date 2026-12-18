@@ -175,7 +175,8 @@ public final class CosmicTreeModelBuilder {
             // v7.0 - niente "0 CFP" per cio' che non e' un processo funzionale: si dice COSA e' e DOVE viene misurato.
             ucLabel.append(" -> ").append(uc.abstractUc
                     ? "ASTRATTO (non misurato: contano i casi d'uso figli)"
-                    : "frammento incluso (misurato dentro gli use case che lo includono)");
+                    : uc.fragment ? "frammento incluso (misurato dentro gli use case che lo includono)"
+                    : "fuori dall'ambito di misura scelto (non misurato)");
         }
         if (uc.subsystem != null && !uc.subsystem.isBlank()) {
             ucLabel.append("  (subsystem: ").append(uc.subsystem).append(")");

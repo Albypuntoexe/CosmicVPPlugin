@@ -94,6 +94,8 @@ public final class UseCaseMeasurer {
         public boolean unusable;
         public int sentences;
         public int failedSentences;
+        /** v10.0 (SPECIFICA C8) - Lo use case e' fuori dall'ambito di misura scelto dall'utente: nessuna misura propria. */
+        public boolean outOfScope;
         /** Esito "seminato" dalla Rimisura da VP (ruolo noto, nessun corpo): il corpo si misura solo se un chiamante ne ha bisogno. */
         boolean seeded;
 
@@ -458,19 +460,61 @@ public final class UseCaseMeasurer {
     /** Inserisce nel corpo i corpi (gia' misurati) degli use case richiamati dalle sue righe di include. */
     private IncludedMovements.Report insertIncluded(final UseCaseChunk chunk, FunctionalProcess body, List<String> notes) throws InterruptedException {
         final Map<String, FunctionalProcess> resolved = new HashMap<>();
+        final Map<String, String> idByTarget = new HashMap<>();
         for (SubProcess sp : body.subProcesses) {
             String target = UseCaseChunk.includeTargetOf(sp.description);
             if (target == null || resolved.containsKey(target)) continue;
-            UseCaseChunk inc = resolve(target);
+            UseCaseChunk inc = includeTarget(chunk, target, notes);
             FunctionalProcess b = null;
             if (inc != null && !inc.id.equals(chunk.id) && !visiting.contains(inc.id)) b = bodyOf(inc.id);
             else if (inc != null) b = bodies.get(inc.id);     // ospite di uno scenario di sezione: il suo corpo e' gia' pronto
             resolved.put(target, b);
+            if (inc != null) idByTarget.put(target, inc.id);
         }
-        return IncludedMovements.insert(body, resolved::get, ref -> {
+        return IncludedMovements.insert(body, resolved::get, ref -> idByTarget.getOrDefault(ref, ref), notes);
+    }
+
+    /**
+     * v10.0 (fase 2, passo 0.4; P-9.4.13) - Lo use case richiamato da una riga "Include X" si risolve attraverso le relazioni include della
+     * struttura (quelle dello use case e dei suoi padri astratti), non solo con l'id scritto nella riga: con un id doppio (Albergate: UC-PRE-01 per
+     * Book a room e Search for available rooms) il testo e' ambiguo, la relazione no. Una riga di include senza la relazione corrispondente
+     * (per esempio un include condizionale convertito in extend, SPECIFICA S2) non si espande, e si annota.
+     */
+    private UseCaseChunk includeTarget(UseCaseChunk chunk, String written, List<String> notes) {
+        String key = ScenarioExpander.normalizeId(written);
+        List<UseCaseChunk> candidates = new ArrayList<>();
+        List<String> refs = new ArrayList<>(chunk.includedIds);
+        for (String p : parentsOf(chunk.id)) {
+            UseCaseChunk parent = byId.get(p);
+            if (parent != null) refs.addAll(parent.includedIds);
+        }
+        for (String ref : refs) {
             UseCaseChunk c = resolve(ref);
-            return c == null ? ref : c.id;
-        }, notes);
+            if (c != null && baseIdKey(c.id).equals(key) && !candidates.contains(c)) candidates.add(c);
+        }
+        if (candidates.size() == 1) return candidates.get(0);
+        if (candidates.size() > 1) {
+            if (notes != null) notes.add("Riga di include di [" + written + "]: piu' use case inclusi con quell'id " + idsOf(candidates)
+                    + "; si usa il primo.");
+            return candidates.get(0);
+        }
+        UseCaseChunk byText = resolve(written);
+        if (byText != null && notes != null) {
+            notes.add("Riga di include di [" + written + "] senza la relazione <<include>> nella struttura del documento (convertita in extend o "
+                    + "non dichiarata): non espansa (SPECIFICA S2, fase 2).");
+        }
+        return null;
+    }
+
+    /** Chiave dell'id senza il suffisso degli id doppi ("UC-PRE-01~2" -> "UC-PRE-01"). */
+    private static String baseIdKey(String id) {
+        return ScenarioExpander.normalizeId(id == null ? "" : id.replaceFirst("~\\d+$", ""));
+    }
+
+    private static String idsOf(List<UseCaseChunk> cs) {
+        List<String> ids = new ArrayList<>();
+        for (UseCaseChunk c : cs) ids.add(c.id);
+        return ids.toString();
     }
 
     /** Registra nello scenario (e quindi nel modello, {@code UseCase.inlinedFragmentIds}) gli use case i cui movimenti sono stati inseriti. */

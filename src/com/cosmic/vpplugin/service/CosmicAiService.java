@@ -8,7 +8,12 @@ import com.cosmic.vpplugin.calculator.CosmicCalculator.UseCaseReport;
 import com.cosmic.vpplugin.document.ActorCatalog;
 import com.cosmic.vpplugin.document.DocumentParserFactory;
 import com.cosmic.vpplugin.document.UseCaseChunk;
-import com.cosmic.vpplugin.document.UseCaseChunker;
+import com.cosmic.vpplugin.document.DocumentStructure;
+import com.cosmic.vpplugin.document.LlmStructureReader;
+import com.cosmic.vpplugin.document.LmStudioStructureClient;
+import com.cosmic.vpplugin.document.StructureRecord;
+import com.cosmic.vpplugin.document.StructureResult;
+import com.cosmic.vpplugin.document.TextAnchor;
 import com.cosmic.vpplugin.generator.UseCaseDescription;
 import com.cosmic.vpplugin.generator.UseCaseDiagramGenerator;
 import com.cosmic.vpplugin.generator.VisualFeedbackApplier;
@@ -93,8 +98,10 @@ import java.util.function.Consumer;
  *   <li>persistenza del modello COSMIC nel file .vpp e riconciliazione all'apertura ({@link ProjectModelStore});</li>
  *   <li>configurazione dell'LLM da {@link CosmicSettings} (niente piu' parametri -Dcosmic.llm.*).</li>
  * </ul>
- * L'IDENTITA' dello use case (ID, nome, sottosistema, attori, include) viene dal pre-parsing del documento
- * ({@link UseCaseChunker}) e non transita mai dall'LLM: non puo' piu' essere persa o rimappata su "UC1/FP1".
+ * v10.0 (fase 2 del refactoring "struttura all'LLM") - La STRUTTURA del documento (use case con id e nome come scritti, attori, include,
+ * extend, aree, righe dello scenario) la legge l'LLM con {@link LlmStructureReader}, e il codice la verifica sul testo: nel modello entra
+ * solo cio' che ha una prova ritrovata nel documento (SPECIFICA S1-S5). Fino alla v9.4 la leggeva {@code UseCaseChunker} con regole
+ * costruite sul modello di tabella di Albergate (P-9.4.2, P-9.4.5). Dopo l'elenco l'utente sceglie l'ambito di misura (SPECIFICA C8).
  * Ogni chiamata contiene un solo use case (in media ~1.300 caratteri): niente piu' "Context Window Exceeded".
  *
  * <h3>Threading</h3>
@@ -191,6 +198,10 @@ public final class CosmicAiService {
     private volatile List<UseCaseChunk.SectionScenario> lastSectionScenarios = Collections.emptyList();
     /** v7.1 - Attori del documento (nomi canonici + gerarchia di specializzazione) dell'ULTIMO documento analizzato; null se non c'e' (modello caricato da file). */
     private volatile ActorCatalog lastActorCatalog;
+    /** v10.0 - Registrazione della lettura della struttura (testo, prove, segnalazioni, ambito): sidecar e validazione; null nei file < 10.0. */
+    private volatile StructureRecord lastStructure;
+    /** v10.0 - Struttura appena letta, in attesa dell'avvio della sessione (beginSession la rende {@link #lastStructure}). */
+    private volatile StructureRecord pendingStructure;
     /** Ultimo progetto per cui e' stato loggato il percorso del sidecar (per non ripetere la riga a ogni salvataggio). */
     private IProject lastPersistLogged;
     private UseCaseDiagramGenerator activeGenerator;
@@ -480,41 +491,55 @@ public final class CosmicAiService {
     private void runPipeline(String text, String projectName, CosmicAnalysisListener ui) throws Exception {
         final long t0 = System.currentTimeMillis();
 
-        // --- Smart chunking: un chunk per use case, con ID/nome originali ---
-        UseCaseChunker.ChunkingResult chunking = UseCaseChunker.chunk(text);
+        // --- v6.0: se l'LLM locale e' spento NON si inizia nulla (ne' sessione, ne' diagrammi, ne' .cosmic.json) ---
+        // v10.0: il controllo viene PRIMA della lettura della struttura, che dalla v10.0 usa l'LLM
+        String unreachable = preflightLlm();
+        if (unreachable != null) throw new LlmUnreachableException(unreachable);
+
+        // --- v10.0 (fase 2 del refactoring): la struttura del documento la legge l'LLM (LlmStructureReader), il codice la verifica sul testo ---
+        final Set<Integer> chosen = new HashSet<>();
+        final int[] listedCount = {0};
+        StructureResult read = readStructure(text, ui, listed -> {
+            listedCount[0] = listed.size();
+            Set<Integer> sel = askMeasurementScope(ui, listed);
+            if (sel == null) throw new AnalysisCancelled();
+            chosen.addAll(sel);
+        });
+        DocumentStructure chunking = read.chunking;
         final List<UseCaseChunk> chunks = chunking.chunks;
         if (chunks.isEmpty()) throw new IOException("Nessun use case individuato nel documento.");
+        Set<String> outOfScope = new LinkedHashSet<>();
+        if (listedCount[0] == chunks.size()) {
+            for (int i = 0; i < chunks.size(); i++) if (!chosen.contains(i)) outOfScope.add(chunks.get(i).id);
+        }
+        // diventa la struttura del progetto solo all'avvio della sessione (beginSession): se l'analisi si ferma prima, modello e sidecar restano
+        pendingStructure = StructureRecord.of(read, text, outOfScope);
 
         final int total = chunks.size();
-        postLog(ui, "Individuati " + total + " use case (strategia: " + chunking.strategy + ").");
+        postLog(ui, "Struttura letta dall'LLM: " + total + " use case in " + formatDuration(Math.round(read.seconds * 1000)) + " ("
+                + read.llmCalls + " chiamate; passo 1 " + Math.round(read.pass1Seconds) + " s).");
+        if (!outOfScope.isEmpty()) {
+            postLog(ui, "Ambito di misura scelto: " + (total - outOfScope.size()) + " use case su " + total + "; fuori ambito (nel modello e nei "
+                    + "diagrammi, senza misura): " + outOfScope + ".");
+        }
         int declaredExtensions = 0;
         for (UseCaseChunk c : chunks) declaredExtensions += c.extendsRefs.size();
-        if (declaredExtensions > 0) postLog(ui, "Extension points del documento: " + declaredExtensions + " relazioni <<extend>> individuate.");
-        for (String w : chunking.warnings) postLog(ui, "ATTENZIONE: " + w);
+        if (declaredExtensions > 0) postLog(ui, "Relazioni <<extend>> del documento: " + declaredExtensions + ".");
+        logStructureFindings(ui, read);
         lastActorCatalog = chunking.actors;
-        if (!chunking.sections.isEmpty()) {
-            postLog(ui, "Sezioni del documento (package, NON use case): " + chunking.sections.size() + ".");
-        }
         if (chunking.actors.hasHierarchy()) {
             StringBuilder h = new StringBuilder();
             for (String[] e : chunking.actors.edges()) h.append(h.length() == 0 ? "" : "; ").append(e[0]).append(" -> ").append(e[1]);
             postLog(ui, "Generalizzazione di attori riconosciuta (figlio -> genitore): " + h + ".");
         }
 
-        // --- v6.0: se l'LLM locale e' spento NON si inizia nulla (ne' sessione, ne' diagrammi, ne' .cosmic.json) ---
-        String unreachable = preflightLlm();
-        if (unreachable != null) throw new LlmUnreachableException(unreachable);
-
         // v7.0 - il motore decide COME misurare ogni use case (processi funzionali multipli, include di frammenti, generalizzazione) e
         // risolve le dipendenze in profondita': gli use case inclusi / i padri astratti si misurano PRIMA di chi li usa, ma gli use
         // case vengono scritti su VP nell'ordine del documento, come prima.
         final MeasureProgress progress = new MeasureProgress(ui, total);
         lastSectionScenarios = new ArrayList<>(chunking.sectionScenarios);
-        for (UseCaseChunk.SectionScenario sc : chunking.sectionScenarios) {
-            postLog(ui, "Scenario della sezione [" + sc.chunk.id + "] " + sc.chunk.name + ": misurato come processo funzionale con gli use case inclusi "
-                    + "espansi (v8.0, G-4)" + (sc.declaredId == null ? "." : "; la sua tabella porta l'id " + sc.declaredId + "."));
-        }
         final UseCaseMeasurer measurer = newMeasurer(chunks, progress);
+        final long tMeasure = System.currentTimeMillis();          // v10.0: la stima del tempo residuo non conta la lettura della struttura
 
         // v8.2 (P-8.1.5) - il ciclo e tutte le sue vie d'uscita sono in PipelineDriver (testato senza VP); qui solo i passi
         final int[] diagramCount = {0};
@@ -522,7 +547,16 @@ public final class CosmicAiService {
         PipelineDriver.Result result = PipelineDriver.run(chunks, MAX_CONSECUTIVE_FAILURES, new PipelineDriver.Steps() {
             @Override public UseCaseMeasurer.Outcome measure(UseCaseChunk chunk) throws Exception {
                 int i = index[0]++;
-                progress.begin(i, estimate(t0, i, total));
+                progress.begin(i, estimate(tMeasure, i, total));
+                if (outOfScope.contains(chunk.id)) {
+                    // v10.0 (SPECIFICA C8): fuori dall'ambito scelto dall'utente; resta nel modello e nei diagrammi senza misura propria
+                    UseCaseMeasurer.Outcome o = new UseCaseMeasurer.Outcome(chunk);
+                    UseCaseMeasurer.Role role = measurer.structuralRole(chunk.id);
+                    if (role != null) o.role = role;
+                    o.outOfScope = true;
+                    o.notes.add("Fuori dall'ambito di misura scelto dall'utente: non misurato (SPECIFICA C8).");
+                    return o;
+                }
                 progress.onStage(chunk, "Step 1/2: split");
                 return measurer.measure(chunk.id);
             }
@@ -555,6 +589,90 @@ public final class CosmicAiService {
         // --- Chiusura: la STESSA per ogni via d'uscita con la sessione avviata (non bloccante: invokeLater) ---
         analysisRunning.set(false);
         SwingUtilities.invokeLater(() -> finishSession(ui, result, total, t0));
+    }
+
+    // ----------------------------------------------------------------------
+    // v10.0 - Lettura della struttura con l'LLM (fase 2 del refactoring)
+    // ----------------------------------------------------------------------
+
+    /** Ragionamento della lettura della struttura: "medium" (P-9.4.10: "low" rinuncia sui documenti lunghi, "high" esaurisce i token). */
+    static final String STRUCTURE_REASONING = "medium";
+    /** Il passo 1 legge il documento intero in una chiamata (Albergate: 1-2 minuti, fino a ~11 con i passi 2): mai meno di 30 minuti. */
+    static final int STRUCTURE_MIN_TIMEOUT_SEC = 1800;
+
+    /**
+     * Legge la struttura del documento con {@link LlmStructureReader} (thread di lavoro). Client proprio, con endpoint, modello e chiave della
+     * tab Impostazioni ma parametri suoi (ragionamento "medium", temperatura 0, uscita vincolata da uno schema JSON): la misura resta con il suo
+     * client e i suoi parametri. Durante la lettura la UI riceve l'avanzamento ogni secondo (il passo 1 e' una sola chiamata lunga).
+     */
+    private StructureResult readStructure(String text, CosmicAnalysisListener ui, LlmStructureReader.ListingHook hook) throws Exception {
+        CosmicSettings.Snapshot cfg = CosmicSettings.load();
+        LmStudioStructureClient client = new LmStudioStructureClient(cfg.endpointUrl, cfg.modelName, STRUCTURE_REASONING,
+                Math.max(cfg.timeoutSec, STRUCTURE_MIN_TIMEOUT_SEC), cfg.hasApiKey() ? cfg.apiKey.trim() : null);
+        LlmStructureReader reader = new LlmStructureReader(client, new LlmStructureReader.Options(), m -> {
+            if (ui != null && !m.matches("^Passo 2: \\d+/\\d+ .*")) postLog(ui, "Struttura: " + m);
+        });
+        final long[] stageStart = {System.currentTimeMillis()};
+        final Object[] stage = {"Lettura della struttura del documento con l'LLM", 0, 0};
+        reader.setProgress((d, done, total) -> {
+            synchronized (stage) {
+                if (!d.equals(stage[0])) stageStart[0] = System.currentTimeMillis();
+                stage[0] = d;
+                stage[1] = done;
+                stage[2] = total;
+            }
+        });
+        reader.setListingHook(hook);
+        Timer[] ticker = new Timer[1];
+        if (ui != null) {
+            final long t0 = System.currentTimeMillis();
+            SwingUtilities.invokeLater(() -> {
+                ticker[0] = new Timer(1000, e -> {
+                    String d;
+                    int done, total;
+                    long since;
+                    synchronized (stage) {
+                        d = (String) stage[0];
+                        done = (Integer) stage[1];
+                        total = (Integer) stage[2];
+                        since = stageStart[0];
+                    }
+                    ui.onStructureProgress(d, done, total, (System.currentTimeMillis() - since) / 1000, (System.currentTimeMillis() - t0) / 1000);
+                });
+                ticker[0].setRepeats(true);
+                ticker[0].start();
+            });
+        }
+        try {
+            return reader.read(text);
+        } finally {
+            SwingUtilities.invokeLater(() -> {
+                if (ticker[0] != null) ticker[0].stop();
+            });
+        }
+    }
+
+    /**
+     * v10.0 (SPECIFICA C8) - L'ambito di misura lo sceglie l'utente dopo il passo 1: la UI mostra gli use case letti (per sezione) e restituisce
+     * le posizioni da misurare; null = l'utente ha annullato. Il plugin non lo deduce. Senza UI: tutti.
+     */
+    private Set<Integer> askMeasurementScope(CosmicAnalysisListener ui, List<LlmStructureReader.ListedUseCase> listed) throws Exception {
+        Set<Integer> all = new LinkedHashSet<>();
+        for (LlmStructureReader.ListedUseCase u : listed) all.add(u.position);
+        if (ui == null) return all;
+        final Object[] out = {all};
+        onEdtAndWait(() -> out[0] = ui.chooseMeasurementScope(listed));
+        @SuppressWarnings("unchecked") Set<Integer> chosen = (Set<Integer>) out[0];
+        return chosen;
+    }
+
+    /** v10.0 - Le segnalazioni della lettura nel log: un riepilogo per codice, poi una riga ciascuna (difetti del documento, verifiche). */
+    private void logStructureFindings(CosmicAnalysisListener ui, StructureResult read) {
+        if (read.findings.isEmpty()) return;
+        Map<String, Integer> byCode = new java.util.TreeMap<>();
+        for (StructureResult.Finding f : read.findings) byCode.merge(f.code, 1, Integer::sum);
+        postLog(ui, "Segnalazioni della lettura della struttura (" + read.findings.size() + ", anche in \"Valida modello vs requisiti\"): " + byCode + ".");
+        for (StructureResult.Finding f : read.findings) postLog(ui, "ATTENZIONE: " + f);
     }
 
     /** L'endpoint dell'LLM rifiuta le connessioni: si e' fermato prima di toccare qualunque cosa. */
@@ -723,14 +841,14 @@ public final class CosmicAiService {
      * v6.2 - Versione del plugin e riepilogo dei comportamenti attesi, scritti nel log di ogni Analizza / Rimisura e nel
      * messaggio di caricamento: e' l'unico modo di sapere QUALE jar sta girando su VP (se manca, e' una build precedente).
      */
-    public static final String PLUGIN_VERSION = "9.4";
+    public static final String PLUGIN_VERSION = "10.0";
     /**
      * Una riga sulle novita' di QUESTA versione (dalla v8.1 niente storico nel log, P-8.0.4). Lo storico delle versioni e' nel DIARIO_TESI.
      */
-    public static final String BUILD_FEATURES = "novita': etichette <<include>>/<<extend>> calcolate subito da VP (resetCaption, come i "
-            + "nomi di attori e subject) invece della richiesta differita; nessun diagramma chiuso o riaperto; connettori dritti di nuovo a due "
-            + "punti; a fine analisi forme e connettori riportati al piano e etichette ricalcolate, con il conteggio nel log; linea dei "
-            + "connettori attraverso le etichette (trasparenti); diagnostica dei pin dei connettori su tre diagrammi campione";
+    public static final String BUILD_FEATURES = "novita': la struttura del documento (use case, attori, include, extend, aree, righe dello "
+            + "scenario) la legge l'LLM (LlmStructureReader: elenco, una chiamata per use case, verifica di ogni prova sul testo) al posto del "
+            + "chunker; ambito di misura scelto dall'utente dopo l'elenco; segnalazioni dei difetti del documento nel log e nella validazione; "
+            + "validazione modello vs requisiti sulle prove del testo; misura e regole grafiche invariate";
 
     /** v6.2 - "Spazi" esotici che l'LLM copia dal .docx: NBSP, U+202F (stretto), spazi larghi, ideografico. */
     private static final java.util.regex.Pattern EXOTIC_SPACES = java.util.regex.Pattern.compile(
@@ -800,6 +918,7 @@ public final class CosmicAiService {
         modelProject = project;
         modelIdentity = ProjectIdentity.of(project);
         lastChunks = new ArrayList<>(chunks);
+        lastStructure = pendingStructure;
         knownUseCaseIds = new HashSet<>();
         for (UseCaseChunk c : chunks) knownUseCaseIds.add(c.id);
         lastReport = new CosmicCalculator().compute(model);
@@ -828,7 +947,9 @@ public final class CosmicAiService {
             List<UseCase> skeleton = new ArrayList<>();
             for (UseCaseChunk c : chunks) {
                 FunctionalArea area = model.findOrCreateArea(c.functionalAreaRef, c.functionalAreaName, c.subsystem);
-                UseCase uc = ModelAssembler.buildSkeleton(model, c, measurer.structuralRole(c.id), area, lastChunks, knownUseCaseIds, lastActorCatalog);
+                boolean outside = lastStructure != null && lastStructure.outOfScope.contains(c.id);
+                UseCase uc = ModelAssembler.buildSkeleton(model, c, measurer.structuralRole(c.id), outside, area, lastChunks, knownUseCaseIds,
+                        lastActorCatalog);
                 uc.specFingerprint = UseCaseDescription.fingerprint(uc.name,
                         UseCaseDescription.specificationOf(UseCaseDescription.build(uc), uc.id));
                 area.addUseCase(uc);
@@ -873,7 +994,8 @@ public final class CosmicAiService {
     /** v7.2 - "N CFP" solo per cio' che e' stato misurato; mai "0 CFP" per astratti, frammenti, contenitori o misure fallite. */
     static String cfpText(UseCaseReport r) {
         if (r == null) return "non misurato";
-        if (!r.measurable) return "abstract".equals(r.role) ? "astratto (non misurato)" : "frammento (misurato nei chiamanti)";
+        if (!r.measurable) return "abstract".equals(r.role) ? "astratto (non misurato)"
+                : "out-of-scope".equals(r.role) ? "fuori dall'ambito di misura" : "frammento (misurato nei chiamanti)";
         if (r.composite) return "contenitore (misurato negli use case inclusi)";
         return r.totalCfp > 0 ? r.totalCfp + " CFP" : "non misurato";
     }
@@ -1065,26 +1187,30 @@ public final class CosmicAiService {
     }
 
     /**
-     * Ricollega il documento dei requisiti a un modello gia' misurato: estrae il testo e lo divide in use case (stesso
-     * parser dell'analisi, NESSUNA chiamata all'LLM, quindi pochi secondi), lo salva nel sidecar e, se richiesto,
-     * esegue subito la validazione. Il risultato torna sull'EDT.
+     * Ricollega il documento dei requisiti a un modello gia' misurato: estrae il testo e ne legge la struttura (v10.0: con l'LLM, come
+     * l'analisi; richiede qualche minuto), la salva nel sidecar con il testo e le prove e, se richiesto, esegue subito la validazione. La
+     * misura non si rifa'. Il risultato torna sull'EDT.
      */
     public void attachRequirementsDocument(File file, Consumer<String> onResult, Consumer<Throwable> onError) {
         ensureExecutors();
         auxExecutor.submit(() -> {
             try {
                 String text = DocumentParserFactory.extractText(file);
-                UseCaseChunker.ChunkingResult chunking = UseCaseChunker.chunk(text);
-                if (chunking.chunks.isEmpty()) throw new IOException("Nessun use case individuato nel documento.");
+                CosmicAnalysisListener ui = uiListener();
+                StructureResult read = readStructure(text, ui, null);
+                if (read.chunking.chunks.isEmpty()) throw new IOException("Nessun use case individuato nel documento.");
                 SwingUtilities.invokeLater(() -> {
                     if (currentModel == null) { onError.accept(new IllegalStateException("Nessuna analisi eseguita.")); return; }
-                    lastChunks = new ArrayList<>(chunking.chunks);
-                    lastActorCatalog = chunking.actors;
+                    Set<String> outside = new LinkedHashSet<>();
+                    for (UseCase uc : currentModel.allUseCases()) if (uc.outOfScope) outside.add(uc.id);
+                    lastChunks = new ArrayList<>(read.chunking.chunks);
+                    lastActorCatalog = read.chunking.actors;
+                    lastStructure = StructureRecord.of(read, text, outside);
                     persistDirty = true;
                     flushPersistence();
-                    CosmicAnalysisListener ui = uiListener();
-                    if (ui != null) ui.onLog("Requisiti ricollegati dal documento '" + file.getName() + "': "
-                            + chunking.chunks.size() + " use case (strategia: " + chunking.strategy + ").");
+                    CosmicAnalysisListener l = uiListener();
+                    if (l != null) l.onLog("Requisiti ricollegati dal documento '" + file.getName() + "': "
+                            + read.chunking.chunks.size() + " use case letti dall'LLM, con testo e prove per la validazione.");
                     validateModelAgainstRequirements(onResult, onError);
                 });
             } catch (Exception e) {
@@ -1106,136 +1232,167 @@ public final class CosmicAiService {
                     onError.accept(new RequirementsMissingException());
                     return;
                 }
-                onResult.accept(buildValidationReport(model, chunks));
+                StringBuilder report = new StringBuilder(buildValidationReport(model, chunks, lastStructure));
+                if (activeGenerator != null) {           // v9.2 (P-9.1.16) - diagnostica grafica, informativa
+                    try {
+                        section(report, "Diagnostica grafica: etichette «include»/«extend» non calcolate da VP (P-7.5.1; vuota = etichette presenti)",
+                                activeGenerator.originDiagnostics());
+                    } catch (RuntimeException e) {
+                        report.append("\nDiagnostica grafica non disponibile: ").append(e).append("\n");
+                    }
+                }
+                onResult.accept(report.toString());
             } catch (Exception e) {
                 onError.accept(e);
             }
         });
     }
 
-    private String buildValidationReport(CosmicJsonModel model, List<UseCaseChunk> chunks) {
+    /**
+     * v10.0 (P-8.2.5) - Validazione "modello vs requisiti" basata sulle PROVE: il modello CORRENTE (comprese le modifiche fatte a mano su VP) si
+     * confronta con il testo grezzo del documento e con le prove che la lettura della struttura ha citato, ritrovate di nuovo nel testo in modo
+     * deterministico ({@link TextAnchor}). Fino alla v9.4 si confrontava il modello con l'uscita dello stesso chunker che l'aveva costruito
+     * (validazione circolare). I controlli sulla sola misura (use case non misurati, frasi non coperte, violazioni) restano.
+     */
+    static String buildValidationReport(CosmicJsonModel model, List<UseCaseChunk> chunks, StructureRecord st) {
         Map<String, UseCase> modelById = new LinkedHashMap<>();
         for (UseCase uc : model.allUseCases()) modelById.put(uc.id, uc);
-        Set<String> chunkIds = new LinkedHashSet<>();
-        for (UseCaseChunk c : chunks) chunkIds.add(c.id);
-
-        List<String> missing = new ArrayList<>(), extra = new ArrayList<>(), renamed = new ArrayList<>(),
-                omissions = new ArrayList<>(), actors = new ArrayList<>(), includes = new ArrayList<>(),
-                violations = new ArrayList<>(), unmeasured = new ArrayList<>(),
-                wrongArea = new ArrayList<>(), extendsMissing = new ArrayList<>(), fragments = new ArrayList<>();
-
+        StringBuilder sb = new StringBuilder();
+        sb.append("=== VALIDAZIONE MODELLO vs REQUISITI ===\n");
+        sb.append("Use case nei requisiti: ").append(chunks.size()).append(" | nel modello: ").append(model.useCaseCount()).append("\n");
+        int issues = 0;
+        List<String> fragments = new ArrayList<>(), outside = new ArrayList<>();
+        if (st == null || st.documentText.isEmpty()) {
+            sb.append("\nModello salvato prima della v10.0: il sidecar non contiene il testo del documento ne' le prove della struttura, quindi la "
+                    + "validazione sulle prove non e' disponibile. Rifare l'analisi (oppure ricollegare il documento) per averla.\n");
+        } else {
+            TextAnchor doc = new TextAnchor(st.documentText);
+            int len = st.documentText.length();
+            Map<String, StructureRecord.UseCaseEntry> stById = new LinkedHashMap<>();
+            for (StructureRecord.UseCaseEntry e : st.useCases) stById.put(e.id, e);
+            // 1. use case
+            List<String> notInDoc = new ArrayList<>(), notInModel = new ArrayList<>(), renamed = new ArrayList<>();
+            for (UseCase uc : model.allUseCases()) {
+                StructureRecord.UseCaseEntry e = stById.get(uc.id);
+                if (e == null || e.anchor.isEmpty() || doc.find(e.anchor, 0, len, false, true) == null) {
+                    notInDoc.add("[" + uc.id + "] " + uc.name + (uc.id.startsWith("UC-USER-") ? " (aggiunto a mano su VP)" : ""));
+                } else if (doc.find(safe(uc.name), 0, len, true, false) == null) {
+                    renamed.add("[" + uc.id + "] modello \"" + uc.name + "\": nome non scritto nel documento (titolo: \"" + e.anchor + "\")");
+                }
+            }
+            for (StructureRecord.UseCaseEntry e : st.useCases) {
+                if (!modelById.containsKey(e.id) && !e.anchor.isEmpty() && doc.find(e.anchor, 0, len, false, true) != null) {
+                    notInModel.add("[" + e.id + "] " + e.name + " (titolo nel documento: \"" + e.anchor + "\")");
+                }
+            }
+            // 2. relazioni: ogni relazione del modello deve avere una prova ritrovata nel testo, e viceversa
+            Map<String, List<StructureResult.Relation>> byKey = new LinkedHashMap<>();
+            List<String> lostEvidence = new ArrayList<>(), leftOut = new ArrayList<>();
+            for (StructureResult.Relation r : st.relations) {
+                String k = relationKey(r);
+                if (k == null) continue;
+                byKey.computeIfAbsent(k, x -> new ArrayList<>()).add(r);
+                if (!r.evidence.isEmpty() && doc.find(r.evidence, 0, len, true, false) == null) {
+                    lostEvidence.add(r.kind + " " + r.from + " -> " + r.to + ": '" + abbreviate(r.evidence, 80) + "'");
+                }
+                if (!r.inModel && !"doppione".equals(r.reason) && !r.reason.startsWith("gia'")) {
+                    leftOut.add(r.kind + " " + r.from + " -> " + r.to + ": " + r.reason + " (prova: '" + abbreviate(r.evidence, 80) + "')");
+                }
+            }
+            Set<String> modelKeys = new LinkedHashSet<>();
+            List<String> withoutEvidence = new ArrayList<>(), missingInModel = new ArrayList<>();
+            for (UseCase uc : model.allUseCases()) {
+                for (String inc : uc.includesIds) modelKeys.add("include|" + uc.id + "|" + inc);
+                for (CosmicJsonModel.ExtendRelation e : uc.extendsList) modelKeys.add("extend|" + uc.id + "|" + e.targetId);
+            }
+            for (String k : modelKeys) {
+                boolean proved = false;
+                for (StructureResult.Relation r : byKey.getOrDefault(k, Collections.<StructureResult.Relation>emptyList())) {
+                    if (r.evidence.isEmpty() || doc.find(r.evidence, 0, len, true, false) != null) proved = true;
+                }
+                if (!proved) withoutEvidence.add(k.replace('|', ' ').replaceFirst(" ", " [").replaceFirst(" ([^ ]+)$", "] -> $1"));
+            }
+            for (Map.Entry<String, List<StructureResult.Relation>> e : byKey.entrySet()) {
+                boolean inStructure = false;
+                for (StructureResult.Relation r : e.getValue()) if (r.inModel) inStructure = true;
+                if (inStructure && !modelKeys.contains(e.getKey())) {
+                    StructureResult.Relation r = e.getValue().get(0);
+                    missingInModel.add(r.kind + " " + r.from + " -> " + r.to + " (prova: '" + abbreviate(r.evidence, 80) + "')");
+                }
+            }
+            // 3. attori associati: il nome deve essere scritto nel documento
+            List<String> actors = new ArrayList<>();
+            Set<String> seen = new HashSet<>();
+            for (UseCase uc : model.allUseCases()) {
+                List<String> ids = new ArrayList<>();
+                if (uc.primaryActorId != null) ids.add(uc.primaryActorId);
+                ids.addAll(uc.coActorIds);
+                for (Actor a : model.allActors()) {
+                    if (a.id == null || !ids.contains(a.id) || !seen.add(safe(a.name).toLowerCase())) continue;
+                    if (doc.find(safe(a.name), 0, len, true, false) == null) actors.add("'" + a.name + "' (associato a [" + uc.id + "])");
+                }
+            }
+            // 4. segnalazioni della lettura (difetti del documento e verifiche), per codice
+            List<String> findings = new ArrayList<>();
+            for (StructureResult.Finding f : st.findings) findings.add(f.toString());
+            issues += section(sb, "Use case del modello senza titolo nel documento", notInDoc)
+                    + section(sb, "Use case scritti nel documento assenti dal modello", notInModel)
+                    + section(sb, "Use case del modello con un nome che il documento non scrive", renamed)
+                    + section(sb, "Relazioni <<include>>/<<extend>> del modello senza prova nel documento", withoutEvidence)
+                    + section(sb, "Relazioni con prova nel documento assenti dal modello", missingInModel)
+                    + section(sb, "Prove della struttura non ritrovate nel testo del documento", lostEvidence)
+                    + section(sb, "Attori del modello il cui nome non e' scritto nel documento", actors)
+                    + section(sb, "Difetti del documento e verifiche della lettura della struttura (segnalazioni)", findings);
+            section(sb, "Relazioni scritte nel documento e lasciate fuori dal modello, con il motivo (informativo)", leftOut);
+        }
+        // misura: use case senza misura, frasi non coperte, violazioni (dal modello e dalle righe lette)
+        List<String> unmeasured = new ArrayList<>(), omissions = new ArrayList<>(), violations = new ArrayList<>();
         for (UseCaseChunk c : chunks) {
             UseCase uc = modelById.get(c.id);
-            if (uc == null) { missing.add("[" + c.id + "] " + c.name); continue; }
-            if (!safe(uc.name).equals(c.name)) renamed.add("[" + c.id + "] requisiti \"" + c.name + "\" -> modello \"" + uc.name + "\"");
-
+            if (uc == null) continue;
             int measured = 0;
             for (FunctionalProcess fp : uc.functionalProcesses) measured += fp.subProcesses.size();
-            if (!uc.isMeasurable()) {
-                // v9.2 (P-8.2.3) - frammento o use case astratto: non e' un processo funzionale, i suoi movimenti sono contati negli use case
-                // che lo includono (SPECIFICA C3-C4, [GT]); fino alla v9.1 finiva fra gli use case "senza alcuna misura"
+            if (uc.outOfScope) {
+                outside.add("[" + c.id + "] " + c.name);
+            } else if (!uc.isMeasurable()) {
                 List<String> callers = new ArrayList<>();
                 for (UseCase other : model.allUseCases()) if (other.includesIds.contains(uc.id)) callers.add(other.id);
                 fragments.add("[" + c.id + "] " + c.name + (callers.isEmpty() ? "" : " (misurato in " + String.join(", ", callers) + ")"));
-            } else if (measured == 0) unmeasured.add("[" + c.id + "] " + c.name);
-            else if (measured < c.sentenceCount) {
+            } else if (measured == 0) {
+                unmeasured.add("[" + c.id + "] " + c.name);
+            } else if (measured < c.sentenceCount) {
                 omissions.add("[" + c.id + "] i requisiti hanno " + c.sentenceCount + " frasi, il modello solo " + measured + " sotto-processi");
-            }
-
-            Set<String> present = new HashSet<>();
-            for (Actor a : model.allActors()) {
-                if (a.id != null && (a.id.equals(uc.primaryActorId) || uc.coActorIds.contains(a.id))) present.add(safe(a.name).toLowerCase());
-            }
-            for (String expected : c.primaryActors) {
-                boolean viaAncestor = false;                                    // v7.1: associato tramite un antenato (associazione ridondante omessa)
-                Actor expectedActor = null;
-                FunctionalArea ucArea = model.areaOf(uc);
-                if (ucArea != null) expectedActor = ucArea.findActorByName(expected);
-                if (expectedActor != null) {
-                    for (Actor anc : ucArea.ancestorsOf(expectedActor)) if (present.contains(safe(anc.name).toLowerCase())) viaAncestor = true;
-                }
-                if (!present.contains(expected.toLowerCase()) && !viaAncestor) actors.add("[" + c.id + "] attore '" + expected + "' dichiarato nei requisiti ma non associato nel modello");
-            }
-            for (String inc : c.includedIds) {
-                if (chunkIds.contains(inc) && !uc.includesIds.contains(inc)) includes.add("[" + c.id + "] include " + inc + " (nei requisiti) assente nel modello");
-            }
-            // v6.0 - appartenenza all'area funzionale (solo se i requisiti ne hanno una: i salvataggi < v5.0 e i documenti piatti no)
-            if (c.functionalAreaRef != null || c.functionalAreaName != null) {
-                String expectedKey = FunctionalArea.keyOf(c.functionalAreaRef, c.functionalAreaName, c.subsystem);
-                FunctionalArea actual = model.areaOf(uc);
-                if (actual == null || !expectedKey.equals(actual.id)) {
-                    wrongArea.add("[" + c.id + "] requisiti: area '" + c.functionalArea + "' -> modello: "
-                            + (actual == null ? "nessuna area" : "area '" + actual.label() + "'"));
-                }
-            }
-            // v6.0 - <<extend>> dagli Extension points: freccia da QUESTO use case (estensione) verso il base
-            for (UseCaseChunk.ExtendRef ref : c.extendsRefs) {
-                if (!chunkIds.contains(ref.targetId)) continue;
-                boolean extPresent = false;
-                for (CosmicJsonModel.ExtendRelation e : uc.extendsList) if (ref.targetId.equals(e.targetId)) extPresent = true;
-                if (!extPresent) {
-                    extendsMissing.add("[" + c.id + "] extend -> " + ref.targetId
-                            + (ref.extensionPoint.isEmpty() ? "" : " (" + ref.extensionPoint + ")") + " (nei requisiti) assente nel modello");
-                }
             }
             if (uc.violation != null) violations.add("[" + c.id + "] " + uc.violation);
         }
-        for (UseCase uc : model.allUseCases()) {
-            if (!chunkIds.contains(uc.id)) {
-                extra.add("[" + uc.id + "] " + uc.name + (uc.id.startsWith("UC-USER-") ? " (aggiunto a mano su VP)" : ""));
-            }
-        }
-
-        StringBuilder sb = new StringBuilder();
-        sb.append("=== VALIDAZIONE MODELLO vs REQUISITI ===\n");
-        sb.append("Use case nei requisiti: ").append(chunks.size()).append(" | nel modello: ").append(model.useCaseCount());
-        if (lastReport != null) sb.append(" | CFP totali: ").append(lastReport.totalCfp);
-        sb.append("\n");
-        int issues = section(sb, "Use case dei requisiti MANCANTI nel modello", missing)
-                + section(sb, "Use case nel modello NON presenti nei requisiti", extra)
-                + section(sb, "Use case RINOMINATI rispetto ai requisiti", renamed)
-                + section(sb, "Use case senza alcuna misura COSMIC", unmeasured)
-                + section(sb, "Possibili frasi non coperte", omissions)
-                + section(sb, "Attori dei requisiti non associati", actors)
-                + section(sb, "Use case nell'AREA FUNZIONALE sbagliata rispetto ai requisiti", wrongArea)
-                + section(sb, "Relazioni <<include>> dei requisiti mancanti", includes)
-                + section(sb, "Relazioni <<extend>> (Extension points) dei requisiti mancanti", extendsMissing)
-                + section(sb, "Violazioni della regola minima COSMIC (>= 2 CFP, Entry + Write/Exit)", violations);
-        // v9.2 (P-9.1.7) - difetti del DOCUMENTO letti dai requisiti (non dal modello). Scelta di progetto (SPECIFICA U6; revisione delle
-        // fonti del 2026-12-15: OMG non vieta che uno use case sia insieme incluso ed estensione): un frammento, che non e' un processo
-        // funzionale e si esegue dentro chi lo include (C3), dichiarato anche estensione di un altro use case e' un'incoerenza del documento.
-        // Il plugin disegna come dichiara il documento e non sceglie al posto dell'ingegnere: la sezione gli dice dove guardare
+        // v9.2 (P-9.1.7) - frammento (non e' un processo funzionale, C3) dichiarato anche estensione: incoerenza del documento (SPECIFICA U6)
         List<String> docDefects = new ArrayList<>();
-        for (UseCaseChunk c : chunks) {
-            // solo i frammenti (use case che non sono processi funzionali, eseguiti solo dentro chi li include): uno use case vero puo'
-            // essere incluso da uno ed estendere un altro (View customer details), un frammento che "estende" no (stesso criterio di
-            // UseCaseDiagramGenerator.logExtendingFragments)
-            UseCase asModelled = modelById.get(c.id);
-            if (c.extendsRefs.isEmpty() || asModelled == null || !asModelled.fragment) continue;
+        for (UseCase uc : model.allUseCases()) {
+            if (!uc.fragment || uc.extendsList.isEmpty()) continue;
             List<String> includers = new ArrayList<>();
-            for (UseCaseChunk o : chunks) if (o.includedIds.contains(c.id)) includers.add(o.id);
+            for (UseCase o : model.allUseCases()) if (o.includesIds.contains(uc.id)) includers.add(o.id);
             if (includers.isEmpty()) continue;
             List<String> bases = new ArrayList<>();
-            for (UseCaseChunk.ExtendRef r : c.extendsRefs) bases.add(r.targetId);
-            docDefects.add("[" + c.id + "] " + c.name + ": frammento incluso da " + includers + " e dichiarato estensione di " + bases
+            for (CosmicJsonModel.ExtendRelation r : uc.extendsList) bases.add(r.targetId);
+            docDefects.add("[" + uc.id + "] " + uc.name + ": frammento incluso da " + includers + " e dichiarato estensione di " + bases
                     + ": decidere quale relazione tenere");
         }
-        int docIssues = section(sb, "Difetti del documento dei requisiti", docDefects);
-        issues += docIssues;
-        // v9.2 (P-9.1.16) - diagnostica grafica letta adesso, dopo che l'utente ha aperto i diagrammi (informativa)
-        if (activeGenerator != null) {
-            try {
-                section(sb, "Diagnostica grafica: etichette «include»/«extend» non calcolate da VP (P-7.5.1; vuota = etichette presenti)",
-                        activeGenerator.originDiagnostics());
-            } catch (RuntimeException e) {
-                sb.append("\nDiagnostica grafica non disponibile: ").append(e).append("\n");
-            }
-        }
-        // v9.2 (P-8.2.3) - informativa, non conta fra le segnalazioni
+        issues += section(sb, "Use case senza alcuna misura COSMIC", unmeasured)
+                + section(sb, "Possibili frasi non coperte", omissions)
+                + section(sb, "Violazioni della regola minima COSMIC (>= 2 CFP, Entry + Write/Exit)", violations)
+                + section(sb, "Difetti del documento dei requisiti: frammenti dichiarati anche estensione", docDefects);
+        section(sb, "Fuori dall'ambito di misura scelto (nel modello e nei diagrammi, senza misura; SPECIFICA C8)", outside);
         section(sb, "Frammenti e use case astratti: non sono processi funzionali (i frammenti si misurano negli use case che li includono)", fragments);
         sb.append(issues == 0 ? "\nEsito: il modello e' coerente con i requisiti.\n"
                 : "\nEsito: " + issues + " segnalazioni da verificare.\n");
         return sb.toString();
+    }
+
+    /** Chiave di confronto di una relazione della struttura col modello: "include|includente|incluso" o "extend|estensione|base". */
+    private static String relationKey(StructureResult.Relation r) {
+        if ("include".equals(r.kind)) return "include|" + r.from + "|" + r.to;
+        if (r.kind.startsWith("extend")) return "extend|" + r.from + "|" + r.to;
+        return null;
     }
 
     private static int section(StringBuilder sb, String title, List<String> items) {
@@ -1650,7 +1807,7 @@ public final class CosmicAiService {
         suppressSync.incrementAndGet();
         try {
             // requisiti originali inclusi: servono a "Valida Modello vs Requisiti" anche dopo un riavvio di VP
-            ProjectModelStore.save(project, CosmicModelSerializer.toJson(model, lastChunks, lastSectionScenarios));
+            ProjectModelStore.save(project, CosmicModelSerializer.toJson(model, lastChunks, lastSectionScenarios, lastStructure));
             persistDirty = false;
             lastPersistError = null;
             if (!project.equals(lastPersistLogged)) {     // una sola riga per progetto: dove si trova il file
@@ -1741,6 +1898,7 @@ public final class CosmicAiService {
         lastReport = null;
         lastChunks = Collections.emptyList();
         lastSectionScenarios = Collections.emptyList();
+        lastStructure = null;
         knownUseCaseIds = new HashSet<>();
         activeGenerator = null;
         persistDirty = false;
@@ -1802,10 +1960,12 @@ public final class CosmicAiService {
         CosmicJsonModel model;
         List<UseCaseChunk> restoredChunks;
         List<UseCaseChunk.SectionScenario> restoredSections;
+        StructureRecord restoredStructure;
         try {
             model = CosmicModelSerializer.fromJson(json);
             restoredChunks = CosmicModelSerializer.chunksFromJson(json);   // requisiti originali (vuoti nei file v1)
             restoredSections = CosmicModelSerializer.sectionScenariosFromJson(json);   // v8.0 (assenti nei file precedenti)
+            restoredStructure = CosmicModelSerializer.structureFromJson(json);          // v10.0 (assente nei file precedenti: null)
         } catch (RuntimeException e) {
             String text = "Modello COSMIC salvato nel progetto non leggibile (" + e.getMessage() + "): ignorato.";
             if (ui != null) ui.onLog(text); else System.out.println("[COSMIC AI] " + text);
@@ -1821,6 +1981,7 @@ public final class CosmicAiService {
         modelIdentity = ProjectIdentity.of(project);
         lastChunks = restoredChunks;
         lastSectionScenarios = restoredSections;
+        lastStructure = restoredStructure;
         activeGenerator = null;
         knownUseCaseIds = new HashSet<>();
         for (UseCase uc : model.allUseCases()) knownUseCaseIds.add(uc.id);
@@ -2385,7 +2546,8 @@ public final class CosmicAiService {
             modelProject = project;
             modelIdentity = ProjectIdentity.of(project);
             lastChunks = Collections.emptyList();
-        lastSectionScenarios = Collections.emptyList();
+            lastSectionScenarios = Collections.emptyList();
+            lastStructure = null;
             knownUseCaseIds = new HashSet<>();
             manualUseCaseCounter = 0;
             modelRevision++;

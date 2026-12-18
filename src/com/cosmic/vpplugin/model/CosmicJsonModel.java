@@ -575,6 +575,12 @@ public final class CosmicJsonModel {
          */
         public boolean fragment;
 
+        /**
+         * v10.0 (fase 2, SPECIFICA C8) - true se l'utente ha lasciato lo use case fuori dall'ambito di misura: resta nel modello e nei diagrammi
+         * come il documento lo dichiara (attori, relazioni), ma non ha misura ne' stereotipo di misura.
+         */
+        public boolean outOfScope;
+
         /** v7.0 - Id dei frammenti (caso A) i cui passi sono stati sostituiti nello scenario di QUESTO use case al punto di include. */
         public List<String> inlinedFragmentIds = new ArrayList<>();
 
@@ -611,7 +617,7 @@ public final class CosmicJsonModel {
          * E' l'UNICA condizione che abilita CFP, violazioni e stereotipi {@code <<CFP:N>>} (mai piu' {@code <<CFP:0>>} sugli altri).
          */
         public boolean isMeasurable() {
-            return !abstractUc && !fragment;
+            return !abstractUc && !fragment && !outOfScope;
         }
 
         /** true se ha figli di generalizzazione (quindi e' un genitore, astratto o no). */

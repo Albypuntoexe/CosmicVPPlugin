@@ -58,4 +58,23 @@ public interface CosmicAnalysisListener {
     void onAnalysisFailed(Throwable error);
 
     default void onScopeChanged(String diagramName, CosmicReport scopedReport, CosmicReport projectTotalReport) {}
+
+    /**
+     * v10.0 - Avanzamento della lettura della struttura con l'LLM, ogni secondo: passo in corso, chiamate fatte e totale ({@code total} 0 =
+     * durata non nota, per esempio il passo 1, una sola chiamata lunga), secondi dall'inizio del passo e dall'inizio della lettura.
+     */
+    default void onStructureProgress(String stage, int done, int total, long stageSeconds, long totalSeconds) {
+        onProgress(done, total, stage + " (" + stageSeconds + " s)");
+    }
+
+    /**
+     * v10.0 (SPECIFICA C8) - Ambito di misura: dopo il passo 1 l'utente vede gli use case letti dal documento (con i titoli che li contengono)
+     * e sceglie quali misurare. Restituisce le posizioni scelte ({@link com.cosmic.vpplugin.document.LlmStructureReader.ListedUseCase#position});
+     * null = annulla l'analisi. Default (nessuna UI): tutti.
+     */
+    default java.util.Set<Integer> chooseMeasurementScope(java.util.List<com.cosmic.vpplugin.document.LlmStructureReader.ListedUseCase> useCases) {
+        java.util.Set<Integer> all = new java.util.LinkedHashSet<>();
+        for (com.cosmic.vpplugin.document.LlmStructureReader.ListedUseCase u : useCases) all.add(u.position);
+        return all;
+    }
 }

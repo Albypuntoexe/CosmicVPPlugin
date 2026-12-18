@@ -86,7 +86,7 @@ public final class ActorCatalog {
                 continue;
             }
             if (i == tokens.length - 1) {
-                t = UseCaseChunker.singular(t);
+                t = singular(t);
             }
             if (sb.length() > 0) {
                 sb.append(' ');
@@ -1053,5 +1053,23 @@ public final class ActorCatalog {
                 break;
             }
         }
+    }
+
+    /** Plurale inglese semplice -> singolare (services -> service, categories -> category, addresses -> address; status/address restano). */
+    static String singular(String t) {
+        int n = t.length();
+        if (n <= 3) {
+            return t;
+        }
+        if (t.endsWith("ies") && n > 4) {
+            return t.substring(0, n - 3) + "y";
+        }
+        if (t.endsWith("sses") || t.endsWith("ches") || t.endsWith("shes") || t.endsWith("xes")) {
+            return t.substring(0, n - 2);
+        }
+        if (t.endsWith("ss") || t.endsWith("us") || t.endsWith("is")) {
+            return t;
+        }
+        return t.endsWith("s") ? t.substring(0, n - 1) : t;
     }
 }

@@ -591,7 +591,7 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
                 clearTree(CosmicTreeModelBuilder.rootLabel(treeProjectName, 0));
                 cfpLabel.setText("TOTALE PROGETTO: 0 CFP (analisi in corso...)");
                 progressBar.setString("Preparazione...");
-                progressLabel.setText("Estrazione e suddivisione del documento...");
+                progressLabel.setText("Estrazione del testo e lettura della struttura con l'LLM (alcuni minuti)...");
             }
         } else {
             progressBar.setIndeterminate(false);
@@ -618,6 +618,32 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
         cancelButton.setEnabled(isBusy);
         if (isBusy) exportCsvButton.setEnabled(false);
         editTableModel.setEditable(!isBusy);        // niente correzioni manuali mentre la pipeline scrive sul modello
+    }
+
+    /** v10.0 - Lettura della struttura con l'LLM: passo 1 a durata non nota (barra indeterminata), passi 2 con il conteggio delle chiamate. */
+    @Override
+    public void onStructureProgress(String stage, int done, int total, long stageSeconds, long totalSeconds) {
+        if (!busy) return;
+        if (total <= 0) {
+            progressBar.setIndeterminate(true);
+            progressBar.setString("Lettura della struttura (" + formatSeconds(totalSeconds) + ")");
+        } else {
+            progressBar.setIndeterminate(false);
+            progressBar.setMaximum(total);
+            progressBar.setValue(Math.min(done, total));
+            progressBar.setString(done + " / " + total + " chiamate");
+        }
+        progressLabel.setText(stage + " - " + formatSeconds(stageSeconds) + " (lettura del documento con l'LLM: alcuni minuti)");
+    }
+
+    private static String formatSeconds(long s) {
+        return s >= 60 ? (s / 60) + " min " + (s % 60) + " s" : s + " s";
+    }
+
+    /** v10.0 (SPECIFICA C8) - Ambito di misura: dialogo modale con gli use case letti; null = annulla l'analisi. */
+    @Override
+    public java.util.Set<Integer> chooseMeasurementScope(java.util.List<com.cosmic.vpplugin.document.LlmStructureReader.ListedUseCase> useCases) {
+        return MeasurementScopeDialog.choose(ApplicationManager.instance().getViewManager().getRootFrame(), useCases);
     }
 
     @Override

@@ -1,5 +1,7 @@
 package com.cosmic.vpplugin.model;
 
+import com.cosmic.vpplugin.document.StructureRecord;
+import com.cosmic.vpplugin.document.StructureResult;
 import com.cosmic.vpplugin.document.UseCaseChunk;
 import com.cosmic.vpplugin.json.MiniJsonParser;
 import com.cosmic.vpplugin.model.CosmicJsonModel.Actor;
@@ -93,6 +95,15 @@ public final class CosmicModelSerializer {
 
     /** v8.0 (G-4) - Come sopra, con gli scenari propri delle sezioni (package) misurati come processo funzionale sullo use case ospite. */
     public static String toJson(CosmicJsonModel m, List<UseCaseChunk> requirements, List<UseCaseChunk.SectionScenario> sections) {
+        return toJson(m, requirements, sections, null);
+    }
+
+    /**
+     * v10.0 (fase 2) - Come sopra, con la registrazione della lettura della struttura ({@link StructureRecord}): testo del documento, use case
+     * ancorati, relazioni con la prova, segnalazioni e ambito di misura. Serve alla validazione basata sulle prove (P-8.2.5).
+     */
+    public static String toJson(CosmicJsonModel m, List<UseCaseChunk> requirements, List<UseCaseChunk.SectionScenario> sections,
+                                StructureRecord structure) {
         StringBuilder sb = new StringBuilder(64 * 1024);
         sb.append("{\n");
         field(sb, 1, "schemaVersion", SCHEMA_VERSION).append(",\n");
@@ -130,9 +141,85 @@ public final class CosmicModelSerializer {
             sb.append("\n");
             indent(sb, 2).append("}");
         }
-        sb.append(secs.isEmpty() ? "]\n" : "\n  ]\n");
-        sb.append("}\n");
+        sb.append(secs.isEmpty() ? "]" : "\n  ]");
+        if (structure != null) {
+            sb.append(",\n");
+            writeStructure(sb, structure);
+        }
+        sb.append("\n}\n");
         return sb.toString();
+    }
+
+    private static void writeStructure(StringBuilder sb, StructureRecord st) {
+        indent(sb, 1).append("\"structure\": {\n");
+        field(sb, 2, "documentText", st.documentText).append(",\n");
+        stringArray(sb, 2, "outOfScope", new ArrayList<>(st.outOfScope)).append(",\n");
+        indent(sb, 2).append("\"useCases\": [");
+        for (int i = 0; i < st.useCases.size(); i++) {
+            StructureRecord.UseCaseEntry u = st.useCases.get(i);
+            sb.append(i == 0 ? "\n" : ",\n");
+            indent(sb, 3).append("{");
+            inline(sb, "id", u.id).append(", ");
+            inline(sb, "name", u.name).append(", ");
+            inline(sb, "anchor", u.anchor).append("}");
+        }
+        sb.append(st.useCases.isEmpty() ? "],\n" : "\n    ],\n");
+        indent(sb, 2).append("\"relations\": [");
+        for (int i = 0; i < st.relations.size(); i++) {
+            StructureResult.Relation r = st.relations.get(i);
+            sb.append(i == 0 ? "\n" : ",\n");
+            indent(sb, 3).append("{");
+            inline(sb, "kind", r.kind).append(", ");
+            inline(sb, "from", r.from).append(", ");
+            inline(sb, "to", r.to).append(", ");
+            inline(sb, "point", r.point).append(", ");
+            inline(sb, "evidence", r.evidence).append(", ");
+            inline(sb, "statedIn", r.statedIn).append(", ");
+            inline(sb, "inModel", r.inModel).append(", ");
+            inline(sb, "reason", r.reason).append("}");
+        }
+        sb.append(st.relations.isEmpty() ? "],\n" : "\n    ],\n");
+        indent(sb, 2).append("\"findings\": [");
+        for (int i = 0; i < st.findings.size(); i++) {
+            StructureResult.Finding f = st.findings.get(i);
+            sb.append(i == 0 ? "\n" : ",\n");
+            indent(sb, 3).append("{");
+            inline(sb, "code", f.code).append(", ");
+            inline(sb, "useCase", f.useCase).append(", ");
+            inline(sb, "message", f.message).append("}");
+        }
+        sb.append(st.findings.isEmpty() ? "]\n" : "\n    ]\n");
+        indent(sb, 1).append("}");
+    }
+
+    /** v10.0 - La registrazione della lettura della struttura; null se il file e' di una versione precedente alla 10.0. */
+    public static StructureRecord structureFromJson(String json) {
+        Map<String, Object> root = MiniJsonParser.parseObject(json);
+        Map<String, Object> st = map(root.get("structure"));
+        if (st == null) return null;
+        List<String> out = new ArrayList<>();
+        strings(st.get("outOfScope"), out);
+        List<StructureRecord.UseCaseEntry> ucs = new ArrayList<>();
+        for (Object o : list(st.get("useCases"))) {
+            Map<String, Object> u = map(o);
+            if (u != null) ucs.add(new StructureRecord.UseCaseEntry(str(u.get("id"), ""), str(u.get("name"), ""), str(u.get("anchor"), "")));
+        }
+        List<StructureResult.Relation> rels = new ArrayList<>();
+        for (Object o : list(st.get("relations"))) {
+            Map<String, Object> r = map(o);
+            if (r == null) continue;
+            StructureResult.Relation rel = new StructureResult.Relation(str(r.get("kind"), ""), str(r.get("from"), ""), str(r.get("to"), ""),
+                    str(r.get("point"), ""), str(r.get("evidence"), ""), str(r.get("statedIn"), ""));
+            rel.inModel = bool(r.get("inModel"));
+            rel.reason = str(r.get("reason"), "");
+            rels.add(rel);
+        }
+        List<StructureResult.Finding> fs = new ArrayList<>();
+        for (Object o : list(st.get("findings"))) {
+            Map<String, Object> f = map(o);
+            if (f != null) fs.add(new StructureResult.Finding(str(f.get("code"), ""), str(f.get("useCase"), ""), str(f.get("message"), "")));
+        }
+        return new StructureRecord(str(st.get("documentText"), ""), ucs, rels, fs, new java.util.LinkedHashSet<>(out));
     }
 
     /** Un'area con i SUOI attori e i SUOI use case (livello 2 = apertura dell'oggetto area). */
@@ -230,6 +317,7 @@ public final class CosmicModelSerializer {
         field(sb, 5, "specFingerprint", uc.specFingerprint).append(",\n");
         indent(sb, 5).append("\"abstractUc\": ").append(uc.abstractUc).append(",\n");
         indent(sb, 5).append("\"fragment\": ").append(uc.fragment).append(",\n");
+        if (uc.outOfScope) indent(sb, 5).append("\"outOfScope\": true,\n");
         stringArray(sb, 5, "generalizesIds", uc.generalizesIds).append(",\n");
         stringArray(sb, 5, "inlinedFragmentIds", uc.inlinedFragmentIds).append(",\n");
         field(sb, 5, "entryCondition", uc.entryCondition).append(",\n");
@@ -412,6 +500,7 @@ public final class CosmicModelSerializer {
         uc.specFingerprint = str(u.get("specFingerprint"), null);
         uc.abstractUc = bool(u.get("abstractUc"));                  // v5: assenti nei file precedenti (false / liste vuote)
         uc.fragment = bool(u.get("fragment"));
+        uc.outOfScope = bool(u.get("outOfScope"));
         strings(u.get("generalizesIds"), uc.generalizesIds);
         strings(u.get("inlinedFragmentIds"), uc.inlinedFragmentIds);
         uc.entryCondition = str(u.get("entryCondition"), null);

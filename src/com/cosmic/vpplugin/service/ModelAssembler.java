@@ -55,6 +55,7 @@ public final class ModelAssembler {
         // v7.0 - ruolo nella misura: astratto / frammento incluso (nessun processo funzionale proprio) o concreto
         uc.abstractUc = measured.role == UseCaseMeasurer.Role.ABSTRACT;
         uc.fragment = measured.role == UseCaseMeasurer.Role.FRAGMENT;
+        uc.outOfScope = measured.outOfScope && measured.role == UseCaseMeasurer.Role.CONCRETE;   // v10.0 (C8): solo un FP puo' restare fuori
         for (String child : chunk.meta.generalizesRefs) {
             if (knownUseCaseIds.contains(child) && !child.equals(uc.id) && !uc.generalizesIds.contains(child)) uc.generalizesIds.add(child);
         }
@@ -140,8 +141,15 @@ public final class ModelAssembler {
      */
     public static UseCase buildSkeleton(CosmicJsonModel model, UseCaseChunk chunk, UseCaseMeasurer.Role role, FunctionalArea area,
                                         List<UseCaseChunk> allChunks, Set<String> knownUseCaseIds, ActorCatalog catalog) {
+        return buildSkeleton(model, chunk, role, false, area, allChunks, knownUseCaseIds, catalog);
+    }
+
+    /** v10.0 (C8) - Come sopra, per uno use case che l'utente ha lasciato fuori dall'ambito di misura ({@code outOfScope}). */
+    public static UseCase buildSkeleton(CosmicJsonModel model, UseCaseChunk chunk, UseCaseMeasurer.Role role, boolean outOfScope, FunctionalArea area,
+                                        List<UseCaseChunk> allChunks, Set<String> knownUseCaseIds, ActorCatalog catalog) {
         UseCaseMeasurer.Outcome o = new UseCaseMeasurer.Outcome(chunk);
         o.role = role == null ? UseCaseMeasurer.Role.CONCRETE : role;
+        o.outOfScope = outOfScope;
         UseCase uc = buildUseCase(model, chunk, o, area, allChunks, knownUseCaseIds, catalog);
         for (FunctionalProcess fp : uc.functionalProcesses) fp.triggeringEvent = NOT_YET_MEASURED;
         return uc;
