@@ -8,11 +8,12 @@ import com.cosmic.vpplugin.model.CosmicJsonModel;
 import com.cosmic.vpplugin.model.CosmicJsonModel.FunctionalProcess;
 import com.cosmic.vpplugin.model.CosmicJsonModel.SubProcess;
 import com.cosmic.vpplugin.model.CosmicJsonModel.UseCase;
-import com.cosmic.vpplugin.report.Strategy;
+import com.cosmic.vpplugin.service.AnalysisState;
 import com.cosmic.vpplugin.service.ChatStore;
 import com.cosmic.vpplugin.service.CosmicAiService;
 import com.cosmic.vpplugin.service.CosmicAiService.ManualField;
 import com.cosmic.vpplugin.service.CosmicAnalysisListener;
+import com.cosmic.vpplugin.service.MeasurementScope;
 import com.cosmic.vpplugin.i18n.Msg;
 import com.cosmic.vpplugin.settings.CosmicSettings;
 import com.cosmic.vpplugin.ui.CosmicTreeModelBuilder.NodeData;
@@ -51,10 +52,7 @@ import java.awt.Component;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
 import java.awt.Font;
-import java.awt.GridBagConstraints;
-import java.awt.GridBagLayout;
 import java.awt.GridLayout;
-import java.awt.Insets;
 import java.io.File;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -96,7 +94,7 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
 
     public static void openOrNotify() {
         if (OPEN) {
-            ApplicationManager.instance().getViewManager().showMessage("[COSMIC AI] Il pannello e' gia' aperto.");
+            ApplicationManager.instance().getViewManager().showMessage(Msg.get("ui.alreadyOpen"));
             return;
         }
         ApplicationManager.instance().getViewManager().showDialog(new CosmicAnalyzerDialogHandler());
@@ -104,21 +102,20 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
 
     private static final int MAX_LOG_CHARS = 200_000;
 
-    private final SimpleDateFormat timeFormat = new SimpleDateFormat("HH:mm:ss");
     private IDialog dialog;
     private File pendingRequirementsFile;
     private boolean busy;
+    private boolean chatBusy;
     /** v6.0 - true se nella run corrente e' arrivato almeno un onProgress (la barra mostra "n / totale"). */
     private boolean progressReported;
+    /** Come e' finita l'ultima analisi vista da questo pannello; null mentre lavora. */
+    private AnalysisState.Outcome ended;
 
     private final JTextArea logArea = new JTextArea();
     private final JButton chooseFileButton = new JButton("Seleziona documento (.docx / .pdf / .txt)...");
     private final JButton analyzeButton = new JButton("Analizza (invia all'LLM)");
     private final JButton cancelButton = new JButton("Interrompi");
     private final JButton exportCsvButton = new JButton(Msg.get("ui.export.button"));
-    private final JButton saveLogButton = new JButton(Msg.get("ui.log.save"));
-    private final Map<String, JTextArea> strategyFields = new LinkedHashMap<>();
-    private final JLabel strategyStatusLabel = new JLabel(" ");
 
     private final JLabel statusLabel = new JLabel("Nessun file caricato.");
     private final JLabel cfpLabel = new JLabel(" ");
@@ -146,7 +143,7 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
     private final JButton remeasureButton2 = new JButton("Rimisura Progetto da VP");
 
     // --- v4.0: impostazioni LLM
-    private final SettingsPanel settingsPanel = new SettingsPanel(this::onSettingsSaved, this::onRemoveDataClicked,
+    private final SettingsPanel settingsPanel = new SettingsPanel(this::onRemoveDataClicked,
             () -> ApplicationManager.instance().getViewManager().getRootFrame());
 
     private final JTextArea chatArea = new JTextArea();
@@ -162,7 +159,6 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
         tabs.addTab("Analisi Use Case", buildAnalyzerTab());
         tabs.addTab("Struttura COSMIC", buildTreeTab());
         tabs.addTab("Assistente", buildChatTab());
-        tabs.addTab(Msg.get("ui.tab.strategy"), buildStrategyTab());
         tabs.addTab(Msg.get("ui.tab.settings"), settingsPanel.component());
         return tabs;
     }
@@ -180,8 +176,7 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
     @Override
     public void shown() {
         settingsPanel.load();
-        loadStrategyIntoForm();
-        CosmicAiService.getInstance().attach(this);   // v10.1.4: stato, log, chat e modello veri, in qualunque momento
+        CosmicAiService.getInstance().attach(this);   // stato, log, chat e modello veri, in qualunque momento
     }
 
     @Override
@@ -217,8 +212,6 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
         buttons.add(remeasureButton);
         buttons.add(cancelButton);
         buttons.add(exportCsvButton);
-        saveLogButton.addActionListener(e -> onSaveLogClicked());
-        buttons.add(saveLogButton);
         remeasureButton.setToolTipText("Rilegge nome e Specification di ogni use case dal canvas di Visual Paradigm e li rimisura");
         remeasureButton.addActionListener(e -> onRemeasureClicked());
 
@@ -303,78 +296,13 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
         editTable.getColumnModel().getColumn(SubProcessTableModel.COL_DM).setCellEditor(new DefaultCellEditor(dmCombo));
     }
 
-    private Component buildStrategyTab() {
-        JPanel form = new JPanel(new GridBagLayout());
-        form.setBorder(BorderFactory.createEmptyBorder(12, 12, 12, 12));
-        GridBagConstraints c = new GridBagConstraints();
-        c.insets = new Insets(3, 4, 3, 4);
-        c.anchor = GridBagConstraints.NORTHWEST;
-        int row = 0;
-        for (String key : Strategy.FIELDS) {
-            JTextArea area = new JTextArea(key.equals("assumptions") ? 4 : 2, 40);
-            area.setLineWrap(true);
-            area.setWrapStyleWord(true);
-            strategyFields.put(key, area);
-            addRow(form, c, row++, Strategy.label(key) + ":", new JScrollPane(area), null);
-        }
-        JButton save = new JButton(Msg.get("ui.strategy.save"));
-        save.addActionListener(e -> onSaveStrategyClicked());
-        c.gridx = 1; c.gridy = row; c.fill = GridBagConstraints.NONE;
-        form.add(save, c);
-        c.gridy = row + 1;
-        form.add(strategyStatusLabel, c);
-        return new JScrollPane(form);
-    }
-
-    private void loadStrategyIntoForm() {
-        Strategy s = CosmicAiService.getInstance().strategy();
-        for (Map.Entry<String, JTextArea> f : strategyFields.entrySet()) f.getValue().setText(s.get(f.getKey()));
-    }
-
-    private void onSaveStrategyClicked() {
-        Strategy s = new Strategy();
-        for (Map.Entry<String, JTextArea> f : strategyFields.entrySet()) s.set(f.getKey(), f.getValue().getText());
-        CosmicAiService.getInstance().saveStrategy(s);
-        strategyStatusLabel.setText(Msg.get("ui.strategy.saved", timeFormat.format(new Date())));
-    }
-
-    /** Impostazioni salvate: misuratore e organizzazione riempiono i campi della scheda ancora vuoti (il resto non si tocca). */
-    private void onSettingsSaved() {
-        Strategy s = CosmicAiService.getInstance().strategy();
-        for (String key : new String[]{"measurer", "organization"}) {
-            JTextArea area = strategyFields.get(key);
-            if (area != null && area.getText().trim().isEmpty()) area.setText(s.get(key));
-        }
-    }
-
     private void onRemoveDataClicked() {
         int choice = JOptionPane.showConfirmDialog(ApplicationManager.instance().getViewManager().getRootFrame(),
                 Msg.get("ui.data.removeText"), Msg.get("ui.data.removeTitle"), JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
         if (choice != JOptionPane.YES_OPTION) return;
         if (!CosmicAiService.getInstance().removeProjectData()) {
             onLog(Msg.get("ui.data.removeRefused"));
-        } else {
-            loadStrategyIntoForm();
         }
-    }
-
-    private void onSaveLogClicked() {
-        JFileChooser chooser = ApplicationManager.instance().getViewManager().createJFileChooser();
-        chooser.setDialogTitle(Msg.get("ui.log.saveTitle"));
-        chooser.setSelectedFile(new File("log_vp.txt"));
-        if (chooser.showSaveDialog(ApplicationManager.instance().getViewManager().getRootFrame()) == JFileChooser.APPROVE_OPTION) {
-            CosmicAiService.getInstance().saveLog(chooser.getSelectedFile());
-        }
-    }
-
-    private static void addRow(JPanel form, GridBagConstraints c, int row, String label, Component field, Component extra) {
-        c.gridy = row; c.gridwidth = 1;
-        c.gridx = 0; c.weightx = 0; c.fill = GridBagConstraints.NONE;
-        form.add(new JLabel(label), c);
-        c.gridx = 1; c.weightx = 1; c.fill = GridBagConstraints.HORIZONTAL;
-        form.add(field, c);
-        c.gridx = 2; c.weightx = 0; c.fill = GridBagConstraints.NONE;
-        if (extra != null) form.add(extra, c);
     }
 
     private Component buildChatTab() {
@@ -409,7 +337,7 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
         if (chooser.showOpenDialog(ApplicationManager.instance().getViewManager().getRootFrame()) == JFileChooser.APPROVE_OPTION) {
             pendingRequirementsFile = chooser.getSelectedFile();
             statusLabel.setText("Caricato: " + pendingRequirementsFile.getName());
-            analyzeButton.setEnabled(!busy);
+            updateButtons();
         }
     }
 
@@ -461,7 +389,7 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
 
     private void onCancelClicked() {
         cancelButton.setEnabled(false);
-        progressLabel.setText("Interruzione in corso (attendo la fine della richiesta LLM corrente)...");
+        progressLabel.setText(Msg.get("ui.cancelling"));
         CosmicAiService.getInstance().cancelAnalysis();
     }
 
@@ -469,21 +397,29 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
         commitPendingTableEdit();                       // v6.4: l'export deve contenere anche la cella appena digitata
         JFileChooser chooser = ApplicationManager.instance().getViewManager().createJFileChooser();
         chooser.setDialogTitle(Msg.get("ui.export.title"));
-        // v10.1.4: cartella e schema del nome dalle impostazioni; {project} = documento analizzato, altrimenti progetto di VP
         CosmicSettings.Snapshot cfg = CosmicSettings.load();
         String project = treeProjectName;
         if (project.isEmpty() && pendingRequirementsFile != null) project = stripExtension(pendingRequirementsFile.getName());
         if (project.isEmpty() && ApplicationManager.instance().getProjectManager().getProject() != null) {
             project = ApplicationManager.instance().getProjectManager().getProject().getName();
         }
-        String name = CosmicSettings.exportFileName(cfg.get(CosmicSettings.EXPORT_NAME), project,
-                new SimpleDateFormat("yyyy-MM-dd").format(new Date()));
+        String name = CosmicSettings.exportFileName(project, new SimpleDateFormat("yyyy-MM-dd").format(new Date()));
         String folder = cfg.get(CosmicSettings.EXPORT_DIR);
+        FileNameExtensionFilter xlsx = new FileNameExtensionFilter(Msg.get("ui.export.xlsx"), "xlsx");
+        FileNameExtensionFilter csv = new FileNameExtensionFilter(Msg.get("ui.export.csv"), "csv");
+        chooser.setAcceptAllFileFilterUsed(false);
+        chooser.addChoosableFileFilter(xlsx);
+        chooser.addChoosableFileFilter(csv);
+        chooser.setFileFilter(xlsx);
         chooser.setSelectedFile(folder.isEmpty() ? new File(name) : new File(folder, name));
         if (chooser.showSaveDialog(ApplicationManager.instance().getViewManager().getRootFrame()) == JFileChooser.APPROVE_OPTION) {
             File f = chooser.getSelectedFile();
             String lower = f.getName().toLowerCase();
-            if (!lower.endsWith(".xlsx") && !lower.endsWith(".csv")) f = new File(f.getAbsolutePath() + ".xlsx");
+            if (!lower.endsWith(".xlsx") && !lower.endsWith(".csv")) {
+                f = new File(f.getAbsolutePath() + (chooser.getFileFilter() == csv ? ".csv" : ".xlsx"));
+            } else if (lower.endsWith(".xlsx") && chooser.getFileFilter() == csv) {
+                f = new File(f.getAbsolutePath().substring(0, f.getAbsolutePath().length() - 5) + ".csv");
+            }
             CosmicAiService.getInstance().exportReport(f);
         }
     }
@@ -520,11 +456,6 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
         CosmicAiService.getInstance().attachRequirementsDocument(doc);
     }
 
-    private void setChatBusy(boolean b) {
-        chatSendButton.setEnabled(!b);
-        validateButton.setEnabled(!b);
-    }
-
     @Override
     public void onChat(ChatStore.Entry e) {
         chatArea.append("[" + e.time + "] " + e.who + ":\n" + e.text + "\n\n");
@@ -539,7 +470,8 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
 
     @Override
     public void onChatBusy(boolean b) {
-        setChatBusy(b);
+        chatBusy = b;
+        updateButtons();
     }
 
     // ------------------------------------------------------------------ CosmicAnalysisListener (tutti sull'EDT)
@@ -558,7 +490,6 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
     public void onLogReplay(List<String> lines) {
         logArea.setText("");
         for (String l : lines) onLog(l);
-        loadStrategyIntoForm();                        // arriva quando cambiano i dati del progetto
     }
 
     @Override
@@ -570,6 +501,7 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
     public void onBusyStateChanged(boolean isBusy) {
         setBusy(isBusy);
         if (isBusy) {
+            ended = null;
             progressBar.setIndeterminate(true);
             if (incrementalRun) {
                 // rimisura da VP: l'albero resta visibile e viene aggiornato use case per use case
@@ -582,10 +514,28 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
                 clearTree(CosmicTreeModelBuilder.rootLabel(treeProjectName, 0));
                 cfpLabel.setText("TOTALE PROGETTO: 0 CFP (analisi in corso...)");
                 progressBar.setString("Preparazione...");
-                progressLabel.setText("Estrazione del testo e lettura della struttura con l'LLM (alcuni minuti)...");
+                progressLabel.setText(Msg.get("ui.reading.start"));
             }
         } else {
             progressBar.setIndeterminate(false);
+        }
+    }
+
+    /** Un'analisi fallita o interrotta lo dice nella barra e nel totale: mai "analisi in corso" ne' "Completato". */
+    @Override
+    public void onRunEnded(AnalysisState.Outcome outcome) {
+        ended = outcome;
+        if (outcome != AnalysisState.Outcome.FAILED && outcome != AnalysisState.Outcome.INTERRUPTED) return;
+        boolean failed = outcome == AnalysisState.Outcome.FAILED;
+        if (!failed) progressLabel.setText(Msg.get("ui.end.interrupted"));
+        if (progressReported) return;                  // la barra dice gia' quanti use case sono stati misurati
+        progressBar.setIndeterminate(false);
+        progressBar.setMaximum(1);
+        progressBar.setValue(0);
+        progressBar.setString(Msg.get(failed ? "ui.end.failed" : "ui.end.interrupted"));
+        if (treeRoot.getChildCount() == 0) {
+            clearTree("Nessuna analisi eseguita");
+            cfpLabel.setText(" ");
         }
     }
 
@@ -602,14 +552,24 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
     private void setBusy(boolean isBusy) {
         busy = isBusy;
         if (isBusy) progressReported = false;
-        analyzeButton.setEnabled(!isBusy && pendingRequirementsFile != null);
-        chooseFileButton.setEnabled(!isBusy);
-        remeasureButton.setEnabled(!isBusy);
-        remeasureButton2.setEnabled(!isBusy);
         cancelButton.setEnabled(isBusy);
-        settingsPanel.setBusy(isBusy);
+        updateButtons();
         if (isBusy) exportCsvButton.setEnabled(false);
         editTableModel.setEditable(!isBusy);        // niente correzioni manuali mentre la pipeline scrive sul modello
+    }
+
+    /** L'analisi e l'Assistente si escludono: leggono e cambiano lo stesso modello. */
+    private void updateButtons() {
+        boolean free = !busy && !chatBusy;
+        analyzeButton.setEnabled(free && pendingRequirementsFile != null);
+        remeasureButton.setEnabled(free);
+        remeasureButton2.setEnabled(free);
+        chooseFileButton.setEnabled(!busy);
+        chatSendButton.setEnabled(free);
+        validateButton.setEnabled(free);
+        String why = busy ? Msg.get("ui.assistant.busy") : null;
+        chatSendButton.setToolTipText(why);
+        validateButton.setToolTipText(why);
     }
 
     /** v10.0 - Lettura della struttura con l'LLM: passo 1 a durata non nota (barra indeterminata), passi 2 con il conteggio delle chiamate. */
@@ -618,24 +578,25 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
         if (!busy) return;
         if (total <= 0) {
             progressBar.setIndeterminate(true);
-            progressBar.setString("Lettura della struttura (" + formatSeconds(totalSeconds) + ")");
+            progressBar.setString(Msg.get("ui.reading", formatSeconds(totalSeconds)));
         } else {
             progressBar.setIndeterminate(false);
             progressBar.setMaximum(total);
             progressBar.setValue(Math.min(done, total));
-            progressBar.setString(done + " / " + total + " chiamate");
+            progressBar.setString(Msg.get("ui.reading", done + " / " + total));
         }
-        progressLabel.setText(stage + " - " + formatSeconds(stageSeconds) + " (lettura del documento con l'LLM: alcuni minuti)");
+        progressLabel.setText(stage + " (" + formatSeconds(stageSeconds) + ")");
     }
 
     private static String formatSeconds(long s) {
         return s >= 60 ? (s / 60) + " min " + (s % 60) + " s" : s + " s";
     }
 
-    /** v10.0 (SPECIFICA C8) - Ambito di misura: dialogo modale con gli use case letti; null = annulla l'analisi. */
+    /** Ambito della misura: dialogo modale con gli use case letti; null = annulla l'analisi. */
     @Override
-    public java.util.Set<Integer> chooseMeasurementScope(java.util.List<com.cosmic.vpplugin.document.LlmStructureReader.ListedUseCase> useCases) {
-        return MeasurementScopeDialog.choose(ApplicationManager.instance().getViewManager().getRootFrame(), useCases);
+    public MeasurementScope chooseMeasurementScope(List<com.cosmic.vpplugin.document.LlmStructureReader.ListedUseCase> useCases,
+                                                   MeasurementScope proposed) {
+        return MeasurementScopeDialog.choose(ApplicationManager.instance().getViewManager().getRootFrame(), useCases, proposed);
     }
 
     @Override
@@ -727,6 +688,7 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
      */
     private void finishProgressBar() {
         progressBar.setIndeterminate(false);
+        if (ended == AnalysisState.Outcome.FAILED || ended == AnalysisState.Outcome.INTERRUPTED) return;       // lo dice onRunEnded
         String text = progressBar.getString();
         boolean idle = text == null || " ".equals(text);
         boolean complete = progressReported && progressBar.getMaximum() > 0 && progressBar.getValue() >= progressBar.getMaximum();

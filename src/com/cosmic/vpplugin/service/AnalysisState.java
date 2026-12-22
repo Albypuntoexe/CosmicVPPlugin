@@ -11,11 +11,10 @@ import com.cosmic.vpplugin.settings.CosmicSettings;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.List;
-import java.util.Set;
 import java.util.function.BooleanSupplier;
 
 /**
- * v10.1.4 (P-10.1.32, P-10.1.23, P-10.1.24) - Lo stato dell'analisi, il log e la chat vivono qui, nel servizio, e non nel pannello.
+ * Lo stato dell'analisi, il log e la chat vivono qui, nel servizio, e non nel pannello.
  * La pipeline parla solo con questa classe; il pannello si aggancia ({@link #attach}) e si stacca ({@link #detach}) quando vuole: un
  * pannello agganciato riceve subito lo stato vero, uno chiuso non riceve piu' niente, e l'analisi non dipende da lui.
  *
@@ -40,7 +39,6 @@ public final class AnalysisState implements CosmicAnalysisListener {
     /** true dopo un cambio di progetto a run in corso: le sue righe si vedono ma non entrano nel log del nuovo progetto. */
     private boolean orphan;
     private int chatPending;
-    private String phase = "";
     /** Le impostazioni fotografate quando e' partita l'analisi. */
     private CosmicSettings.Snapshot runSettings;
 
@@ -63,7 +61,6 @@ public final class AnalysisState implements CosmicAnalysisListener {
     public synchronized CosmicSettings.Snapshot runSettings() { return running ? runSettings : null; }
     public synchronized void setRunSettings(CosmicSettings.Snapshot settings) { runSettings = settings; }
     public synchronized boolean isCancelRequested() { return cancelRequested; }
-    public synchronized String phase() { return phase; }
     public synchronized CosmicAnalysisListener panel() { return panel; }
 
     public synchronized Outcome outcome() {
@@ -88,12 +85,13 @@ public final class AnalysisState implements CosmicAnalysisListener {
         orphan = false;
         incremental = incrementalRun;
         failure = null;
-        phase = "avvio";
         done = 0;
         total = 0;
         stepText = null;
         structStage = null;
-        logs.newSession(title);
+        logs.start();
+        if (panel != null) panel.onLogReplay(logs.current());
+        onLog(title);
         if (panel != null) {
             panel.onRunStarted(incrementalRun);
             panel.onBusyStateChanged(true);
@@ -105,7 +103,7 @@ public final class AnalysisState implements CosmicAnalysisListener {
     public synchronized boolean requestCancel() {
         if (!running || cancelRequested) return false;
         cancelRequested = true;
-        onLog(Msg.get("log.state.cancel", phase));
+        onLog(Msg.get("log.state.cancel"));
         return true;
     }
 
@@ -167,6 +165,9 @@ public final class AnalysisState implements CosmicAnalysisListener {
         if (panel != null) panel.onChat(e);
     }
 
+    /** L'Assistente sta aspettando una risposta (o sta rileggendo il documento). */
+    public synchronized boolean isChatBusy() { return chatPending > 0; }
+
     /** Richieste della chat o della validazione in attesa di risposta. */
     public synchronized void chatStarted() {
         chatPending++;
@@ -183,6 +184,7 @@ public final class AnalysisState implements CosmicAnalysisListener {
     @Override
     public synchronized void onLog(String message) {
         String line = "[" + time.format(new Date()) + "] " + message;
+        TechLog.add("Pannello: " + message);
         if (!orphan || !running) logs.add(line);
         if (panel != null) panel.onLog(line);
     }
@@ -198,10 +200,10 @@ public final class AnalysisState implements CosmicAnalysisListener {
         if (!busy) {
             running = false;
             orphan = false;
-            phase = "";
             notifyAll();
         }
         if (panel != null) panel.onBusyStateChanged(busy);
+        if (panel != null && !busy) panel.onRunEnded(outcome());
     }
 
     @Override
@@ -209,7 +211,6 @@ public final class AnalysisState implements CosmicAnalysisListener {
         done = current;
         total = totalCount;
         stepText = stepDescription;
-        phase = stepDescription;
         if (panel != null) panel.onProgress(current, totalCount, stepDescription);
     }
 
@@ -220,13 +221,7 @@ public final class AnalysisState implements CosmicAnalysisListener {
         structTotal = stageTotal;
         structSeconds = stageSeconds;
         structTotalSeconds = totalSeconds;
-        phase = stage;
         if (panel != null) panel.onStructureProgress(stage, stageDone, stageTotal, stageSeconds, totalSeconds);
-    }
-
-    /** La pipeline e' passata a un altro passo (disegno, scelta dell'ambito): lo dice "Interrompi". */
-    public synchronized void setPhase(String p) {
-        phase = p;
     }
 
     @Override
@@ -254,8 +249,10 @@ public final class AnalysisState implements CosmicAnalysisListener {
     @Override
     public synchronized void onAnalysisFailed(Throwable error) {
         failure = error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage();
+        TechLog.error("Analisi interrotta da un errore", error);
         onLog(Msg.get("log.error", failure));
         if (panel != null) panel.onAnalysisFailed(error);
+        if (panel != null && !running) panel.onRunEnded(outcome());
     }
 
     @Override
@@ -265,8 +262,8 @@ public final class AnalysisState implements CosmicAnalysisListener {
 
     /** Senza pannello non si sceglie: null annulla (il Service aspetta prima con {@link #awaitPanel}). */
     @Override
-    public Set<Integer> chooseMeasurementScope(List<LlmStructureReader.ListedUseCase> useCases) {
+    public MeasurementScope chooseMeasurementScope(List<LlmStructureReader.ListedUseCase> useCases, MeasurementScope proposed) {
         CosmicAnalysisListener p = panel();
-        return p == null ? null : p.chooseMeasurementScope(useCases);
+        return p == null ? null : p.chooseMeasurementScope(useCases, proposed);
     }
 }

@@ -1,5 +1,6 @@
 package com.cosmic.vpplugin.document;
 
+import com.cosmic.vpplugin.i18n.Msg;
 import com.cosmic.vpplugin.json.MiniJsonParser;
 
 import java.util.ArrayList;
@@ -191,7 +192,7 @@ public final class LlmStructureReader {
 
         // --- passo 1 ---
         log.accept("Passo 1: elenco degli use case sul documento intero (" + text.length() + " caratteri)...");
-        progress.stage("Passo 1: elenco degli use case sul documento intero", 0, 0);
+        progress.stage(Msg.get("ui.stage.list"), 0, 0);
         StructureLlm.Reply r1 = callJson(StructurePrompts.P1, StructurePrompts.pass1User(text), StructurePrompts.S1, opt.pass1MaxTokens, "pass1");
         double pass1Seconds = r1.seconds;
         List<Uc> ucs = parsePass1(MiniJsonParser.parseObject(r1.content));
@@ -319,7 +320,7 @@ public final class LlmStructureReader {
                 }
             }
             if (m == null) {
-                flag("ANCORA_NON_TROVATA", label, "ne' il titolo, ne' la riga del titolo, ne' l'id col nome si ritrovano nel testo: use case escluso.");
+                flag("ANCORA_NON_TROVATA", label, "il titolo non si ritrova nel testo del documento: lo use case è rimasto fuori dal modello.");
                 continue;
             }
             u.anchor = m;
@@ -401,19 +402,17 @@ public final class LlmStructureReader {
                 }
             }
             if (!opt.recoverUnlisted) {
-                unlisted.put(e[0], "il titolo '" + title + "' ha il livello dei titoli degli use case ma nessuno use case dell'elenco "
-                        + "del passo 1: possibile use case non elencato, da controllare.");
+                unlisted.put(e[0], "il titolo '" + title + "' sembra quello di uno use case, ma nessuno use case letto ha quel titolo.");
                 continue;
             }
-            progress.stage("Passo 1: titolo non elencato '" + title + "'", 0, 0);
+            progress.stage(Msg.get("ui.stage.title", title), 0, 0);
             List<Uc> found;
             try {
                 StructureLlm.Reply r = callJson(StructurePrompts.P1, StructurePrompts.pass1User(a.substring(from, to)), StructurePrompts.S1,
                         opt.pass2MaxTokens, "pass1r_" + (++k));
                 found = parsePass1(MiniJsonParser.parseObject(r.content));
             } catch (Exception ex) {
-                unlisted.put(e[0], "il titolo '" + title + "' ha il livello dei titoli degli use case ma nessuno use case dell'elenco; "
-                        + "la rilettura del suo testo non e' riuscita (" + ex.getMessage() + "): da controllare.");
+                unlisted.put(e[0], "il titolo '" + title + "' sembra quello di uno use case, ma il suo testo non è stato letto (" + ex.getMessage() + ").");
                 continue;
             }
             boolean here = false;
@@ -435,9 +434,7 @@ public final class LlmStructureReader {
                         + "il passo 1 ripetuto sul solo testo del titolo '" + title + "' lo descrive e la sua ancora si ritrova: aggiunto (fase 2, passo 0.3).");
             }
             if (!here) {
-                unlisted.put(e[0], "il titolo '" + title + "' ha il livello dei titoli degli use case ma nessuno use case dell'elenco; "
-                        + "riletto da solo, il suo testo non descrive uno use case che abbia quel titolo" + (found.isEmpty() ? "" : " (" + found.size()
-                        + " proposti dall'LLM, nessuno ancorato sul titolo: scartati)") + ": da controllare.");
+                unlisted.put(e[0], "il titolo '" + title + "' sembra quello di uno use case, ma il testo che segue non ne descrive uno.");
             }
         }
         if (added) anchored.sort((x, y) -> Integer.compare(x.anchor.start, y.anchor.start));
@@ -706,14 +703,14 @@ public final class LlmStructureReader {
                 u.name = clean(nm.text);
             } else {
                 u.name = clean(u.llmName);
-                flag("NOME_NON_TROVATO", label, "il nome '" + u.llmName + "' non e' scritto nel testo dello use case: si usa quello dell'elenco.");
+                flag("NOME_NON_TROVATO", label, "il nome '" + u.llmName + "' non è scritto nel testo dello use case.");
             }
             TextAnchor.Match im = u.llmId.trim().isEmpty() ? null : a.find(u.llmId, u.segStart, u.segEnd, true, false);
             if (im != null) {
                 u.writtenId = im.text.trim();
             } else if (!u.llmId.trim().isEmpty()) {
                 u.writtenId = u.llmId.trim();
-                flag("ID_NON_TROVATO", label, "l'id '" + u.llmId + "' non e' scritto nel testo dello use case: si usa quello dell'elenco.");
+                flag("ID_NON_TROVATO", label, "l'id '" + u.llmId + "' non è scritto nel testo dello use case.");
             } else {
                 u.writtenId = "";
             }
@@ -724,8 +721,7 @@ public final class LlmStructureReader {
             n++;
             if (u.writtenId.isEmpty()) {
                 u.writtenId = String.format("UC-%03d", n);
-                flag("ID_ASSENTE", u.writtenId, "lo use case '" + u.name + "': ne' il passo 1 ne' la richiesta a parte riportano un id scritto nel "
-                        + "suo testo: id generato. Da controllare sul documento.");
+                flag("ID_ASSENTE", u.writtenId, "id non trovato per lo use case '" + u.name + "': nel modello è " + u.writtenId + ".");
             }
         }
     }
@@ -745,13 +741,12 @@ public final class LlmStructureReader {
             String tag = String.format("pass1id_%03d", u.order + 1);
             String proposed;
             try {
-                progress.stage("Passo 1: id dello use case '" + abbreviate(u.name, 60) + "'", 0, 0);
+                progress.stage(Msg.get("ui.stage.id", abbreviate(u.name, 60)), 0, 0);
                 StructureLlm.Reply r = callJson(StructurePrompts.P1ID, StructurePrompts.pass1idUser(u.name, a.substring(u.segStart, u.segEnd)),
                         StructurePrompts.S1ID, opt.pass1bMaxTokens, tag);
                 proposed = str(MiniJsonParser.parseObject(r.content).get("id")).trim();
             } catch (Exception e) {
-                flag("ID_ASSENTE", label(u), "lo use case '" + u.name + "' non ha un id dal passo 1 e la richiesta a parte non e' riuscita ("
-                        + e.getMessage() + ").");
+                log.accept("Richiesta dell'id di '" + u.name + "' non riuscita: " + e.getMessage());     // segue ID_ASSENTE
                 continue;
             }
             if (proposed.isEmpty()) continue;
@@ -807,13 +802,13 @@ public final class LlmStructureReader {
                                 u.p2Seconds += r.seconds;
                             }
                         } catch (Exception e) {
-                            flag("PASSO2_FALLITO", label(u), "nessuna risposta valida per " + (relations ? "attori e relazioni" : "le righe dello scenario")
+                            flag("PASSO2_FALLITO", label(u), "risposta dell'LLM non valida: " + (relations ? "attori e relazioni non letti" : "passi dello scenario non letti")
                                     + " (" + e.getMessage() + ").");
                         }
                         synchronized (done) {
                             done[0]++;
                             log.accept("Passo 2: " + done[0] + "/" + total + " (" + u.writtenId + (relations ? ", relazioni" : ", righe") + ")");
-                            progress.stage("Passo 2: relazioni e righe degli use case", done[0], total);
+                            progress.stage(Msg.get("ui.stage.useCases"), done[0], total);
                         }
                         return null;
                     }));
@@ -838,7 +833,7 @@ public final class LlmStructureReader {
      */
     private void runPass2c(TextAnchor a, List<Uc> ucs, String catalogue) throws InterruptedException {
         ExecutorService pool = Executors.newFixedThreadPool(Math.max(1, opt.parallel));
-        progress.stage("Passo 2c: extend dalle Entry Condition", 0, 0);
+        progress.stage(Msg.get("ui.stage.extends"), 0, 0);
         try {
             List<Future<?>> fs = new ArrayList<>();
             for (Uc u : ucs) {
@@ -859,7 +854,7 @@ public final class LlmStructureReader {
                             u.p2Seconds += r.seconds;
                         }
                     } catch (Exception e) {
-                        flag("PASSO2_FALLITO", label(u), "nessuna risposta valida sulla Entry Condition (" + e.getMessage() + ").");
+                        flag("PASSO2_FALLITO", label(u), "risposta dell'LLM non valida: Entry Condition non letta (" + e.getMessage() + ").");
                     }
                     return null;
                 }));
@@ -914,7 +909,7 @@ public final class LlmStructureReader {
                             }
                         }
                     } catch (Exception e) {
-                        flag("PASSO2_FALLITO", label(u), "riparazione delle righe non riuscita (" + e.getMessage() + ").");
+                        flag("PASSO2_FALLITO", label(u), "risposta dell'LLM non valida: alcuni passi dello scenario possono mancare (" + e.getMessage() + ").");
                     }
                     if (!u.flowRead.gaps.isEmpty()) repairRows(a, u);
                     if (!u.flowRead.gaps.isEmpty()) {
@@ -923,7 +918,7 @@ public final class LlmStructureReader {
                     }
                     synchronized (done) {
                         done[0]++;
-                        progress.stage("Riparazione delle righe omesse", done[0], todo.size());
+                        progress.stage(Msg.get("ui.stage.repair"), done[0], todo.size());
                     }
                     return null;
                 }));
@@ -971,7 +966,7 @@ public final class LlmStructureReader {
                     }
                 }
             } catch (Exception e) {
-                flag("PASSO2_FALLITO", label(u), "richiesta della riga '" + abbreviate(gap, 60) + "' non riuscita (" + e.getMessage() + ").");
+                flag("PASSO2_FALLITO", label(u), "risposta dell'LLM non valida: passo '" + abbreviate(gap, 60) + "' non letto (" + e.getMessage() + ").");
             }
             if (u.flowRead.gaps.isEmpty()) break;
         }
@@ -1049,7 +1044,7 @@ public final class LlmStructureReader {
                     m.put("second_ask", Boolean.TRUE);
                 }
             } catch (Exception e) {
-                flag("PASSO2_FALLITO", label(u), "richiesta dello use case della voce '" + abbreviate(entry, 60) + "' non riuscita (" + e.getMessage() + ").");
+                flag("PASSO2_FALLITO", label(u), "risposta dell'LLM non valida: extension point '" + abbreviate(entry, 60) + "' senza use case (" + e.getMessage() + ").");
             }
         }
     }
@@ -1089,7 +1084,7 @@ public final class LlmStructureReader {
                         flag("ATTORI_RICHIESTI_DI_NUOVO", label(u), "il passo 2a non attribuisce attori: richiesti con una chiamata a parte ("
                                 + list(m.get("primary_actors")) + ", di supporto " + list(m.get("supporting_actors")) + "), verificati sul testo.");
                     } catch (Exception e) {
-                        flag("PASSO2_FALLITO", label(u), "richiesta degli attori non riuscita (" + e.getMessage() + ").");
+                        flag("PASSO2_FALLITO", label(u), "risposta dell'LLM non valida: attori non letti (" + e.getMessage() + ").");
                     }
                     return null;
                 }));
@@ -1155,7 +1150,7 @@ public final class LlmStructureReader {
                                 + "di nuovo, l'LLM indica " + (found.isEmpty() ? "nessuno use case" : found.get(0).get("target_id") + " " + found.get(0).get("target_name"))
                                 + " (verificato come gli altri).");
                     } catch (Exception e) {
-                        flag("PASSO2_FALLITO", label(u), "richiesta dell'include della riga '" + abbreviate(row, 60) + "' non riuscita (" + e.getMessage() + ").");
+                        flag("PASSO2_FALLITO", label(u), "risposta dell'LLM non valida: include '" + abbreviate(row, 60) + "' non letto (" + e.getMessage() + ").");
                     }
                     return null;
                 }));
@@ -1233,8 +1228,8 @@ public final class LlmStructureReader {
                     }
                 }
                 if (eid.isEmpty() && ename.isEmpty()) {
-                    flag("RIFERIMENTO_SCONOSCIUTO", label(u), "extension point '" + abbreviate(point.isEmpty() ? ev : point, 80)
-                            + "' che non nomina nessuno use case: non dichiarato, nessun extend.");
+                    flag("RIFERIMENTO_SCONOSCIUTO", label(u), "l'extension point '" + abbreviate(point.isEmpty() ? ev : point, 80)
+                            + "' non nomina nessuno use case: nessun extend.");
                     continue;
                 }
                 TextAnchor.Match em = a.find(ev, u.segStart, u.segEnd, true, false);
@@ -1291,8 +1286,8 @@ public final class LlmStructureReader {
         for (Uc u : ucs) if (u.p2 != null) readActorGeneralizations(a, u, catalog);
         for (Uc u : ucs) {
             if (u.p2 != null && u.primary.isEmpty() && u.supporting.isEmpty()) {
-                flag("USE_CASE_SENZA_ATTORI", label(u), "nessun attore scritto nel testo dello use case e' stato riconosciuto: nessuna associazione dal "
-                        + "documento (la misura usa il functional user del primo Entry). Da controllare.");
+                flag("USE_CASE_SENZA_ATTORI", label(u), "nessun attore riconosciuto nel testo dello use case: nel diagramma non ha associazioni dal "
+                        + "documento, e la misura usa il functional user del primo Entry.");
             }
         }
         for (Uc u : ucs) if (u.p2 != null) readMeta(a, u);
@@ -1316,7 +1311,7 @@ public final class LlmStructureReader {
             StructureResult.Relation rel = new StructureResult.Relation("include", r.statedIn.uniqueId, r.target.uniqueId, "", r.evidence, r.statedIn.uniqueId);
             relations.add(rel);
             if (r.target == r.statedIn) {
-                exclude(rel, "AUTORIFERIMENTO", "lo use case include se stesso");
+                exclude(rel, "AUTORIFERIMENTO", "lo use case include sé stesso");
                 continue;
             }
             includes.computeIfAbsent(r.statedIn, k -> new LinkedHashSet<>()).add(r.target);
@@ -1348,21 +1343,20 @@ public final class LlmStructureReader {
                 }
             }
             if (common != null) {
-                flag("INCLUDE_CONDIZIONALE", caller.uniqueId, "include di [" + target.uniqueId + "] dichiarato solo in un flusso alternativo o in "
-                        + "un'eccezione ('" + abbreviate(at[1], 80) + "'): resta un include perche' [" + target.uniqueId + "] e' una parte comune, "
-                        + "incluso anche da [" + common.uniqueId + "] fuori da un flusso alternativo (SPECIFICA S2).");
+                flag("INCLUDE_CONDIZIONALE", caller.uniqueId, "include [" + target.uniqueId + "] solo in un flusso alternativo o in un'eccezione ('"
+                        + abbreviate(at[1], 80) + "'): nel modello resta un include, perché lo include anche [" + common.uniqueId
+                        + "] nel flusso principale.");
                 continue;
             }
             includes.get(caller).remove(target);
             StructureResult.Relation rel = includeRel.get(e.getKey());
             rel.inModel = false;
-            rel.reason = "convertito in extend (SPECIFICA S2)";
+            rel.reason = "scritto solo in un flusso alternativo o in un'eccezione: nel modello è un extend";
             String point = at[0].isEmpty() ? target.name : at[0];
             converted.add(new Object[]{target, caller, point, at[1]});
-            flag("INCLUDE_CONVERTITO", caller.uniqueId, "include di [" + target.uniqueId + "] dichiarato solo in un flusso alternativo o in "
-                    + "un'eccezione ('" + abbreviate(at[1], 80) + "') e non incluso da nessun altro use case fuori da un flusso alternativo: per "
-                    + "SPECIFICA S2 e' un extend ([" + target.uniqueId + "] estende [" + caller.uniqueId + "], extension point '" + point
-                    + "'). Da confermare sul documento.");
+            flag("INCLUDE_CONVERTITO", caller.uniqueId, "include [" + target.uniqueId + "] solo in un flusso alternativo o in un'eccezione ('"
+                    + abbreviate(at[1], 80) + "') e nessun altro use case lo include nel flusso principale: nel modello [" + target.uniqueId
+                    + "] estende [" + caller.uniqueId + "], con extension point '" + point + "'.");
         }
         Map<Uc, List<UseCaseChunk.ExtendRef>> extendsOf = new LinkedHashMap<>();
         Set<String> extPairs = new HashSet<>();
@@ -1383,9 +1377,9 @@ public final class LlmStructureReader {
             Uc base = r.statedIn, ext = r.target;
             if (r.secondAsk && (!declaredExtend(refs, ext, base) || hasPoint(refs, ext, base))) {
                 // v10.1.3 (P-10.1.8): la seconda domanda completa il punto di un extend gia' dichiarato e ancora senza punto, non ne crea uno nuovo
-                flag("EXTENSION_POINT_NON_ATTRIBUITO", base.uniqueId, "extension point '" + abbreviate(r.point, 80) + "': la seconda domanda indica ["
-                        + ext.uniqueId + "] '" + ext.name + "', " + (hasPoint(refs, ext, base) ? "che ha gia' un extension point in questo use case"
-                        : "che non estende questo use case per nessun'altra via del documento") + ": voce senza use case, nessun extend.");
+                flag("EXTENSION_POINT_NON_ATTRIBUITO", base.uniqueId, "non è certo quale use case corrisponda all'extension point '" + abbreviate(r.point, 80)
+                        + "' (il più vicino è [" + ext.uniqueId + "] '" + ext.name + "'" + (hasPoint(refs, ext, base) ? ", che ne ha già un altro"
+                        : "") + "): nessun extend.");
                 boolean usedElsewhere = false;
                 for (RawRef x : refs) if (x != r && x.kind.equals("ext-point") && x.statedIn == base && x.point.equals(r.point) && !x.secondAsk) usedElsewhere = true;
                 if (!usedElsewhere) base.declaredExtensionPoints.remove(r.point);
@@ -1394,7 +1388,7 @@ public final class LlmStructureReader {
             StructureResult.Relation rel = new StructureResult.Relation("extend-A", ext.uniqueId, base.uniqueId, r.point, r.evidence, base.uniqueId);
             relations.add(rel);
             if (ext == base) {
-                exclude(rel, "AUTORIFERIMENTO", "l'extension point avvia lo use case stesso");
+                exclude(rel, "AUTORIFERIMENTO", "l'extension point nomina lo use case stesso");
                 continue;
             }
             if (!extPairs.add(ext.uniqueId + ">" + base.uniqueId)) {
@@ -1407,14 +1401,14 @@ public final class LlmStructureReader {
                 // v10.1.2 (P-10.1.8): la voce non scrive ne' l'id ne' il nome esatto dello use case che l'LLM le attribuisce (Albergate: 'Step No. 3 -
                 // Insert new customer' attribuita fra un run e l'altro a Insert a new customer o a Create a new customer). La scelta e' dell'LLM, non
                 // del documento: si segnala perche' l'ingegnere la veda
-                flag("EXTENSION_POINT_ATTRIBUITO", base.uniqueId, "extension point '" + abbreviate(r.point, 80) + "' attribuito a [" + ext.uniqueId
-                        + "] '" + ext.name + "': la voce non ne scrive ne' l'id ne' il nome esatto, l'attribuzione e' dell'LLM. Da controllare sul documento.");
+                flag("EXTENSION_POINT_ATTRIBUITO", base.uniqueId, "l'extension point '" + abbreviate(r.point, 80) + "' è attribuito a [" + ext.uniqueId
+                        + "] '" + ext.name + "', ma il documento non ne scrive né l'id né il nome esatto.");
             }
             if (linked(includes, ext, base)) {
-                flag("INCLUDE_ED_EXTEND", ext.uniqueId, "estende [" + base.uniqueId + "] e la coppia e' anche legata da include: il documento le dichiara entrambe.");
+                flag("INCLUDE_ED_EXTEND", ext.uniqueId, "estende [" + base.uniqueId + "] e i due sono legati anche da un include: il documento dichiara entrambe le relazioni.");
             }
             if (isFragment(ext, ucs, includes)) {
-                flag("INCLUDE_ED_EXTEND", ext.uniqueId, "e' incluso da uno use case della sua area (frammento) ed e' dichiarato anche estensione di ["
+                flag("INCLUDE_ED_EXTEND", ext.uniqueId, "è incluso da un altro use case ed è dichiarato anche estensione di ["
                         + base.uniqueId + "] (extension point '" + abbreviate(r.point, 60) + "').");
             }
         }
@@ -1424,7 +1418,7 @@ public final class LlmStructureReader {
             StructureResult.Relation rel = new StructureResult.Relation("extend-B", ext.uniqueId, base.uniqueId, r.point, r.evidence, ext.uniqueId);
             relations.add(rel);
             if (ext == base) {
-                exclude(rel, "AUTORIFERIMENTO", "lo use case estende se stesso");
+                exclude(rel, "AUTORIFERIMENTO", "lo use case estende sé stesso");
                 continue;
             }
             if (extPairs.contains(ext.uniqueId + ">" + base.uniqueId)) {
@@ -1435,16 +1429,16 @@ public final class LlmStructureReader {
             if (!namesUseCase(r.evidence, base)) {
                 // U6 (B): la Entry Condition nomina lo use case base ("The main scenario of UC-X has been executed"); una condizione di stato non
                 // basta. Batteria della fase 2: "The reservation status is 'Checked-in'" diventava un extend verso Check-in (Albergate run 3)
-                exclude(rel, "EXTEND_SENZA_BASE_NOMINATO", "la condizione citata non scrive ne' l'id ne' il nome dello use case base (SPECIFICA U6, forma B)");
+                exclude(rel, "EXTEND_SENZA_BASE_NOMINATO", "la condizione non scrive né l'id né il nome dello use case esteso");
                 continue;
             }
             if (isFragment(ext, ucs, includes)) {
-                exclude(rel, "ESCLUSA_U6", "estensione dichiarata dalla Entry Condition di un frammento (incluso da uno use case della sua area): "
-                        + "la condizione descrive il contesto di chi lo include (SPECIFICA U6)");
+                exclude(rel, "ESCLUSA_U6", "lo use case è incluso da altri, quindi la sua condizione descrive il contesto di chi lo include e non "
+                        + "un'estensione");
                 continue;
             }
             if (linked(includes, ext, base)) {
-                exclude(rel, "ESCLUSA_U6", "extend fra use case gia' legati da include (SPECIFICA U6)");
+                exclude(rel, "ESCLUSA_U6", "i due use case sono già legati da un include");
                 continue;
             }
             extPairs.add(ext.uniqueId + ">" + base.uniqueId);
@@ -1455,7 +1449,7 @@ public final class LlmStructureReader {
             StructureResult.Relation rel = new StructureResult.Relation("generalization", r.statedIn.uniqueId, r.target.uniqueId, "", r.evidence, r.statedIn.uniqueId);
             relations.add(rel);
             if (r.target == r.statedIn) {
-                exclude(rel, "AUTORIFERIMENTO", "lo use case e' figlio di se stesso");
+                exclude(rel, "AUTORIFERIMENTO", "lo use case è figlio di sé stesso");
                 continue;
             }
             r.statedIn.generalizationChildren.add(r.target.uniqueId);
@@ -1487,7 +1481,7 @@ public final class LlmStructureReader {
             chunks.add(new UseCaseChunk(++index, u.uniqueId, u.name, reference, u.subsystem, u.areaRef, u.areaName, actors, inc,
                     u.declaredExtensionPoints, extendsOf.getOrDefault(u, Collections.<UseCaseChunk.ExtendRef>emptyList()), u.scenarioLines, meta));
             if (u.areaName != null && nameKey(u.areaName).equals(nameKey(u.name)) && !u.ownIsArea) {
-                flag("NOME_COME_AREA", u.uniqueId, "lo use case si chiama come l'area che lo contiene ('" + u.areaName + "').");
+                flag("NOME_COME_AREA", u.uniqueId, "lo use case ha lo stesso nome della sezione che lo contiene ('" + u.areaName + "').");
             }
         }
         List<String> warnings = new ArrayList<>();
@@ -1565,19 +1559,19 @@ public final class LlmStructureReader {
             List<Uc> hit = new ArrayList<>();
             for (Uc c : byId) if (!nk.isEmpty() && nameKey(c.name).equals(nk)) hit.add(c);
             if (hit.size() == 1) {
-                flag("RIFERIMENTO_AMBIGUO", where, kindName(r.kind) + " verso l'id doppio '" + r.id + "': risolto col nome '" + hit.get(0).name
-                        + "' (prova: '" + abbreviate(r.evidence, 80) + "').");
+                flag("RIFERIMENTO_AMBIGUO", where, "l'id '" + r.id + "' è di più use case: questo riferimento (" + kindName(r.kind) + ") va a '" + hit.get(0).name
+                        + "', il nome che lo accompagna ('" + abbreviate(r.evidence, 80) + "').");
                 return hit.get(0);
             }
-            flag("RIFERIMENTO_AMBIGUO", where, kindName(r.kind) + " verso l'id doppio '" + r.id + "' con nome '" + r.name
-                    + "' che non distingue gli use case: esclusa.");
+            flag("RIFERIMENTO_AMBIGUO", where, "l'id '" + r.id + "' è di più use case e il nome '" + r.name + "' non dice quale: riferimento (" + kindName(r.kind)
+                    + ") non usato.");
             return null;
         }
         List<Uc> hit = new ArrayList<>();
         for (Uc c : ucs) if (!nk.isEmpty() && nameKey(c.name).equals(nk)) hit.add(c);
         if (hit.size() == 1) return hit.get(0);
-        flag("RIFERIMENTO_SCONOSCIUTO", where, kindName(r.kind) + " verso '" + r.id + " " + r.name + "': nessuno use case del documento con "
-                + "quell'id o quel nome (prova: '" + abbreviate(r.evidence, 80) + "'): esclusa.");
+        flag("RIFERIMENTO_SCONOSCIUTO", where, kindName(r.kind) + " verso '" + (r.id + " " + r.name).trim() + "': nel documento non c'è uno use case con "
+                + "quell'id o quel nome ('" + abbreviate(r.evidence, 80) + "').");
         return null;
     }
 
@@ -1606,11 +1600,7 @@ public final class LlmStructureReader {
                 if (c != keeper) c.uniqueId = c.writtenId + "~" + n++;
                 names.append(names.length() == 0 ? "" : "; ").append(c.uniqueId).append(" = '").append(c.name).append("'");
             }
-            int v = votes.getOrDefault(keeper, 0);
-            flag("ID_DOPPIO", keeper.writtenId, "l'id '" + keeper.writtenId + "' e' scritto per " + same.size() + " use case diversi: " + names
-                    + ". L'id resta a '" + keeper.name + "': " + (v > 0 ? v + " riferimenti del documento lo scrivono con il suo nome esatto"
-                    : "nessun riferimento lo scrive con il nome di uno dei due, e resta al primo nell'ordine del documento") + " (SPECIFICA S3). "
-                    + "Da decidere nel documento.");
+            flag("ID_DOPPIO", keeper.writtenId, "l'id '" + keeper.writtenId + "' è scritto per " + same.size() + " use case diversi. Nel modello: " + names + ".");
         }
     }
 
@@ -1623,8 +1613,7 @@ public final class LlmStructureReader {
         if ((!k.isEmpty() && idKey(text).contains(k)) || writesName(text, u.name)) return true;
         boolean loose = writesIdWithoutZeros(idKey(text), k);
         if (loose) {
-            flag("ID_SCRITTO_DIVERSAMENTE", u.writtenId, "il documento scrive l'id '" + u.writtenId + "' senza gli zeri iniziali ('" + abbreviate(text, 80)
-                    + "'): riconosciuto come lo stesso use case.");
+            flag("ID_SCRITTO_DIVERSAMENTE", u.writtenId, "il documento scrive l'id '" + u.writtenId + "' anche senza gli zeri iniziali ('" + abbreviate(text, 80) + "').");
         }
         return loose;
     }
@@ -1987,7 +1976,7 @@ public final class LlmStructureReader {
             String g = gap.toString().trim();
             int chars = g.replaceAll("\\s", "").length();
             if (chars >= opt.uncoveredMinChars) {
-                fr.note("TESTO_NON_COPERTO", "nello scenario, testo che nessuna riga riporta: '" + abbreviate(g, 100) + "'.");
+                fr.note("TESTO_NON_COPERTO", "testo dello scenario che nessun passo riporta: '" + abbreviate(g, 100) + "'.");
                 fr.gaps.add(g);
                 fr.gapChars += chars;
             }
@@ -1999,7 +1988,7 @@ public final class LlmStructureReader {
             int end = Math.min(u.segEnd, a.lineEnd(pos));
             String line = a.substring(pos, end);
             if (UseCaseChunk.STEP_ROW.matcher(line).matches() && !line.trim().startsWith("#")) {
-                fr.note("RIGA_NUMERATA_NON_RIPORTATA", "riga numerata del documento che le righe dello scenario non riportano: '" + abbreviate(line, 100) + "'.");
+                fr.note("RIGA_NUMERATA_NON_RIPORTATA", "riga numerata dello scenario che nessun passo riporta: '" + abbreviate(line, 100) + "'.");
                 fr.gaps.add(line.trim());
                 fr.gapChars += line.replaceAll("\\s", "").length();
             }
@@ -2051,7 +2040,7 @@ public final class LlmStructureReader {
                 List<String> key = new ArrayList<>(ids);
                 Collections.sort(key);
                 if (reported.add(String.join(",", key))) {
-                    flag("CICLO_INCLUDE", start.uniqueId, "ciclo di include: " + String.join(" -> ", ids) + " -> " + start.uniqueId + ". Lasciato come scritto.");
+                    flag("CICLO_INCLUDE", start.uniqueId, "inclusione circolare: " + String.join(" -> ", ids) + " -> " + start.uniqueId + ".");
                 }
             } else if (!seen.contains(next)) {
                 findCycle(start, next, includes, path, seen, reported);
@@ -2063,7 +2052,7 @@ public final class LlmStructureReader {
     private void exclude(StructureResult.Relation rel, String code, String why) {
         rel.inModel = false;
         rel.reason = why;
-        flag(code, rel.from, rel.kind + " " + rel.from + " -> " + rel.to + ": " + why + ". Prova: '" + abbreviate(rel.evidence, 80) + "'.");
+        flag(code, rel.from, rel.sentence() + ", non nel modello: " + why + " ('" + abbreviate(rel.evidence, 80) + "').");
     }
 
     // ------------------------------------------------------------------ utilita'

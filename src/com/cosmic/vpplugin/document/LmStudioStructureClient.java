@@ -1,6 +1,9 @@
 package com.cosmic.vpplugin.document;
 
 import com.cosmic.vpplugin.json.MiniJsonParser;
+import com.cosmic.vpplugin.llm.RetryPolicy;
+import com.cosmic.vpplugin.llm.ServerDialect;
+import com.cosmic.vpplugin.llm.ServerDialect.Field;
 
 import java.io.IOException;
 import java.net.URI;
@@ -52,8 +55,19 @@ public final class LmStudioStructureClient implements StructureLlm {
     /** v10.1.4 - Errore di trasporto o del server (rete, timeout, 408, 429, 5xx): la stessa richiesta si puo' ritentare. */
     public static final class TransportException extends IOException {
         private static final long serialVersionUID = 1L;
+        /** 0 = nessuna risposta HTTP. */
+        public final int status;
+        /** L'intestazione Retry-After della risposta, null se manca. */
+        public final String retryAfter;
+
         public TransportException(String message, Throwable cause) {
+            this(message, cause, 0, null);
+        }
+
+        public TransportException(String message, Throwable cause, int status, String retryAfter) {
             super(message, cause);
+            this.status = status;
+            this.retryAfter = retryAfter;
         }
     }
 
@@ -62,41 +76,72 @@ public final class LmStudioStructureClient implements StructureLlm {
         return new LmStudioStructureClient("http://127.0.0.1:1234/v1/chat/completions", "openai/gpt-oss-20b", "medium", 1800);
     }
 
+    /** La richiesta per un server che accetta tutto e' sempre la stessa, byte per byte (le chiamate registrate dei test la cercano cosi'). */
     public String requestBody(String system, String user, String schemaJson, int maxTokens) {
+        ServerDialect d = ServerDialect.of(endpoint, model);
+        boolean schema = d.accepts(Field.JSON_SCHEMA);
+        String limit = d.tokenLimitField();
         StringBuilder sb = new StringBuilder();
-        sb.append("{\"model\":").append(quote(model))
-          .append(",\"temperature\":0,\"stream\":false,\"max_tokens\":").append(maxTokens)
-          .append(",\"reasoning_effort\":").append(quote(reasoning))
-          .append(",\"messages\":[{\"role\":\"system\",\"content\":").append(quote(system))
-          .append("},{\"role\":\"user\",\"content\":").append(quote(user)).append("}]")
-          .append(",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"out\",\"strict\":true,\"schema\":")
-          .append(schemaJson).append("}}}");
-        return sb.toString();
+        sb.append("{\"model\":").append(quote(model));
+        if (d.accepts(Field.TEMPERATURE)) sb.append(",\"temperature\":0");
+        sb.append(",\"stream\":false");
+        if (limit != null) sb.append(",\"").append(limit).append("\":").append(maxTokens);
+        if (d.accepts(Field.REASONING)) sb.append(",\"reasoning_effort\":").append(quote(reasoning));
+        sb.append(",\"messages\":[{\"role\":\"system\",\"content\":").append(quote(schema ? system
+                  : system + "\n\nAnswer with a single JSON object and nothing else. It must follow this JSON schema:\n" + schemaJson))
+          .append("},{\"role\":\"user\",\"content\":").append(quote(user)).append("}]");
+        if (schema) {
+            sb.append(",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"out\",\"strict\":true,\"schema\":")
+              .append(schemaJson).append("}}");
+        }
+        return sb.append('}').toString();
     }
 
     @Override
     public Reply call(String system, String user, String schemaJson, int maxTokens, String tag) throws Exception {
-        String body = requestBody(system, user, schemaJson, maxTokens);
-        HttpRequest.Builder rb = HttpRequest.newBuilder().uri(URI.create(endpoint)).timeout(timeout)
-                .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8));
-        if (apiKey != null) rb.header("Authorization", "Bearer " + apiKey);            // mai scritta nei log
-        HttpRequest req = rb.build();
+        ServerDialect dialect = ServerDialect.of(endpoint, model);
         long t0 = System.nanoTime();
-        HttpResponse<String> resp;
-        try {
-            resp = http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-        } catch (IOException e) {
-            throw new TransportException(e.getClass().getSimpleName() + (e.getMessage() == null ? "" : ": " + e.getMessage()), e);
-        }
-        double secs = (System.nanoTime() - t0) / 1e9;
-        if (resp.statusCode() / 100 != 2) {
+        while (true) {
+            String body = requestBody(system, user, schemaJson, maxTokens);
+            HttpRequest.Builder rb = HttpRequest.newBuilder().uri(URI.create(endpoint)).timeout(timeout)
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8));
+            if (apiKey != null) rb.header("Authorization", "Bearer " + apiKey);            // mai scritta nei log
+            HttpResponse<String> resp;
+            try {
+                resp = http.send(rb.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            } catch (IOException e) {
+                throw new TransportException(e.getClass().getSimpleName() + (e.getMessage() == null ? "" : ": " + e.getMessage()), e);
+            }
+            int status = resp.statusCode();
+            if (status / 100 == 2) {
+                Reply reply = parseReply(resp.body(), (System.nanoTime() - t0) / 1e9);
+                return dialect.accepts(Field.JSON_SCHEMA) ? reply : new Reply(jsonOnly(reply.content), reply.finishReason, reply.promptTokens,
+                        reply.completionTokens, reply.reasoningTokens, reply.seconds, reply.raw);
+            }
+            if (dialect.learn(status, resp.body(), body, onRefused)) continue;       // il server non accetta un campo: si ripete senza
             String b = resp.body() == null ? "" : resp.body();
-            String m = "HTTP " + resp.statusCode() + ": " + (b.length() > 500 ? b.substring(0, 500) : b);
-            if (resp.statusCode() >= 500 || resp.statusCode() == 408 || resp.statusCode() == 429) throw new TransportException(m, null);
-            throw new IOException(m);
+            String m = "HTTP " + status + ": " + (b.length() > 500 ? b.substring(0, 500) : b);
+            if (RetryPolicy.temporary(status, b)) {
+                throw new TransportException(m, null, status, resp.headers().firstValue("Retry-After").orElse(null));
+            }
+            throw new IOException(m + RetryPolicy.hint(status, b));
         }
-        return parseReply(resp.body(), secs);
+    }
+
+    private volatile java.util.function.Consumer<Field> onRefused = f -> { };
+
+    /** Avvisato quando il server rifiuta un campo e la richiesta si ripete senza. */
+    public LmStudioStructureClient onRefused(java.util.function.Consumer<Field> listener) {
+        onRefused = listener;
+        return this;
+    }
+
+    /** Senza schema il modello puo' scrivere altro intorno al JSON (ragionamento, ```): si tiene l'oggetto. */
+    static String jsonOnly(String content) {
+        String t = content.replaceAll("(?s)<think>.*?</think>", "");
+        int a = t.indexOf('{'), b = t.lastIndexOf('}');
+        return a >= 0 && b > a ? t.substring(a, b + 1) : t;
     }
 
     /** Estrae contenuto, finish_reason e token da una risposta chat.completion (anche registrata su disco). */

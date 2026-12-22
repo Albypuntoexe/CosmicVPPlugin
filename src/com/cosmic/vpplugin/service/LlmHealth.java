@@ -11,20 +11,19 @@ import java.util.Map;
 import java.util.function.Consumer;
 
 /**
- * v10.1.4 (PROMPT_MEGA §5.1 C, P-10.1.25) - Il modello e' pronto? Prima di ogni analisi si legge {@code /api/v1/models} di LM Studio: dopo
- * un eject il caricamento automatico puo' ripartire con un contesto di 8192 token, e le risposte si troncano senza un messaggio chiaro.
- * Sotto {@link #MIN_CONTEXT} l'analisi non parte. Un modello non caricato (normale dopo un'ora di inattivita') si carica prima di
- * cominciare; durante l'analisi invece non si ricarica mai: ci si ferma. Con un server che non e' LM Studio il contesto non si legge: si
- * avvisa e si parte. Java puro: il trasporto e' un'interfaccia, i test la simulano.
+ * Il server dell'LLM e' pronto? Sola lettura: il plugin non carica, non scarica e non riconfigura mai un modello, perche' il server e la
+ * scheda grafica sono dell'utente. Con qualunque server compatibile con l'API OpenAI si controllano l'indirizzo e la chiave. LM Studio dice
+ * anche quali modelli sono caricati: se quello scelto non lo e' ci si ferma e lo si dice, perche' una richiesta lo farebbe caricare.
+ * Java puro: il trasporto e' un'interfaccia, i test la simulano.
  */
 public final class LlmHealth {
 
-    public static final int MIN_CONTEXT = 65536;
+    /** Contesto consigliato: il documento intero sta in una richiesta sola. Sotto si avvisa, non ci si ferma (dipende dal documento). */
+    public static final int RECOMMENDED_CONTEXT = 65536;
 
-    /** Le due richieste che servono; l'implementazione mette proxy e intestazioni. */
+    /** Una lettura; l'implementazione mette proxy e intestazioni. */
     public interface Http {
         Reply get(String url) throws IOException, InterruptedException;
-        Reply post(String url, String body) throws IOException, InterruptedException;
     }
 
     public static final class Reply {
@@ -37,7 +36,7 @@ public final class LlmHealth {
         }
     }
 
-    /** L'analisi non puo' partire: il messaggio dice che cosa correggere. */
+    /** L'analisi non puo' partire: il messaggio dice che cosa fare. */
     public static final class Unhealthy extends IOException {
         private static final long serialVersionUID = 1L;
 
@@ -50,39 +49,41 @@ public final class LlmHealth {
     public static final class Model {
         public String key = "";
         public String quantization = "";
-        public int maxContext;
         public boolean loaded;
         public int loadedContext;
     }
 
     /** Che cosa dice il server. */
     public static final class Status {
-        /** true se ha risposto l'API nativa di LM Studio (solo li' si conosce il contesto caricato). */
+        /** true se ha risposto l'API nativa di LM Studio (solo li' si sa che cosa e' caricato). */
         public boolean lmStudio;
+        /** I modelli di linguaggio del server (con LM Studio senza quelli di embedding). */
         public final List<String> ids = new ArrayList<>();
+        /** Solo LM Studio: quelli caricati adesso. */
+        public final List<String> loaded = new ArrayList<>();
         /** null se il modello non e' nell'elenco, o se il server non e' LM Studio. */
         public Model model;
     }
 
     private LlmHealth() { }
 
-    /** {@code .../v1/chat/completions} -&gt; {@code .../v1/models}. */
+    /** {@code .../chat/completions} -&gt; {@code .../models}. */
     public static String openAiModelsUrl(String endpoint) {
         String e = endpoint.replaceFirst("[?#].*$", "");
         return e.endsWith("/chat/completions") ? e.substring(0, e.length() - "/chat/completions".length()) + "/models" : e;
     }
 
-    /** {@code .../v1/chat/completions} -&gt; {@code .../api/v1/models}; null se l'indirizzo non ha la forma OpenAI. */
+    /** {@code http://host:porta/v1/chat/completions} -&gt; {@code http://host:porta/api/v1/models}; null se non puo' essere LM Studio. */
     public static String nativeModelsUrl(String endpoint) {
         String e = endpoint.replaceFirst("[?#].*$", "");
-        int i = e.lastIndexOf("/v1/chat/completions");
-        return i < 0 ? null : e.substring(0, i) + "/api/v1/models";
+        return e.matches("(?i)https?://[^/]+/v1/chat/completions")
+                ? e.substring(0, e.length() - "/v1/chat/completions".length()) + "/api/v1/models" : null;
     }
 
     /**
-     * Legge lo stato del server, senza caricare niente.
+     * Legge lo stato del server.
      *
-     * @throws Unhealthy  se il server rifiuta la connessione o le credenziali
+     * @throws Unhealthy   se il server rifiuta la connessione o le credenziali
      * @throws IOException per gli altri errori di rete (lenti o incerti: il chiamante decide)
      */
     public static Status read(Http http, String endpoint, String model) throws IOException, InterruptedException {
@@ -93,14 +94,7 @@ public final class LlmHealth {
             Object models = r.status == 200 ? field(r.body, "models") : null;
             if (models instanceof List) {
                 s.lmStudio = true;
-                for (Object o : (List<?>) models) {
-                    if (!(o instanceof Map)) continue;
-                    Map<?, ?> m = (Map<?, ?>) o;
-                    String key = text(m.get("key"));
-                    s.ids.add(key);
-                    Model found = parse(m, model);
-                    if (found != null && (s.model == null || (found.loaded && !s.model.loaded))) s.model = found;
-                }
+                for (Object o : (List<?>) models) if (o instanceof Map) readNative((Map<?, ?>) o, model, s);
                 return s;
             }
         }
@@ -115,17 +109,18 @@ public final class LlmHealth {
     }
 
     private static Reply get(Http http, String url) throws IOException, InterruptedException {
-        Reply r;
         try {
-            r = http.get(url);
+            return http.get(url);
         } catch (ConnectException e) {
-            throw new Unhealthy(Msg.get("health.unreachable", url));
+            throw new Unhealthy(Msg.get("health.unreachable", url.replaceFirst("(?<=[^/:])/.*$", "")));
         }
-        return r;
     }
 
-    /** Il modello cercato (per chiave o per id di un'istanza caricata), o null. */
-    private static Model parse(Map<?, ?> m, String wanted) {
+    /** Una voce dell'elenco di LM Studio: il modello cercato si riconosce dalla chiave o dall'id di un'istanza caricata. */
+    private static void readNative(Map<?, ?> m, String wanted, Status s) {
+        if ("embedding".equals(text(m.get("type")))) return;
+        String key = text(m.get("key"));
+        s.ids.add(key);
         List<?> instances = m.get("loaded_instances") instanceof List ? (List<?>) m.get("loaded_instances") : new ArrayList<>();
         Map<?, ?> chosen = null;
         boolean byInstance = false;
@@ -139,84 +134,64 @@ public final class LlmHealth {
                 chosen = i;
             }
         }
-        if (!wanted.equals(text(m.get("key"))) && !byInstance) return null;
+        if (chosen != null) s.loaded.add(key);
+        if (!wanted.equals(key) && !byInstance || s.model != null && s.model.loaded) return;
         Model out = new Model();
-        out.key = text(m.get("key"));
+        out.key = key;
         if (m.get("quantization") instanceof Map) out.quantization = text(((Map<?, ?>) m.get("quantization")).get("name"));
-        out.maxContext = number(m.get("max_context_length"));
         if (chosen != null) {
             out.loaded = true;
             if (chosen.get("config") instanceof Map) out.loadedContext = number(((Map<?, ?>) chosen.get("config")).get("context_length"));
         }
-        return out;
+        s.model = out;
     }
 
     /**
-     * Il controllo prima di un'analisi: se serve carica il modello.
+     * Prima di un'analisi, o di un messaggio in chat.
      *
-     * @return lo stato con cui si parte (model null = contesto non verificabile)
-     * @throws Unhealthy se l'analisi non deve partire
+     * @param log gli avvisi per l'utente
+     * @return lo stato con cui si parte
+     * @throws Unhealthy se la richiesta non deve partire
      */
-    public static Status preflight(Http http, String endpoint, String model, boolean validated, Consumer<String> log)
-            throws IOException, InterruptedException {
+    public static Status preflight(Http http, String endpoint, String model, Consumer<String> log) throws IOException, InterruptedException {
         Status s;
         try {
             s = read(http, endpoint, model);
         } catch (Unhealthy e) {
             throw e;
         } catch (IOException e) {
-            log.accept(Msg.get("health.unverifiable"));       // timeout o DNS lenti: non e' una prova di niente
-            return new Status();
+            return new Status();                              // timeout o DNS lenti: non e' una prova di niente
         }
         if (!s.lmStudio) {
-            log.accept(Msg.get("health.unverifiable"));
             if (!s.ids.isEmpty() && !s.ids.contains(model)) log.accept(Msg.get("health.notListed", model));
             return s;
         }
         if (s.model == null) throw new Unhealthy(Msg.get("health.modelMissing", model, String.join(", ", s.ids)));
         if (!s.model.loaded) {
-            log.accept(Msg.get("health.loading", model));
-            Reply r = http.post(endpoint, "{\"model\":" + com.cosmic.vpplugin.document.LmStudioStructureClient.quote(model)
-                    + ",\"temperature\":0,\"max_tokens\":1,\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"ok\"}]}");
-            if (r.status / 100 != 2) throw new Unhealthy(Msg.get("health.loadFailed", model, "HTTP " + r.status + " " + shorten(r.body)));
-            s = read(http, endpoint, model);
-            if (!s.lmStudio || s.model == null || !s.model.loaded) {
-                log.accept(Msg.get("health.unverifiable"));
-                return s;
-            }
+            throw new Unhealthy(s.loaded.isEmpty() ? Msg.get("health.nothingLoaded", model)
+                    : Msg.get("health.notLoaded", model, String.join(", ", s.loaded)));
         }
-        Model m = s.model;
-        if (m.loadedContext > 0 && m.loadedContext < MIN_CONTEXT) {
-            // nel profilo sperimentale un modello che non arriva a 65536 resta provabile, se e' caricato al suo massimo
-            if (!validated && m.maxContext > 0 && m.maxContext < MIN_CONTEXT && m.loadedContext >= m.maxContext) {
-                log.accept(Msg.get("health.contextSmallModel", model, m.maxContext, MIN_CONTEXT));
-                return s;
-            }
-            throw new Unhealthy(Msg.get("health.context", model, m.loadedContext, MIN_CONTEXT));
+        if (s.model.loadedContext > 0 && s.model.loadedContext < RECOMMENDED_CONTEXT) {
+            log.accept(Msg.get("health.context", s.model.loadedContext, RECOMMENDED_CONTEXT));
         }
-        log.accept(Msg.get("health.ok", model, m.loadedContext > 0 ? String.valueOf(m.loadedContext) : "?",
-                m.quantization.isEmpty() ? "" : ", " + m.quantization));
         return s;
     }
 
     /**
-     * Il controllo durante l'analisi: null se si puo' continuare, altrimenti perche' fermarsi. Se il server non risponde si continua: se
-     * ne occupano i ritentativi della richiesta. Non carica mai niente.
+     * Durante l'analisi: null se si puo' continuare, altrimenti perche' fermarsi. Se il server non risponde si continua: se ne occupano i
+     * ritentativi della richiesta.
+     *
+     * @param loadedAtStart all'avvio il modello risultava caricato in LM Studio
      */
-    public static String gate(Http http, String endpoint, String model, int contextAtStart) throws InterruptedException {
-        if (contextAtStart <= 0) return null;                 // all'avvio non era verificabile
+    public static String gate(Http http, String endpoint, String model, boolean loadedAtStart) throws InterruptedException {
+        if (!loadedAtStart) return null;
         Status s;
         try {
             s = read(http, endpoint, model);
         } catch (IOException e) {
             return null;
         }
-        if (!s.lmStudio || s.model == null) return null;
-        if (!s.model.loaded) return Msg.get("health.gone", model);
-        if (s.model.loadedContext > 0 && s.model.loadedContext < contextAtStart) {
-            return Msg.get("health.shrunk", model, s.model.loadedContext, contextAtStart);
-        }
-        return null;
+        return s.lmStudio && s.model != null && !s.model.loaded ? Msg.get("health.gone", model) : null;
     }
 
     private static Object field(String json, String name) {
@@ -234,10 +209,5 @@ public final class LlmHealth {
 
     private static int number(Object o) {
         return o instanceof Number ? ((Number) o).intValue() : 0;
-    }
-
-    private static String shorten(String s) {
-        String t = s.replaceAll("\\s+", " ").trim();
-        return t.length() > 200 ? t.substring(0, 200) + "..." : t;
     }
 }

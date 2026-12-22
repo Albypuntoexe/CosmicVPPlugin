@@ -7,22 +7,41 @@ import com.cosmic.vpplugin.model.CosmicJsonModel.FunctionalProcess;
 import com.cosmic.vpplugin.model.CosmicJsonModel.SubProcess;
 import com.cosmic.vpplugin.model.CosmicJsonModel.UseCase;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 /**
- * v10.1.4 - Una misura eseguita: il manifest (versione, modello, parametri, impronte, durata, token) e i movimenti di ogni processo,
- * SENZA il testo del documento (solo tipo, gruppo di dati e oggetto). Nel progetto restano le ultime {@link #KEPT}: la misura delle
- * modifiche (S8) le confronta.
+ * Una misura eseguita: le informazioni su come e' stata fatta e i movimenti di ogni processo, senza il testo del documento (solo tipo,
+ * gruppo di dati e oggetto). Nel progetto restano le ultime {@link #KEPT}, per confrontare una misura con le precedenti.
  */
 public final class RunRecord {
 
     public static final int KEPT = 5;
 
-    /** Manifest: etichetta -> valore, nell'ordine in cui va scritto. */
-    public final Map<String, String> manifest = new LinkedHashMap<>();
+    // chiavi di info
+    public static final String DATE = "date";
+    /** "analysis" o "remeasure". */
+    public static final String KIND = "kind";
+    /** Il motivo, se si e' interrotta; altrimenti manca. */
+    public static final String INTERRUPTED = "interrupted";
+    public static final String DOCUMENT = "document";
+    public static final String DOCUMENT_HASH = "documentHash";
+    /** Quale versione del software descrive il documento misurato. */
+    public static final String SOFTWARE_VERSION = "softwareVersion";
+    public static final String MODEL = "model";
+    public static final String QUANTIZATION = "quantization";
+    public static final String VERSION = "version";
+    public static final String DURATION = "duration";
+    public static final String CALLS = "calls";
+    public static final String TOKENS_IN = "tokensIn";
+    public static final String TOKENS_OUT = "tokensOut";
+
+    public final Map<String, String> info = new LinkedHashMap<>();
     /** "idUC|idFP" -> movimenti "tipo|gruppo di dati|oggetto di interesse" (i duplicati restano: contano le righe). */
     public final Map<String, List<String>> measures = new LinkedHashMap<>();
     public int totalCfp;
@@ -43,15 +62,21 @@ public final class RunRecord {
         }
     }
 
+    /** "" se manca. */
+    public String get(String key) {
+        String v = info.get(key);
+        return v == null ? "" : v;
+    }
+
     private static String nz(String s) { return s == null ? "" : s; }
 
     public static String toJson(List<RunRecord> runs) {
         StringBuilder sb = new StringBuilder("[");
         for (int i = 0; i < runs.size(); i++) {
             RunRecord r = runs.get(i);
-            sb.append(i == 0 ? "" : ",").append("{\"totalCfp\":").append(r.totalCfp).append(",\"manifest\":{");
+            sb.append(i == 0 ? "" : ",").append("{\"totalCfp\":").append(r.totalCfp).append(",\"info\":{");
             int k = 0;
-            for (Map.Entry<String, String> e : r.manifest.entrySet()) {
+            for (Map.Entry<String, String> e : r.info.entrySet()) {
                 sb.append(k++ == 0 ? "" : ",").append(q(e.getKey())).append(':').append(q(e.getValue()));
             }
             sb.append("},\"measures\":{");
@@ -76,9 +101,9 @@ public final class RunRecord {
             Map<?, ?> m = (Map<?, ?>) x;
             RunRecord r = new RunRecord();
             if (m.get("totalCfp") instanceof Number) r.totalCfp = ((Number) m.get("totalCfp")).intValue();
-            if (m.get("manifest") instanceof Map) {
-                for (Map.Entry<?, ?> e : ((Map<?, ?>) m.get("manifest")).entrySet()) {
-                    r.manifest.put(String.valueOf(e.getKey()), String.valueOf(e.getValue()));
+            if (m.get("info") instanceof Map) {
+                for (Map.Entry<?, ?> e : ((Map<?, ?>) m.get("info")).entrySet()) {
+                    r.info.put(String.valueOf(e.getKey()), String.valueOf(e.getValue()));
                 }
             }
             if (m.get("measures") instanceof Map) {
@@ -91,6 +116,18 @@ public final class RunRecord {
             out.add(r);
         }
         return out;
+    }
+
+    /** Impronta di un testo, per riconoscere lo stesso documento. */
+    public static String hash(String s) {
+        try {
+            byte[] d = MessageDigest.getInstance("SHA-256").digest(s.getBytes(StandardCharsets.UTF_8));
+            StringBuilder b = new StringBuilder();
+            for (int i = 0; i < 8; i++) b.append(String.format("%02x", d[i]));
+            return b.toString();
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     private static String q(String s) { return LmStudioStructureClient.quote(s); }

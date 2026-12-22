@@ -2,7 +2,6 @@ package com.cosmic.vpplugin.service;
 
 import com.cosmic.vpplugin.document.ActorCatalog;
 import com.cosmic.vpplugin.document.UseCaseChunk;
-import com.cosmic.vpplugin.generator.UseCaseDescription;
 import com.cosmic.vpplugin.model.CosmicJsonModel;
 import com.cosmic.vpplugin.model.CosmicJsonModel.Actor;
 import com.cosmic.vpplugin.model.CosmicJsonModel.FunctionalArea;

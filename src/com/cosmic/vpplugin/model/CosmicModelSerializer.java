@@ -13,28 +13,21 @@ import com.cosmic.vpplugin.model.CosmicJsonModel.UseCase;
 
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashMap;
-import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 /**
  * Serializzazione COMPLETA (round-trip senza perdite) di {@link CosmicJsonModel}, usata per salvare il modello
- * COSMIC nel sidecar del progetto VP.
- *
- * Non si riusa {@link CosmicJsonMapper}: quello e' il lettore del JSON prodotto dall'LLM e ignora volutamente i
- * campi "di sessione" (vpElementId, diagramId, coActorIds, violation, flag di misura...) che invece qui servono
- * per ripopolare l'albero e riagganciare ogni use case al suo elemento su Visual Paradigm.
+ * COSMIC nel progetto VP, compresi i campi che servono a ripopolare l'albero e a riagganciare ogni use case al suo
+ * elemento su Visual Paradigm (vpElementId, diagramId, coActorIds, violation, flag di misura...).
  *
  * Scritto a mano (come {@link MiniJsonParser}) per non dipendere da librerie JSON assenti nel classpath di VP.
  * La lettura e' tollerante: campi mancanti = valore di default, versioni future con campi in piu' = ignorati.
  *
- * <h3>Schema v3 (plugin 5.0) - gerarchia Project -> FunctionalArea -> UseCase/Actor</h3>
+ * <h3>Schema: gerarchia Project -> FunctionalArea -> UseCase/Actor</h3>
  * <pre>
  * {
- *   "schemaVersion": 3,
+ *   "schemaVersion": 6,
  *   "projectName": "...",
  *   "functionalAreas": [
  *     { "id": "F-PRE-04", "name": "...", "subsystem": "...", "vpPackageId": "...", "vpSystemId": "...", "diagramId": "...",
@@ -47,31 +40,10 @@ import java.util.Set;
  * {@code toJson} itera sulle aree e scrive, DENTRO ciascuna, i suoi attori e i suoi use case; {@code fromJson}
  * ricostruisce la stessa gerarchia (le liste dell'area si riempiono solo tramite {@code addActor}/{@code addUseCase}, che
  * rimettono a posto {@code areaId}).
- *
- * <h3>Compatibilita' con i file precedenti</h3>
- * Gli schemi 1-2 (v4.x) hanno {@code actors} e {@code useCases} piatti sulla radice e NESSUN dato d'area. Si leggono
- * ancora: gli use case vengono raggruppati in una area per sottosistema e gli attori copiati nelle aree in cui sono
- * usati (il primo uso conserva id e {@code vpElementId}; le copie successive prendono un nuovo id e restano senza
- * elemento VP). {@link CosmicJsonModel#migratedFromFlatSchema} lo segnala; rieseguire l'analisi dal documento da'
- * le aree funzionali vere. I requisiti dei file vecchi si leggono senza area (null).
  */
 public final class CosmicModelSerializer {
 
-    /**
-     * Versione dello schema di persistenza (da incrementare se un campo cambia significato).
-     * v2 (plugin 4.1): aggiunge la sezione "requirements".
-     * v3 (plugin 5.0): gerarchia "functionalAreas" (attori e use case annidati nell'area) e area nei requisiti.
-     * v4 (plugin 6.0): i requisiti portano anche "extensionPoints" (voci dichiarate) ed "extendsRefs" (relazioni
-     * &lt;&lt;extend&gt;&gt; risolte). SOLO campi aggiuntivi: i file v1-v3 si leggono ancora (campi mancanti = liste vuote) e un
-     * lettore v3 ignora i campi nuovi; il modello (use case, aree, {@code extendsList}) ha lo stesso formato della v3.
-     * v5 (plugin 7.0): SISTEMA UNICO ("systemName"/"vpSystemId" sulla radice: l'unico ISystem del software; "vpSystemId" dell'area resta solo
-     * per riconoscere e ripulire i boundary per-area creati dalle versioni precedenti); use case con "abstractUc", "fragment",
-     * "generalizesIds", "inlinedFragmentIds", "entryCondition", "notes"; sotto-processi con "inlinedFrom"; requisiti con "description",
-     * "entryCondition", "generalizesRefs", "abstractUc". SOLO campi aggiuntivi: i file v1-v4 si leggono ancora (campi mancanti = valori di
-     * default) e nessun CFP e' mai scritto (e' sempre ricalcolato), quindi nessun {@code <<CFP:0>>} puo' sopravvivere nel file.
-     * v6 (plugin 7.1): GENERALIZZAZIONE DI ATTORI: ogni attore puo' avere "parentActorIds"/"childActorIds" (id di attori della stessa area).
-     * SOLO campi aggiuntivi, scritti solo se non vuoti: i file v1-v5 si leggono ancora (nessuna gerarchia) e un lettore v5 li ignora.
-     */
+    /** Versione dello schema (da incrementare se un campo cambia significato). */
     public static final int SCHEMA_VERSION = 6;
 
     private CosmicModelSerializer() { }
@@ -85,7 +57,7 @@ public final class CosmicModelSerializer {
     }
 
     /**
-     * Serializza modello E requisiti originali (i chunk estratti dal documento). I requisiti vivono nel sidecar e non
+     * Serializza modello E requisiti originali (i chunk estratti dal documento). I requisiti si salvano a parte e non
      * dentro {@link CosmicJsonModel}: il modello resta un contenitore di sola misura e il parsing del documento
      * ({@code UseCaseChunk}) non viene toccato.
      */
@@ -365,11 +337,7 @@ public final class CosmicModelSerializer {
         m.systemName = str(root.get("systemName"), null);          // v5: assente nei file precedenti
         m.vpSystemId = str(root.get("vpSystemId"), null);
 
-        if (root.containsKey("functionalAreas")) {
-            readAreas(root, m);
-        } else {
-            readFlatLegacy(root, m);
-        }
+        readAreas(root, m);
         return m;
     }
 
@@ -396,67 +364,6 @@ public final class CosmicModelSerializer {
                 area.addUseCase(uc);
             }
         }
-    }
-
-    /**
-     * Schemi 1-2: liste piatte sulla radice. Gli use case vanno in un'area per sottosistema (area di default se non ne
-     * hanno); ogni area riceve la propria copia degli attori che i suoi use case referenziano.
-     */
-    private static void readFlatLegacy(Map<String, Object> root, CosmicJsonModel m) {
-        m.migratedFromFlatSchema = true;
-
-        Map<String, Actor> legacyActors = new LinkedHashMap<>();
-        for (Object o : list(root.get("actors"))) {
-            Actor a = readActor(map(o));
-            if (a != null) legacyActors.putIfAbsent(a.id, a);
-        }
-
-        Set<String> placed = new HashSet<>();                              // id originali gia' piazzati almeno una volta
-        Map<String, String> copyId = new HashMap<>();                      // "areaId|idOriginale" -> id dell'attore nell'area
-
-        for (Object o : list(root.get("useCases"))) {
-            UseCase uc = readUseCase(map(o));
-            if (uc == null || m.findUseCase(uc.id) != null) continue;
-            FunctionalArea area = (uc.subsystem == null || uc.subsystem.trim().isEmpty())
-                    ? m.defaultArea()
-                    : m.findOrCreateArea(null, uc.subsystem, null);
-            area.addUseCase(uc);
-
-            uc.primaryActorId = placeActor(m, area, legacyActors, placed, copyId, uc.primaryActorId);
-            List<String> co = new ArrayList<>();
-            for (String id : uc.coActorIds) {
-                String mapped = placeActor(m, area, legacyActors, placed, copyId, id);
-                if (mapped != null && !co.contains(mapped)) co.add(mapped);
-            }
-            uc.coActorIds = co;
-        }
-        // attori mai referenziati: nessuna perdita di dati, finiscono nell'area di default
-        for (Actor a : legacyActors.values()) {
-            if (!placed.contains(a.id)) m.defaultArea().addActor(a);
-        }
-    }
-
-    /** Porta l'attore legacy {@code legacyId} nell'area (copiandolo se serve) e restituisce l'id da usare nell'area. */
-    private static String placeActor(CosmicJsonModel m, FunctionalArea area, Map<String, Actor> legacy, Set<String> placed,
-                                     Map<String, String> copyId, String legacyId) {
-        if (legacyId == null) return null;
-        Actor src = legacy.get(legacyId);
-        if (src == null) return legacyId;                                  // riferimento orfano: lo si conserva com'e'
-        String key = area.id + "|" + legacyId;
-        String existing = copyId.get(key);
-        if (existing != null) return existing;
-        Actor target;
-        if (placed.add(legacyId)) {
-            target = src;                                                  // primo uso: stesso id, stesso elemento VP
-        } else {
-            target = new Actor();
-            target.id = m.nextActorId();
-            target.name = src.name;
-            target.description = src.description;                          // vpElementId resta null: nessun elemento VP per la copia
-        }
-        area.addActor(target);
-        copyId.put(key, target.id);
-        return target.id;
     }
 
     private static Actor readActor(Map<String, Object> a) {

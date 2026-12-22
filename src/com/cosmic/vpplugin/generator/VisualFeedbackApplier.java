@@ -1,5 +1,6 @@
 package com.cosmic.vpplugin.generator;
 
+import com.cosmic.vpplugin.service.TechLog;
 import com.cosmic.vpplugin.calculator.CosmicCalculator;
 import com.cosmic.vpplugin.calculator.CosmicCalculator.CosmicReport;
 import com.cosmic.vpplugin.calculator.CosmicCalculator.UseCaseReport;
@@ -58,12 +59,12 @@ public final class VisualFeedbackApplier {
     private VisualFeedbackApplier() { }
 
     /** v8.1 - Destinazione delle righe di diagnostica nel log del plugin (EDT). */
-    private static volatile java.util.function.Consumer<String> logSink = m -> System.out.println("[COSMIC AI][visual] " + m);
+    private static volatile java.util.function.Consumer<String> logSink = m -> TechLog.add("[visual] " + m);
     private static volatile boolean tagDiagnosticDone;
 
     /** v8.1 - Collega il log del plugin e riattiva la diagnostica dei tagged value per la nuova esecuzione. */
     public static void setLogSink(java.util.function.Consumer<String> sink) {
-        logSink = sink != null ? sink : (m -> System.out.println("[COSMIC AI][visual] " + m));
+        logSink = sink != null ? sink : (m -> TechLog.add("[visual] " + m));
         tagDiagnosticDone = false;
         CosmicProfile.reset(sink);
     }
@@ -196,11 +197,11 @@ public final class VisualFeedbackApplier {
                         shape.setHiddenTaggedValueIds(allIds.toArray(new String[0]));
                     }
                 } catch (Exception tvEx) {
-                    System.out.println("[COSMIC AI][visual] Impossibile impostare la visibilita' dei tagged value: " + tvEx);
+                    TechLog.add("[visual] Impossibile impostare la visibilita' dei tagged value: " + tvEx);
                 }
             }
         } catch (Exception ex) {
-            System.out.println("[COSMIC AI][visual] Impossibile nascondere le etichette di misura sulle viste ausiliarie: " + ex);
+            TechLog.add("[visual] Impossibile nascondere le etichette di misura sulle viste ausiliarie: " + ex);
         }
     }
 
@@ -218,7 +219,7 @@ public final class VisualFeedbackApplier {
             removeStereotypesWithPrefix(ucModel, VIOLATION_STEREOTYPE_PREFIX);
             removeMeasureTags(ucModel);
         } catch (Exception ex) {
-            System.out.println("[COSMIC AI][visual] Impossibile ripulire le etichette di misura: " + ex);
+            TechLog.add("[visual] Impossibile ripulire le etichette di misura: " + ex);
         }
     }
 
@@ -269,7 +270,7 @@ public final class VisualFeedbackApplier {
                 tv.setValue(v[i]);
             }
         } catch (Exception ex) {
-            System.out.println("[COSMIC AI][visual] Impossibile applicare la misura (stereotipo/tagged value): " + ex);
+            TechLog.add("[visual] Impossibile applicare la misura (stereotipo/tagged value): " + ex);
         }
     }
 
@@ -299,7 +300,7 @@ public final class VisualFeedbackApplier {
                 else ucModel.addStereotype(VIOLATION_STEREOTYPE_PREFIX);
             }
         } catch (Exception ex) {
-            System.out.println("[COSMIC AI][visual] Impossibile applicare lo stereotipo di violazione: " + ex);
+            TechLog.add("[visual] Impossibile applicare lo stereotipo di violazione: " + ex);
         }
     }
 
@@ -318,7 +319,7 @@ public final class VisualFeedbackApplier {
                 ucModel.setDescription(updated);
             }
         } catch (Exception ex) {
-            System.out.println("[COSMIC AI][visual] Impossibile aggiornare la descrizione: " + ex);
+            TechLog.add("[visual] Impossibile aggiornare la descrizione: " + ex);
         }
     }
 

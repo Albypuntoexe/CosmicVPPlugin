@@ -62,11 +62,6 @@ public final class CosmicJsonModel {
      */
     public String vpSystemId;
 
-    /**
-     * true se questo modello e' stato letto da un file di persistenza precedente alla v5.0 (schema 1-2, liste piatte)
-     * e raggruppato in aree in base al sottosistema. Non viene salvato: serve solo a segnalarlo all'utente.
-     */
-    public boolean migratedFromFlatSchema;
 
     private final List<FunctionalArea> areas = new ArrayList<>();
 

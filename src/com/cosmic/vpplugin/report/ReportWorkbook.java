@@ -11,7 +11,6 @@ import com.cosmic.vpplugin.model.CosmicJsonModel.FunctionalProcess;
 import com.cosmic.vpplugin.model.CosmicJsonModel.SubProcess;
 import com.cosmic.vpplugin.model.CosmicJsonModel.UseCase;
 import com.cosmic.vpplugin.service.CosmicCsvExporter;
-import com.cosmic.vpplugin.service.LogStore;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -21,55 +20,28 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * v10.1.4 - I fogli dell'unico export .xlsx. Processi, Movimenti e Aree hanno le STESSE righe dei tre CSV di prima (si ricavano da quei
- * testi, cosi' non possono divergere); in "Aree" la colonna dice che conta gli use case misurati (P-9.3.3).
+ * I fogli del report .xlsx. Processi, Movimenti e Aree hanno le stesse righe dei tre CSV (si ricavano da quei testi, cosi' non possono
+ * divergere). L'ultimo foglio documenta la misura (COSMIC MM v5.0 Part 1, RULE 26) con cio' che il plugin sa: chi misura non deve
+ * compilare niente.
  */
 public final class ReportWorkbook {
 
-    /**
-     * RULE 25 (COSMIC MM Part 2, p. 18): un risultato si scrive "x CFP (v)", con la versione del metodo usata. L'etichetta ISO 19761
-     * (Part 1, p. 17) va solo a una misura conforme, che il plugin non dichiara finche' non e' rivista (S8, scelta di progetto).
-     */
-    public static String unreviewedLabel() {
-        return Msg.get("report.unreviewed");
-    }
-
     private ReportWorkbook() { }
 
-    public static List<XlsxWriter.Sheet> build(CosmicJsonModel model, CosmicReport report, StructureRecord structure,
-                                               Strategy strategy, RunRecord run, LogStore logs) {
-        return build(model, report, structure, strategy, run, logs, true, true, true);
-    }
-
-    /** I tre fogli facoltativi si possono togliere dalle impostazioni; gli altri ci sono sempre. */
-    public static List<XlsxWriter.Sheet> build(CosmicJsonModel model, CosmicReport report, StructureRecord structure,
-                                               Strategy strategy, RunRecord run, LogStore logs,
-                                               boolean withMatrix, boolean withQuality, boolean withLog) {
+    /** @param run la misura da documentare; null se il modello non viene da una misura registrata */
+    public static List<XlsxWriter.Sheet> build(CosmicJsonModel model, CosmicReport report, StructureRecord structure, RunRecord run,
+                                               String measurer, String organization) {
         List<XlsxWriter.Sheet> sheets = new ArrayList<>();
         sheets.add(fromCsv(Msg.get("sheet.processes"), CosmicCsvExporter.summary(model, report)));
-        sheets.add(fromCsv(Msg.get("sheet.movements"), CosmicCsvExporter.detail(model)));
+        XlsxWriter.Sheet movements = fromCsv(Msg.get("sheet.movements"), CosmicCsvExporter.detail(model));
+        sheets.add(movements);
         XlsxWriter.Sheet areas = fromCsv(Msg.get("sheet.areas"), CosmicCsvExporter.areas(report));
         areas.rows.get(0)[3] = Msg.get("report.areas.measuredUseCases");
         sheets.add(areas);
-        if (withMatrix) sheets.add(matrix(model, report));
-        if (withQuality) sheets.add(quality(model, structure));
-        sheets.add(strategySheet(model, report, strategy, run));
-        if (!withLog) return sheets;
-        XlsxWriter.Sheet log = new XlsxWriter.Sheet(Msg.get("sheet.log")).row(Msg.get("report.col.analysis"), Msg.get("report.col.line"));
-        if (logs != null) {
-            for (LogStore.Session s : logs.sessions()) for (String line : s.lines) log.row(s.title, line);
-        }
-        sheets.add(log);
+        sheets.add(matrix(model, report));
+        sheets.add(quality(model, structure));
+        sheets.add(information(model, report, movements, run, measurer, organization));
         return sheets;
-    }
-
-    /** RULE 26 (a-c): le voci obbligatorie della scheda ancora vuote. Il plugin non le inventa: le dichiara mancanti. */
-    public static List<String> missingMandatory(Strategy strategy) {
-        List<String> missing = new ArrayList<>();
-        for (String key : Strategy.MANDATORY) {
-            if (strategy == null || strategy.get(key).trim().isEmpty()) missing.add(key);
-        }
-        return missing;
     }
 
     static XlsxWriter.Sheet fromCsv(String name, String csv) {
@@ -146,38 +118,95 @@ public final class ReportWorkbook {
                 Msg.get("report.col.type"), Msg.get("report.col.finding"), Msg.get("report.col.suggestion"));
         if (structure != null) {
             for (StructureResult.Finding f : structure.findings) {
-                s.row(f.useCase, "", f.code, f.message, Msg.get("report.suggest.structure"));
+                if (f.forUser()) s.row(f.useCase, "", f.title(), f.message, f.suggestion());
             }
         }
         for (UseCase uc : model.allUseCases()) {
             for (FunctionalProcess fp : uc.functionalProcesses) {
                 for (SubProcess sp : fp.subProcesses) {
                     if (sp.unmeasured) {
-                        s.row(uc.id, String.valueOf(sp.step), "FRASE_NON_MISURATA", sp.description,
+                        s.row(uc.id, String.valueOf(sp.step), Msg.get("report.unmeasured"), sp.description,
                                 Msg.get("report.suggest.unmeasured"));
                     }
                 }
             }
             if (uc.violation != null) {
-                s.row(uc.id, "", "VIOLAZIONE_COSMIC", uc.violation, Msg.get("report.suggest.violation"));
+                s.row(uc.id, "", Msg.get("report.violation"), uc.violation, Msg.get("report.suggest.violation"));
             }
         }
         return s;
     }
 
-    /** Foglio "Strategia e Esecuzione": RULE 26 (a-d), scheda compilata dal misuratore e manifest dell'ultima analisi. */
-    private static XlsxWriter.Sheet strategySheet(CosmicJsonModel model, CosmicReport report, Strategy strategy, RunRecord run) {
-        XlsxWriter.Sheet s = new XlsxWriter.Sheet(Msg.get("sheet.strategy")).row(Msg.get("report.col.item"), Msg.get("report.col.value"));
-        s.row(Msg.get("report.size"), report.totalCfp + " " + unreviewedLabel());
-        s.row(Msg.get("report.project"), model.projectName);
-        s.row(Msg.get("report.system"), model.systemName);
-        List<String> missing = missingMandatory(strategy);
-        for (String key : Strategy.FIELDS) {
-            s.row(Strategy.label(key), missing.contains(key) ? Msg.get("report.missing") : strategy == null ? "" : strategy.get(key));
+    /**
+     * Foglio "Informazioni sulla misura" (COSMIC MM Part 1, RULE 26 a-d). La dimensione si scrive "x CFP (v5.0)" (RULE 25) e si dice che e'
+     * una stima automatica. Il rapporto con i functional user si ricava dai movimenti contati. "Un solo software, senza layer" e' una
+     * scelta di progetto: il plugin misura il sistema descritto da un documento di requisiti.
+     */
+    private static XlsxWriter.Sheet information(CosmicJsonModel model, CosmicReport report, XlsxWriter.Sheet movements, RunRecord run,
+                                                String measurer, String organization) {
+        XlsxWriter.Sheet s = new XlsxWriter.Sheet(Msg.get("sheet.information")).row(Msg.get("report.col.item"), Msg.get("report.col.value"));
+        s.row(Msg.get("report.system"), model.systemName == null || model.systemName.isEmpty() ? model.projectName : model.systemName);
+        s.row(Msg.get("report.softwareVersion"), given(run, RunRecord.SOFTWARE_VERSION));
+        if (run != null) optional(s, "report.document", run.get(RunRecord.DOCUMENT));
+        int edited = 0;
+        for (UseCase uc : model.allUseCases()) {
+            for (CosmicJsonModel.FunctionalProcess fp : uc.functionalProcesses) {
+                for (CosmicJsonModel.SubProcess sp : fp.subProcesses) if (sp.manuallyEdited) edited++;
+            }
         }
-        if (run != null) {
-            for (Map.Entry<String, String> m : run.manifest.entrySet()) s.row(m.getKey(), m.getValue());
+        s.row(Msg.get("report.size"), edited == 0 ? Msg.get("report.size.value", report.totalCfp)
+                : Msg.get("report.size.edited", report.totalCfp, edited));
+        s.row(Msg.get("report.purpose"), Msg.get("report.purpose.value"));
+
+        int all = 0, measured = 0;
+        List<String> outside = new ArrayList<>();
+        for (UseCase uc : model.allUseCases()) {
+            all++;
+            UseCaseReport ur = report.findUseCase(uc.id);
+            if (uc.outOfScope) outside.add(uc.id);
+            else if (ur != null && ur.totalCfp > 0) measured++;
         }
+        s.row(Msg.get("report.scope"), Msg.get("report.scope.value", all - outside.size(), all, measured));
+        if (!outside.isEmpty()) s.row(Msg.get("report.scope.outside"), String.join(", ", outside));
+        s.row(Msg.get("report.layers"), Msg.get("report.layers.value"));
+        functionalUsers(s, movements);
+
+        optional(s, "report.measurer", measurer);
+        optional(s, "report.organization", organization);
+        if (run == null) return s;
+        s.row(Msg.get("report.date"), run.get(RunRecord.DATE));
+        s.row(Msg.get("report.tool"), Msg.get("report.tool.value", run.get(RunRecord.VERSION), run.get(RunRecord.MODEL)
+                + (run.get(RunRecord.QUANTIZATION).isEmpty() ? "" : " (" + run.get(RunRecord.QUANTIZATION) + ")")));
+        s.row(Msg.get("report.effort"), Msg.get("report.effort.value", run.get(RunRecord.DURATION), run.get(RunRecord.CALLS),
+                run.get(RunRecord.TOKENS_IN), run.get(RunRecord.TOKENS_OUT)));
+        optional(s, "report.interrupted", run.get(RunRecord.INTERRUPTED));
         return s;
+    }
+
+    private static void optional(XlsxWriter.Sheet s, String labelKey, String value) {
+        if (value != null && !value.trim().isEmpty()) s.row(Msg.get(labelKey), value.trim());
+    }
+
+    /** Una riga per functional user: che cosa scambia con il software, dalle Entry e dalle Exit contate del foglio Movimenti. */
+    private static String given(RunRecord run, String key) {
+        String v = run == null ? "" : run.get(key);
+        return v.isEmpty() ? Msg.get("report.notGiven") : v;
+    }
+
+    private static void functionalUsers(XlsxWriter.Sheet s, XlsxWriter.Sheet movements) {
+        List<String> head = java.util.Arrays.asList(movements.rows.get(0));
+        int id = head.indexOf("Use Case ID"), fp = head.indexOf("FP ID"), fu = head.indexOf("FU"), dm = head.indexOf("DM"), cfp = head.indexOf("CFP");
+        Map<String, int[]> counts = new LinkedHashMap<>();
+        Map<String, Set<String>> processes = new LinkedHashMap<>();
+        for (String[] r : movements.rows.subList(1, movements.rows.size())) {
+            boolean entry = "Entry".equals(r[dm]);
+            if (!"1".equals(r[cfp]) || r[fu].isEmpty() || !entry && !"Exit".equals(r[dm])) continue;
+            counts.computeIfAbsent(r[fu], k -> new int[2])[entry ? 0 : 1]++;
+            processes.computeIfAbsent(r[fu], k -> new LinkedHashSet<>()).add(r[id] + "|" + r[fp]);
+        }
+        for (Map.Entry<String, int[]> e : counts.entrySet()) {
+            s.row(Msg.get("report.functionalUser", e.getKey()), Msg.get("report.functionalUser.value", processes.get(e.getKey()).size(),
+                    e.getValue()[0], e.getValue()[1]));
+        }
     }
 }

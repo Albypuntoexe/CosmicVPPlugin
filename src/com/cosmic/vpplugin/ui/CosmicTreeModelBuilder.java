@@ -190,7 +190,7 @@ public final class CosmicTreeModelBuilder {
             ucLabel.append("  [composito: i CFP stanno negli use case inclusi]");
         }
         if (measurable && uc.violation != null && !uc.violation.isBlank()) {
-            ucLabel.append("  \u26A0 VIOLAZIONE");
+            ucLabel.append("  (VIOLAZIONE)");
         }
 
         DefaultMutableTreeNode ucNode = node(NodeData.Kind.USE_CASE, uc.id, null, ucLabel.toString());
@@ -222,7 +222,7 @@ public final class CosmicTreeModelBuilder {
             int fpCfp = (fpReport != null) ? fpReport.totalCfp : 0;
 
             String fpLabel = "FP [" + fp.fpId + "] " + fp.fpName + " -> " + (fpCfp > 0 ? fpCfp + " CFP" : "non misurato")
-                    + ((fpReport != null && fpReport.warning != null) ? "  \u26A0" : "");
+                    + ((fpReport != null && fpReport.warning != null) ? "  (VIOLAZIONE)" : "");
             DefaultMutableTreeNode fpNode = node(NodeData.Kind.FUNCTIONAL_PROCESS, uc.id, fp.fpId, fpLabel);
             ucNode.add(fpNode);
 
@@ -237,13 +237,13 @@ public final class CosmicTreeModelBuilder {
                 if (sp.objectOfInterest != null) {
                     spLabel += " OOI:" + sp.objectOfInterest;
                 }
-                if (sp.unmeasured) spLabel += "  \u26A0 NON MISURATA";
-                else if (sp.manuallyEdited) spLabel += "  \u270E modificata";
+                if (sp.unmeasured) spLabel += "  (NON MISURATA)";
+                else if (sp.manuallyEdited) spLabel += "  (modificata)";
                 fpNode.add(node(NodeData.Kind.SUB_PROCESS, uc.id, fp.fpId, spLabel));
             }
 
             if (fpReport != null && fpReport.warning != null) {
-                fpNode.add(node(NodeData.Kind.INFO, uc.id, fp.fpId, "\u26A0 " + fpReport.warning));
+                fpNode.add(node(NodeData.Kind.INFO, uc.id, fp.fpId, fpReport.warning));
             }
         }
         return ucNode;

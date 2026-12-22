@@ -513,7 +513,7 @@ public final class UseCaseMeasurer {
         UseCaseChunk byText = resolve(written);
         if (byText != null && notes != null) {
             notes.add("Riga di include di [" + written + "] senza la relazione <<include>> nella struttura del documento (convertita in extend o "
-                    + "non dichiarata): non espansa (SPECIFICA S2, fase 2).");
+                    + "non dichiarata): non espansa.");
         }
         return null;
     }

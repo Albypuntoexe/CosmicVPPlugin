@@ -29,7 +29,6 @@ import java.awt.Dimension;
 import java.awt.FlowLayout;
 import java.awt.GridBagConstraints;
 import java.awt.GridBagLayout;
-import java.awt.GridLayout;
 import java.awt.Insets;
 import java.awt.Rectangle;
 import java.io.File;
@@ -43,9 +42,9 @@ import java.util.Map;
 import java.util.function.Supplier;
 
 /**
- * v10.1.4 (PROMPT_MEGA §5.2, 2.6) - La scheda Impostazioni, a gruppi. Ogni voce ha un default e un tooltip. I parametri che cambiano la
- * misura sono modificabili solo nel profilo sperimentale. Si salva tutto insieme con "Salva"; un campo non valido non scrive niente.
- * La costruzione non tocca VP (la si disegna in immagine con {@code test/harness/UiRender.java}).
+ * La scheda Impostazioni. In alto cio' che serve per cominciare (server, chiave, modello, "Prova connessione"), in fondo cio' che si tocca
+ * di rado. Ogni voce ha un default e un tooltip. Si salva tutto insieme con "Salva"; un campo non valido non scrive niente. La costruzione
+ * non tocca VP (la si disegna in immagine con {@code test/harness/UiRender.java}).
  */
 final class SettingsPanel {
 
@@ -57,24 +56,11 @@ final class SettingsPanel {
     private final JComboBox<String> modelBox = new JComboBox<>();
     private final JCheckBox showKey = new JCheckBox(Msg.get("set.show"));
     private final JLabel connectionStatus = wrapped();
-    private final JLabel profileWarning = wrapped();
     private final JLabel status = wrapped();
-    private final JButton diagnosticButton = new JButton(Msg.get("set.diagnostic"));
-    private final JButton sidecarButton = new JButton(Msg.get("set.sidecar"));
-    private final Runnable onSaved;
     private final Runnable onRemoveData;
     private final Supplier<Component> dialogParent;
     private JComponent root;
-    private boolean loading;
-    /** I parametri che cambiano la misura: modificabili solo nel profilo sperimentale. */
-    private static final String[] MEASUREMENT_KEYS = {CosmicSettings.MODEL, CosmicSettings.TEMPERATURE, CosmicSettings.REASONING,
-            CosmicSettings.SCHEMA, CosmicSettings.PARALLEL};
-    /** Profilo validato: i campi mostrano i predefiniti, cioe' quelli usati; i valori sperimentali aspettano qui. */
-    private final Map<String, String> experimentalValues = new LinkedHashMap<>();
-    private boolean showingDefaults;
-
-    SettingsPanel(Runnable onSaved, Runnable onRemoveData, Supplier<Component> dialogParent) {
-        this.onSaved = onSaved;
+    SettingsPanel(Runnable onRemoveData, Supplier<Component> dialogParent) {
         this.onRemoveData = onRemoveData;
         this.dialogParent = dialogParent;
     }
@@ -85,12 +71,10 @@ final class SettingsPanel {
         column.setLayout(new BoxLayout(column, BoxLayout.Y_AXIS));
         column.setBorder(BorderFactory.createEmptyBorder(8, 8, 8, 8));
         column.add(connectionGroup());
-        column.add(measureGroup());
         column.add(diagramsGroup());
-        column.add(exportGroup());
-        column.add(diagnosticsGroup());
+        column.add(reportGroup());
         column.add(dataGroup());
-        column.add(generalGroup());
+        column.add(advancedGroup());
         column.add(Box.createVerticalGlue());
 
         JScrollPane scroll = new JScrollPane(column);
@@ -99,8 +83,10 @@ final class SettingsPanel {
 
         JPanel south = new JPanel(new BorderLayout(6, 2));
         south.setBorder(BorderFactory.createEmptyBorder(4, 8, 4, 8));
-        JPanel buttons = row(button("set.save", null, this::save), button("set.restore", null, this::restore));
-        south.add(buttons, BorderLayout.WEST);
+        JPanel buttons = row(button("set.save", null, this::save), button("set.restore", null, this::restore),
+                button("set.exportSettings", "set.exportSettings.tip", this::exportSettings),
+                button("set.importSettings", null, this::importSettings), button("set.about", null, this::about));
+        south.add(buttons, BorderLayout.NORTH);
         south.add(status, BorderLayout.CENTER);
 
         JPanel panel = new JPanel(new BorderLayout());
@@ -108,12 +94,6 @@ final class SettingsPanel {
         panel.add(south, BorderLayout.SOUTH);
         root = panel;
         return root;
-    }
-
-    /** Durante un'analisi non si importa un modello e non si esporta un pacchetto a meta'. */
-    void setBusy(boolean busy) {
-        diagnosticButton.setEnabled(!busy);
-        sidecarButton.setEnabled(!busy);
     }
 
     // ------------------------------------------------------------------ gruppi
@@ -125,36 +105,8 @@ final class SettingsPanel {
         showKey.addActionListener(e -> key.setEchoChar(showKey.isSelected() ? (char) 0 : '\u2022'));
         g.field("set.apiKey", CosmicSettings.API_KEY, key, showKey);
         modelBox.setEditable(true);
-        g.field("set.model", CosmicSettings.MODEL, modelBox, button("set.refresh", "set.refresh.tip", this::refreshModels));
-        g.wide(row(button("set.test", "set.test.tip", this::testConnection)));
+        g.field("set.model", CosmicSettings.MODEL, modelBox, button("set.test", "set.test.tip", this::testConnection));
         g.wide(connectionStatus);
-        g.field("set.timeout", CosmicSettings.TIMEOUT, new JTextField(), null);
-        g.field("set.attempts", CosmicSettings.ATTEMPTS, new JTextField(), null);
-        g.field("set.retryWait", CosmicSettings.RETRY_WAIT, new JTextField(), null);
-        Choice proxy = new Choice(new String[]{"system", "none", "manual"},
-                new String[]{"set.proxy.system", "set.proxy.none", "set.proxy.manual"});
-        proxy.addActionListener(e -> updateEnabled());
-        g.field("set.proxy", CosmicSettings.PROXY_MODE, proxy, null);
-        g.field("set.proxyHost", CosmicSettings.PROXY_HOST, new JTextField(), null);
-        g.field("set.proxyPort", CosmicSettings.PROXY_PORT, new JTextField(), null);
-        return g.panel;
-    }
-
-    private JPanel measureGroup() {
-        Group g = new Group("set.group.measure");
-        Choice profile = new Choice(new String[]{CosmicSettings.VALIDATED, CosmicSettings.EXPERIMENTAL},
-                new String[]{"set.profile.validated", "set.profile.experimental"});
-        profile.addActionListener(e -> updateEnabled());
-        g.field("set.profile", CosmicSettings.PROFILE, profile, null);
-        profileWarning.setForeground(BAD);
-        g.wide(profileWarning);
-        g.field("set.temperature", CosmicSettings.TEMPERATURE, new JTextField(), null);
-        g.field("set.reasoning", CosmicSettings.REASONING, new Choice(new String[]{"", "low", "medium", "high"},
-                new String[]{"set.reasoning.default", null, null, null}), null);
-        g.check("set.schema", CosmicSettings.SCHEMA);
-        g.field("set.parallel", CosmicSettings.PARALLEL, new JTextField(), null);
-        g.field("set.measurer", CosmicSettings.MEASURER, new JTextField(), null);
-        g.field("set.organization", CosmicSettings.ORGANIZATION, new JTextField(), null);
         return g.panel;
     }
 
@@ -165,46 +117,36 @@ final class SettingsPanel {
         return g.panel;
     }
 
-    private JPanel exportGroup() {
-        Group g = new Group("set.group.export");
+    private JPanel reportGroup() {
+        Group g = new Group("set.group.report");
+        g.field("set.measurer", CosmicSettings.MEASURER, new JTextField(), null);
+        g.field("set.organization", CosmicSettings.ORGANIZATION, new JTextField(), null);
         JTextField folder = new JTextField();
         JButton browse = new JButton("...");
         browse.addActionListener(e -> chooseFolder(folder));
         g.field("set.exportDir", CosmicSettings.EXPORT_DIR, folder, browse);
-        g.field("set.exportName", CosmicSettings.EXPORT_NAME, new JTextField(), null);
         g.check("set.openAfter", CosmicSettings.EXPORT_OPEN);
-        g.check("set.sheetMatrix", CosmicSettings.SHEET_MATRIX, "set.sheet.tip");
-        g.check("set.sheetQuality", CosmicSettings.SHEET_QUALITY, "set.sheet.tip");
-        g.check("set.sheetLog", CosmicSettings.SHEET_LOG, "set.sheet.tip");
-        g.check("set.csv", CosmicSettings.EXPORT_CSV);
-        return g.panel;
-    }
-
-    private JPanel diagnosticsGroup() {
-        Group g = new Group("set.group.diagnostics");
-        g.check("set.detailedLog", CosmicSettings.DETAILED_LOG);
-        g.field("set.keptRuns", CosmicSettings.KEPT_RUNS, new JTextField(), null);
-        g.check("set.record", CosmicSettings.RECORD_CALLS);
-        diagnosticButton.setToolTipText(Msg.get("set.diagnostic.tip"));
-        diagnosticButton.addActionListener(e -> exportDiagnostic());
-        g.wide(row(diagnosticButton));
         return g.panel;
     }
 
     private JPanel dataGroup() {
         Group g = new Group("set.group.data");
-        sidecarButton.setToolTipText(Msg.get("set.sidecar.tip"));
-        sidecarButton.addActionListener(e -> importSidecar());
         JButton remove = new JButton(Msg.get("ui.data.remove"));
         remove.addActionListener(e -> onRemoveData.run());
-        g.wide(row(sidecarButton, remove));
+        g.wide(row(remove));
         return g.panel;
     }
 
-    private JPanel generalGroup() {
-        Group g = new Group("set.group.general");
-        g.wide(row(button("set.exportSettings", "set.exportSettings.tip", this::exportSettings),
-                button("set.importSettings", null, this::importSettings), button("set.about", null, this::about)));
+    private JPanel advancedGroup() {
+        Group g = new Group("set.group.advanced");
+        g.field("set.timeout", CosmicSettings.TIMEOUT, new JTextField(), null);
+        g.field("set.parallel", CosmicSettings.PARALLEL, new JTextField(), null);
+        Choice proxy = new Choice(new String[]{"system", "none", "manual"},
+                new String[]{"set.proxy.system", "set.proxy.none", "set.proxy.manual"});
+        proxy.addActionListener(e -> updateEnabled());
+        g.field("set.proxy", CosmicSettings.PROXY_MODE, proxy, null);
+        g.field("set.proxyHost", CosmicSettings.PROXY_HOST, new JTextField(), null);
+        g.field("set.proxyPort", CosmicSettings.PROXY_PORT, new JTextField(), null);
         return g.panel;
     }
 
@@ -218,10 +160,7 @@ final class SettingsPanel {
     }
 
     private void show(Map<String, String> values) {
-        loading = true;
         for (Map.Entry<String, JComponent> f : fields.entrySet()) set(f.getValue(), values.get(f.getKey()));
-        showingDefaults = false;
-        loading = false;
         updateEnabled();
     }
 
@@ -240,39 +179,14 @@ final class SettingsPanel {
         return ((JTextField) c).getText();
     }
 
-    /**
-     * I valori del modulo, come li vuole {@link CosmicSettings#validate}. Nel profilo validato i parametri della misura mancano: cosi'
-     * "Salva" non cancella quelli sperimentali gia' salvati.
-     */
+    /** I valori del modulo, come li vuole {@link CosmicSettings#validate}. */
     Map<String, String> form() {
         Map<String, String> out = new LinkedHashMap<>();
         for (Map.Entry<String, JComponent> f : fields.entrySet()) out.put(f.getKey(), value(f.getValue()));
-        if (showingDefaults) for (String key : MEASUREMENT_KEYS) out.remove(key);
         return out;
     }
 
     private void updateEnabled() {
-        if (loading) return;
-        boolean experimental = fields.containsKey(CosmicSettings.PROFILE)
-                && CosmicSettings.EXPERIMENTAL.equals(((Choice) fields.get(CosmicSettings.PROFILE)).value());
-        if (experimental == showingDefaults) {                 // il profilo mostrato cambia: si scambiano i valori
-            CosmicSettings.Snapshot defaults = CosmicSettings.of(new LinkedHashMap<>());
-            for (String key : MEASUREMENT_KEYS) {
-                JComponent c = fields.get(key);
-                if (experimental) {
-                    set(c, experimentalValues.get(key));
-                } else {
-                    experimentalValues.put(key, value(c));
-                    set(c, CosmicSettings.MODEL.equals(key) ? CosmicSettings.DEFAULT_MODEL : defaults.get(key));
-                }
-            }
-            showingDefaults = !experimental;
-        }
-        for (String key : MEASUREMENT_KEYS) {
-            JComponent c = fields.get(key);
-            if (c != null) c.setEnabled(experimental);
-        }
-        profileWarning.setText(experimental ? Msg.get("set.profile.warning") : " ");
         boolean manual = fields.containsKey(CosmicSettings.PROXY_MODE)
                 && "manual".equals(((Choice) fields.get(CosmicSettings.PROXY_MODE)).value());
         for (String key : new String[]{CosmicSettings.PROXY_HOST, CosmicSettings.PROXY_PORT}) {
@@ -289,7 +203,6 @@ final class SettingsPanel {
             load();
             boolean running = CosmicAiService.getInstance().settingsSaved();
             say(OK, Msg.get(running ? "set.saved.running" : "set.saved", now()));
-            onSaved.run();
         } catch (IllegalArgumentException e) {
             say(BAD, e.getMessage());
         }
@@ -300,7 +213,6 @@ final class SettingsPanel {
         load();
         CosmicAiService.getInstance().settingsSaved();
         say(OK, Msg.get("set.restored"));
-        onSaved.run();
     }
 
     private void testConnection() {
@@ -308,22 +220,13 @@ final class SettingsPanel {
         if (s == null) return;
         connectionStatus.setForeground(Color.DARK_GRAY);
         connectionStatus.setText(Msg.get("set.testing"));
-        CosmicAiService.getInstance().testConnection(s, text -> {
-            connectionStatus.setForeground(Color.DARK_GRAY);
-            connectionStatus.setText(html(text));
-        });
-    }
-
-    private void refreshModels() {
-        CosmicSettings.Snapshot s = fromForm(connectionStatus);
-        if (s == null) return;
-        CosmicAiService.getInstance().listModels(s, models -> {
+        CosmicAiService.getInstance().testConnection(s, (models, text) -> {
             Object chosen = modelBox.getEditor().getItem();
             modelBox.removeAllItems();
             for (String m : models) modelBox.addItem(m);
             modelBox.getEditor().setItem(chosen);
-            connectionStatus.setForeground(OK);
-            connectionStatus.setText(Msg.get("set.models.read", models.size()));
+            connectionStatus.setForeground(Color.DARK_GRAY);
+            connectionStatus.setText(html(text));
         }, error -> {
             connectionStatus.setForeground(BAD);
             connectionStatus.setText(html(error));
@@ -338,21 +241,6 @@ final class SettingsPanel {
             errorLabel.setText(html(e.getMessage()));
             return null;
         }
-    }
-
-    private void exportDiagnostic() {
-        if (JOptionPane.showConfirmDialog(dialogParent.get(), Msg.get("set.diagnostic.confirm"), Msg.get("set.diagnostic"),
-                JOptionPane.OK_CANCEL_OPTION, JOptionPane.WARNING_MESSAGE) != JOptionPane.OK_OPTION) return;
-        File f = save("cosmic-diagnosi-" + new SimpleDateFormat("yyyyMMdd-HHmm").format(new Date()) + ".zip", ".zip");
-        if (f != null) CosmicAiService.getInstance().exportDiagnostic(f);
-    }
-
-    private void importSidecar() {
-        File f = open();
-        if (f == null) return;
-        if (JOptionPane.showConfirmDialog(dialogParent.get(), Msg.get("set.sidecar.confirm"), Msg.get("set.sidecar"),
-                JOptionPane.OK_CANCEL_OPTION, JOptionPane.WARNING_MESSAGE) != JOptionPane.OK_OPTION) return;
-        CosmicAiService.getInstance().importModelFile(f);
     }
 
     private void exportSettings() {
@@ -374,7 +262,6 @@ final class SettingsPanel {
             load();
             CosmicAiService.getInstance().settingsSaved();
             say(OK, Msg.get("set.imported", f.getName()));
-            onSaved.run();
         } catch (IOException | IllegalArgumentException e) {
             say(BAD, e.getMessage());
         }
@@ -388,7 +275,8 @@ final class SettingsPanel {
         } catch (RuntimeException | LinkageError e) {
             // fuori da VP (test): resta "?"
         }
-        JTextArea text = new JTextArea(Msg.get("set.about.text", CosmicAiService.PLUGIN_VERSION, CosmicAiService.BUILD_FEATURES, vp), 10, 50);
+        JTextArea text = new JTextArea(Msg.get("set.about.text", CosmicAiService.PLUGIN_VERSION, CosmicAiService.BUILD_FEATURES, vp,
+                com.cosmic.vpplugin.service.TechLog.path()), 13, 50);
         text.setEditable(false);
         text.setOpaque(false);
         text.setLineWrap(true);
@@ -490,12 +378,8 @@ final class SettingsPanel {
         }
 
         void check(String labelKey, String key) {
-            check(labelKey, key, labelKey + ".tip");
-        }
-
-        void check(String labelKey, String key, String tipKey) {
             JCheckBox box = new JCheckBox(Msg.get(labelKey));
-            box.setToolTipText(Msg.get(tipKey));
+            box.setToolTipText(Msg.get(labelKey + ".tip"));
             fields.put(key, box);
             GridBagConstraints c = constraints();
             c.gridx = 1;

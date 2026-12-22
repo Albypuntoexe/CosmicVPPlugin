@@ -1,6 +1,7 @@
 package com.cosmic.vpplugin.service;
 
 import com.cosmic.vpplugin.document.UseCaseChunk;
+import com.cosmic.vpplugin.i18n.Msg;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -92,6 +93,7 @@ public final class PipelineDriver {
         Result r = new Result();
         int total = chunks.size();
         int consecutive = 0;
+        String lastError = "";
         List<Object[]> deferred = new ArrayList<>();
         try {
             for (int i = 0; i < total; i++) {
@@ -104,24 +106,27 @@ public final class PipelineDriver {
                     if (measured == null) throw new java.io.IOException("use case non trovato nel motore di misura");
                     if (measured.unusable) {
                         failed = true;
-                        if (r.firstError == null) r.firstError = "l'LLM risponde ma non nel formato atteso";
+                        if (r.firstError == null) r.firstError = Msg.get("run.badAnswer");
                     } else if (measured.error != null) {
                         failed = true;
                         if (r.firstError == null) r.firstError = measured.error;
                     }
+                } catch (StopRun e) {
+                    throw e;
                 } catch (Exception e) {
                     if (s.isCancellation(e)) throw new CancelledSignal();
+                    TechLog.error("Use case " + chunk.id, e);
                     measured = new UseCaseMeasurer.Outcome(chunk);
                     UseCaseMeasurer.Role role = s.structuralRole(chunk);
                     if (role != null) measured.role = role;               // v8.2: un frammento fallito resta frammento (stesso piano)
                     measured.error = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
                     failed = true;
                     if (r.firstError == null) r.firstError = measured.error;
-                    s.log("ERRORE su [" + chunk.id + "] " + chunk.name + ": " + measured.error
-                            + (r.sessionStarted ? " (use case registrato senza misura, si prosegue)."
-                                                : " (nessuna modifica a VP finche' un use case non viene misurato)."));
                 }
                 if (failed) {
+                    String why = measured.error != null ? measured.error : Msg.get("run.badAnswer");
+                    s.log(Msg.get("log.ucFailed", chunk.id, chunk.name, why));
+                    lastError = why;
                     r.failures++;
                     consecutive++;
                     r.failedIds.add(chunk.id);
@@ -133,7 +138,7 @@ public final class PipelineDriver {
                         deferred.add(new Object[]{i, chunk, measured});
                         if (consecutive >= maxConsecutiveFailures) {
                             r.aborted = true;
-                            r.reason = consecutiveReason(maxConsecutiveFailures);
+                            r.reason = Msg.get("run.consecutive", maxConsecutiveFailures, lastError);
                             break;
                         }
                         continue;
@@ -160,25 +165,25 @@ public final class PipelineDriver {
                 r.processed = i + 1;
                 if (consecutive >= maxConsecutiveFailures) {
                     r.aborted = true;
-                    r.reason = consecutiveReason(maxConsecutiveFailures);
+                    r.reason = Msg.get("run.consecutive", maxConsecutiveFailures, lastError);
                     break;
                 }
             }
         } catch (Throwable t) {
             r.aborted = true;
             if (t instanceof StopRun) {
-                r.reason = t.getMessage();                 // v10.1.4: arresto voluto dal plugin, il messaggio dice gia' tutto
+                r.reason = t.getMessage();                 // arresto voluto dal plugin: il messaggio dice gia' tutto
             } else if (t instanceof CancelledSignal || s.isCancellation(t)) {
                 r.cancelled = true;
-                r.reason = "interrotta dall'utente";
+                r.reason = Msg.get("run.byUser");
             } else {
                 r.error = t;
-                r.reason = "errore imprevisto: " + (t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage());
+                r.reason = Msg.get("run.unexpected", t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage());
             }
         }
         if (!r.sessionStarted) {
             if (r.reason == null) {
-                r.reason = "nessuno dei " + total + " use case e' stato misurato" + (r.firstError == null ? "" : " (" + r.firstError + ")");
+                r.reason = Msg.get("run.none", total, r.firstError == null ? "" : " (" + r.firstError + ")");
             }
         } else {
             for (int i = r.processed; i < total; i++) r.notReached.add(chunks.get(i).id);
@@ -202,10 +207,5 @@ public final class PipelineDriver {
         CancelledSignal() {
             super("annullata", null, false, false);
         }
-    }
-
-    private static String consecutiveReason(int n) {
-        return n + " use case consecutivi non misurabili: l'LLM non risponde o e' mal configurato (LM Studio avviato? modello caricato? "
-                + "context length sufficiente?).";
     }
 }

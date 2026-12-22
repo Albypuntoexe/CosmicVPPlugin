@@ -1,5 +1,6 @@
 package com.cosmic.vpplugin.settings;
 
+import com.cosmic.vpplugin.service.TechLog;
 import com.cosmic.vpplugin.i18n.Msg;
 import com.cosmic.vpplugin.json.MiniJsonParser;
 
@@ -18,12 +19,9 @@ import java.util.prefs.Preferences;
  * Impostazioni del plugin, salvate con {@link java.util.prefs.Preferences} (per utente del sistema operativo).
  *
  * <ul>
- *   <li>v10.1.4 - Una tabella sola chiave -&gt; default ({@link #DEFAULTS}); validazione, esporta e importa sono funzioni pure su una
- *       mappa, cosi' i test non toccano le preferenze dell'utente.</li>
- *   <li>v10.1.4 - Un'analisi usa la fotografia ({@link Snapshot}) presa quando parte: le impostazioni salvate durante l'analisi valgono
- *       dalla successiva.</li>
- *   <li>Profilo "validato": modello e parametri della misura sono quelli verificati sul ground truth (P-9.4.7), qualunque cosa sia
- *       salvata; "sperimentale" li rende modificabili.</li>
+ *   <li>Una tabella sola chiave -&gt; default ({@link #DEFAULTS}); validazione, esporta e importa sono funzioni pure su una mappa, cosi' i
+ *       test non toccano le preferenze dell'utente.</li>
+ *   <li>Un'analisi usa la fotografia ({@link Snapshot}) presa quando parte: cio' che si salva durante l'analisi vale dalla successiva.</li>
  *   <li>Il nodo e' indicato con un percorso esplicito e non con {@code userNodeForPackage}: non dipende dal class loader con cui VP
  *       carica il plugin.</li>
  *   <li><b>Sicurezza:</b> la API key e' salvata in chiaro nelle preferenze utente del sistema operativo; non entra nei file esportati.</li>
@@ -44,35 +42,18 @@ public final class CosmicSettings {
     public static final String MODEL = "modelName";
     public static final String API_KEY = "apiKey";
     public static final String TIMEOUT = "timeoutSec";
-    public static final String ATTEMPTS = "llm.attempts";
-    public static final String RETRY_WAIT = "llm.retryWaitSec";
     public static final String PARALLEL = "llm.parallel";
     public static final String PROXY_MODE = "proxy.mode";
     public static final String PROXY_HOST = "proxy.host";
     public static final String PROXY_PORT = "proxy.port";
-    public static final String PROFILE = "measure.profile";
-    public static final String TEMPERATURE = "measure.temperature";
-    public static final String REASONING = "measure.reasoning";
-    public static final String SCHEMA = "measure.schema";
     public static final String MEASURER = "report.measurer";
     public static final String ORGANIZATION = "report.organization";
     public static final String DRAW_DIAGRAMS = "diagrams.generate";
     public static final String CFP_LABELS = "diagrams.cfpLabels";
     public static final String EXPORT_DIR = "export.folder";
-    public static final String EXPORT_NAME = "export.namePattern";
     public static final String EXPORT_OPEN = "export.openAfter";
-    public static final String SHEET_MATRIX = "export.sheet.matrix";
-    public static final String SHEET_QUALITY = "export.sheet.quality";
-    public static final String SHEET_LOG = "export.sheet.log";
-    public static final String EXPORT_CSV = "export.csv";
-    public static final String DETAILED_LOG = "diag.detailedLog";
-    public static final String KEPT_RUNS = "diag.keptRuns";
-    public static final String RECORD_CALLS = "diag.recordCalls";
 
-    public static final String VALIDATED = "validated";
-    public static final String EXPERIMENTAL = "experimental";
-
-    /** Chiave -&gt; default. Il profilo vuoto si ricava dal modello salvato ({@link #resolveProfile}). */
+    /** Chiave -&gt; default. */
     public static final Map<String, String> DEFAULTS;
 
     static {
@@ -81,30 +62,16 @@ public final class CosmicSettings {
         d.put(MODEL, DEFAULT_MODEL);
         d.put(API_KEY, "");
         d.put(TIMEOUT, String.valueOf(DEFAULT_TIMEOUT_SEC));
-        d.put(ATTEMPTS, "3");
-        d.put(RETRY_WAIT, "5");
         d.put(PARALLEL, "3");
         d.put(PROXY_MODE, "system");
         d.put(PROXY_HOST, "");
         d.put(PROXY_PORT, "8080");
-        d.put(PROFILE, "");
-        d.put(TEMPERATURE, "0");
-        d.put(REASONING, "");
-        d.put(SCHEMA, "false");
         d.put(MEASURER, "");
         d.put(ORGANIZATION, "");
         d.put(DRAW_DIAGRAMS, "true");
         d.put(CFP_LABELS, "true");
         d.put(EXPORT_DIR, "");
-        d.put(EXPORT_NAME, "{project}_{date}");
         d.put(EXPORT_OPEN, "false");
-        d.put(SHEET_MATRIX, "true");
-        d.put(SHEET_QUALITY, "true");
-        d.put(SHEET_LOG, "true");
-        d.put(EXPORT_CSV, "false");
-        d.put(DETAILED_LOG, "false");
-        d.put(KEPT_RUNS, "5");
-        d.put(RECORD_CALLS, "true");
         DEFAULTS = Collections.unmodifiableMap(d);
     }
 
@@ -115,7 +82,6 @@ public final class CosmicSettings {
     /** Fotografia immutabile delle impostazioni. */
     public static final class Snapshot {
         public final String endpointUrl;
-        /** Il modello che si usa davvero (profilo validato = {@link #DEFAULT_MODEL}; un override degli harness vince). */
         public final String modelName;
         /** Mai null; stringa vuota = nessuna autenticazione. */
         public final String apiKey;
@@ -146,11 +112,7 @@ public final class CosmicSettings {
             return "true".equals(values.get(key));
         }
 
-        public boolean validated() {
-            return VALIDATED.equals(values.get(PROFILE));
-        }
-
-        /** Tutte le voci, per la scheda, l'esportazione e il pacchetto di diagnosi (copia). */
+        /** Tutte le voci, per la scheda e l'esportazione (copia). */
         public Map<String, String> values() {
             return new LinkedHashMap<>(values);
         }
@@ -165,11 +127,6 @@ public final class CosmicSettings {
                 default:
                     return null;
             }
-        }
-
-        /** Temperatura, ragionamento, schema e parallelismo come vanno usati: nel profilo validato sono sempre i default. */
-        public String effective(String key) {
-            return validated() ? DEFAULTS.get(key) : values.get(key);
         }
     }
 
@@ -211,7 +168,7 @@ public final class CosmicSettings {
             }
         } catch (RuntimeException e) {
             // Preferences non disponibile (ambiente ristretto): si lavora con i default.
-            System.out.println("[COSMIC AI] Preferences non leggibili, uso i default: " + e);
+            TechLog.add("Preferences non leggibili, uso i default: " + e);
         }
         return of(stored);
     }
@@ -228,17 +185,10 @@ public final class CosmicSettings {
                 // valore salvato non valido: resta il default
             }
         }
-        v.put(PROFILE, resolveProfile(v.get(PROFILE), v.get(MODEL)));
         if ("manual".equals(v.get(PROXY_MODE)) && v.get(PROXY_HOST).isEmpty()) v.put(PROXY_MODE, "system");
         String endpoint = endpointOverride != null ? endpointOverride : v.get(ENDPOINT);
-        String model = modelOverride != null ? modelOverride : VALIDATED.equals(v.get(PROFILE)) ? DEFAULT_MODEL : v.get(MODEL);
+        String model = modelOverride != null ? modelOverride : v.get(MODEL);
         return new Snapshot(endpoint, model, v);
-    }
-
-    /** Un profilo mai scelto: chi ha gia' salvato un altro modello resta libero di usarlo ("sperimentale"). */
-    private static String resolveProfile(String stored, String model) {
-        if (!stored.isEmpty()) return stored;
-        return DEFAULT_MODEL.equals(model) ? VALIDATED : EXPERIMENTAL;
     }
 
     /** Controlla e normalizza tutte le voci note di {@code input}; una sola non valida = eccezione con un messaggio per l'utente. */
@@ -253,8 +203,7 @@ public final class CosmicSettings {
         return out;
     }
 
-    private static final List<String> BOOLEANS = Arrays.asList(SCHEMA, DRAW_DIAGRAMS, CFP_LABELS, EXPORT_OPEN, SHEET_MATRIX,
-            SHEET_QUALITY, SHEET_LOG, EXPORT_CSV, DETAILED_LOG, RECORD_CALLS);
+    private static final List<String> BOOLEANS = Arrays.asList(DRAW_DIAGRAMS, CFP_LABELS, EXPORT_OPEN);
 
     private static String check(String key, String raw) {
         String t = raw == null ? "" : raw.trim();
@@ -267,35 +216,12 @@ public final class CosmicSettings {
                 return t;
             case TIMEOUT:
                 return range("set.timeout", t, MIN_TIMEOUT_SEC, MAX_TIMEOUT_SEC);
-            case ATTEMPTS:
-                return range("set.attempts", t, 1, 10);
-            case RETRY_WAIT:
-                return range("set.retryWait", t, 1, 120);
             case PARALLEL:
                 return range("set.parallel", t, 1, 8);
             case PROXY_PORT:
                 return range("set.proxyPort", t, 1, 65535);
-            case KEPT_RUNS:
-                return range("set.keptRuns", t, 1, 20);
             case PROXY_MODE:
                 return choice(key, t, "system", "none", "manual");
-            case PROFILE:
-                return choice(key, t, "", VALIDATED, EXPERIMENTAL);
-            case REASONING:
-                return choice(key, t, "", "low", "medium", "high");
-            case TEMPERATURE: {
-                double d;
-                try {
-                    d = Double.parseDouble(t.replace(',', '.'));
-                } catch (NumberFormatException e) {
-                    throw new IllegalArgumentException(Msg.get("set.error.range", Msg.get("set.temperature"), 0, 2));
-                }
-                if (!(d >= 0 && d <= 2)) throw new IllegalArgumentException(Msg.get("set.error.range", Msg.get("set.temperature"), 0, 2));
-                return d == Math.rint(d) ? String.valueOf((long) d) : String.valueOf(d);
-            }
-            case EXPORT_NAME:
-                if (t.isEmpty() || t.matches(".*[\\\\/:*?\"<>|].*")) throw new IllegalArgumentException(Msg.get("set.error.name", ""));
-                return t;
             default:
                 return t;
         }
@@ -326,6 +252,7 @@ public final class CosmicSettings {
         Map<String, String> ok = validate(input);
         try {
             Preferences p = node();
+            for (String old : p.keys()) if (!DEFAULTS.containsKey(old)) p.remove(old);          // voci di versioni precedenti
             for (Map.Entry<String, String> e : ok.entrySet()) {
                 if (e.getValue().equals(DEFAULTS.get(e.getKey()))) p.remove(e.getKey());
                 else p.put(e.getKey(), e.getValue());
@@ -341,14 +268,14 @@ public final class CosmicSettings {
     public static void resetToDefaults() {
         try {
             Preferences p = node();
-            for (String key : DEFAULTS.keySet()) p.remove(key);
+            p.clear();
             p.flush();
         } catch (BackingStoreException | RuntimeException e) {
-            System.out.println("[COSMIC AI] Reset preferenze non riuscito: " + e);
+            TechLog.add("Reset preferenze non riuscito: " + e);
         }
     }
 
-    /** Le impostazioni come JSON, senza la API key: per condividerle e per il pacchetto di diagnosi. */
+    /** Le impostazioni come JSON, senza la API key: per condividerle o portarle su un altro computer. */
     public static String exportJson(Map<String, String> values) {
         StringBuilder sb = new StringBuilder("{");
         for (String key : DEFAULTS.keySet()) {
@@ -385,14 +312,12 @@ public final class CosmicSettings {
     }
 
     /**
-     * Controlla che l'URL sia http(s) con host. Se il percorso e' vuoto, "/" o "/v1" completa con
-     * {@code /v1/chat/completions} (es. "http://127.0.0.1:1234" -> endpoint OpenAI-compatibile di LM Studio).
+     * Controlla che l'URL sia http(s) con host e lo completa: si puo' scrivere l'indirizzo base cosi' come lo danno i fornitori
+     * ("http://127.0.0.1:1234", "https://api.openai.com/v1", "https://openrouter.ai/api/v1").
      */
     public static String normalizeEndpoint(String raw) {
         String t = raw == null ? "" : raw.trim();
-        if (t.isEmpty()) {
-            throw new IllegalArgumentException(Msg.get("set.error.endpoint.empty"));
-        }
+        if (t.isEmpty()) throw new IllegalArgumentException(Msg.get("set.error.endpoint.empty"));
         URI uri;
         try {
             uri = URI.create(t);
@@ -403,21 +328,14 @@ public final class CosmicSettings {
         if (scheme == null || !(scheme.equalsIgnoreCase("http") || scheme.equalsIgnoreCase("https")) || uri.getHost() == null) {
             throw new IllegalArgumentException(Msg.get("set.error.endpoint.scheme", DEFAULT_ENDPOINT));
         }
-        String path = uri.getRawPath() == null ? "" : uri.getRawPath();
-        String stripped = path.endsWith("/") ? path.substring(0, path.length() - 1) : path;
-        if (stripped.isEmpty() || stripped.equals("/v1")) {
-            String base = t.replaceFirst("[?#].*$", "");
-            base = base.endsWith("/") ? base.substring(0, base.length() - 1) : base;
-            if (stripped.equals("/v1")) base = base.substring(0, base.length() - 3);
-            return base + "/v1/chat/completions";
-        }
-        return t;
+        String path = uri.getRawPath() == null ? "" : uri.getRawPath().replaceFirst("/+$", "");
+        if (path.endsWith("/chat/completions")) return t;
+        String base = t.replaceFirst("[?#].*$", "").replaceFirst("/+$", "");
+        return base + (path.isEmpty() ? "/v1/chat/completions" : "/chat/completions");
     }
 
-    /** Nome del file di export dallo schema: {@code {project}} e {@code {date}}, senza caratteri vietati, con ".xlsx". */
-    public static String exportFileName(String pattern, String project, String date) {
-        String name = pattern.replace("{project}", project == null || project.isEmpty() ? "cosmic" : project).replace("{date}", date)
-                .replaceAll("[\\\\/:*?\"<>|]", "_").trim();
-        return (name.isEmpty() ? "cosmic-report" : name) + ".xlsx";
+    /** Il nome proposto per il report: progetto e data, senza caratteri vietati. */
+    public static String exportFileName(String project, String date) {
+        return ((project == null || project.isEmpty() ? "cosmic" : project) + "_" + date).replaceAll("[\\\\/:*?\"<>|]", "_").trim() + ".xlsx";
     }
 }

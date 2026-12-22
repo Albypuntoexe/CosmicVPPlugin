@@ -13,7 +13,7 @@ import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 
 /**
- * v10.1.4 (P-10.1.34) - I dati del plugin dentro il .vpp, nelle proprieta' del progetto: compressi (gzip + base64), scritti solo se cambiati.
+ * I dati del plugin dentro il .vpp, nelle proprieta' del progetto: compressi (gzip + base64), scritti solo se cambiati.
  * La sonda in VP 18.1 ({@code out/mega/sonda/ESITO.md}) ha mostrato che le proprieta' tornano identiche e si leggono subito, anche
  * scritte in {@code projectPreSave}; i tagged value no (43 s al primo accesso dopo la riapertura).
  */
@@ -22,9 +22,8 @@ public final class ProjectData {
     public static final String MODEL = "cosmic.model";
     public static final String LOG = "cosmic.log";
     public static final String CHAT = "cosmic.chat";
-    public static final String STRATEGY = "cosmic.strategy";
     public static final String HISTORY = "cosmic.history";
-    public static final String[] ALL = {MODEL, LOG, CHAT, STRATEGY, HISTORY};
+    public static final String[] ALL = {MODEL, LOG, CHAT, HISTORY};
 
     private static final String PREFIX = "gz1:";
 

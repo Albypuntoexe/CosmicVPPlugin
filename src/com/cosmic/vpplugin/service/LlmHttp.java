@@ -11,7 +11,7 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 
-/** v10.1.4 - Il trasporto vero di {@link LlmHealth}: stesso indirizzo, proxy e API key delle chiamate di misura. */
+/** Il trasporto vero di {@link LlmHealth}: sole letture, con lo stesso proxy e la stessa API key delle altre richieste. */
 public final class LlmHttp implements LlmHealth.Http {
 
     private final CosmicSettings.Snapshot cfg;
@@ -27,29 +27,14 @@ public final class LlmHttp implements LlmHealth.Http {
 
     @Override
     public LlmHealth.Reply get(String url) throws IOException, InterruptedException {
-        return send(request(url, 15).GET());
-    }
-
-    /** La sola POST e' il caricamento del modello: puo' durare minuti. */
-    @Override
-    public LlmHealth.Reply post(String url, String body) throws IOException, InterruptedException {
-        return send(request(url, 600).header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8)));
-    }
-
-    private HttpRequest.Builder request(String url, int seconds) throws IOException {
         HttpRequest.Builder b;
         try {
-            b = HttpRequest.newBuilder().uri(URI.create(url)).timeout(Duration.ofSeconds(seconds));
+            b = HttpRequest.newBuilder().uri(URI.create(url)).timeout(Duration.ofSeconds(15));
         } catch (IllegalArgumentException e) {
             throw new IOException("URL: " + url, e);
         }
         if (cfg.hasApiKey()) b.header("Authorization", "Bearer " + cfg.apiKey.trim());     // mai scritta nei log
-        return b;
-    }
-
-    private LlmHealth.Reply send(HttpRequest.Builder b) throws IOException, InterruptedException {
-        HttpResponse<String> r = http.send(b.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        HttpResponse<String> r = http.send(b.GET().build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
         return new LlmHealth.Reply(r.statusCode(), r.body());
     }
 }

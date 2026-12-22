@@ -1,7 +1,5 @@
 package com.cosmic.vpplugin.service;
 
-import com.cosmic.vpplugin.persistence.ProjectModelStore;
-
 import com.vp.plugin.model.IProject;
 
 import java.io.File;
@@ -45,12 +43,22 @@ public final class ProjectIdentity {
         String id = null;
         Object o = VpProjectReader.endOf(project, "getId");
         if (o != null) id = String.valueOf(o);
-        File f = ProjectModelStore.projectFileOrNull(project);
+        File f = fileOf(project);
         String name = null;
         try {
             name = project.getName();
         } catch (RuntimeException ignored) { /* nome non disponibile */ }
         return new ProjectIdentity(id, f == null ? null : f.getAbsolutePath(), name);
+    }
+
+    /** Il .vpp del progetto; null se non e' (ancora) su disco. */
+    private static File fileOf(IProject project) {
+        try {
+            File f = project.getProjectFile();
+            return f == null || f.getName().isEmpty() || f.isDirectory() ? null : f;
+        } catch (RuntimeException e) {
+            return null;
+        }
     }
 
     /** true se {@code a} e {@code b} designano lo stesso progetto logico (vedi la descrizione della classe). */

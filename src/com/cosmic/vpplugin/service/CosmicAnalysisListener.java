@@ -73,6 +73,9 @@ public interface CosmicAnalysisListener {
 
     void onAnalysisFailed(Throwable error);
 
+    /** Come e' finita l'analisi: dopo l'ultima notifica di fine, e di nuovo se un errore arriva dopo. */
+    default void onRunEnded(AnalysisState.Outcome outcome) { }
+
     default void onScopeChanged(String diagramName, CosmicReport scopedReport, CosmicReport projectTotalReport) {}
 
     /**
@@ -84,13 +87,12 @@ public interface CosmicAnalysisListener {
     }
 
     /**
-     * v10.0 (SPECIFICA C8) - Ambito di misura: dopo il passo 1 l'utente vede gli use case letti dal documento (con i titoli che li contengono)
-     * e sceglie quali misurare. Restituisce le posizioni scelte ({@link com.cosmic.vpplugin.document.LlmStructureReader.ListedUseCase#position});
-     * null = annulla l'analisi. Default (nessuna UI): tutti.
+     * Ambito di misura (SPECIFICA C8): letto l'elenco, chi misura vede gli use case del documento (con i titoli che li contengono), sceglie
+     * quali misurare e indica la versione del software; {@code proposed} porta i valori di partenza. null = annulla l'analisi.
+     * Default (nessuna UI): i valori proposti.
      */
-    default java.util.Set<Integer> chooseMeasurementScope(java.util.List<com.cosmic.vpplugin.document.LlmStructureReader.ListedUseCase> useCases) {
-        java.util.Set<Integer> all = new java.util.LinkedHashSet<>();
-        for (com.cosmic.vpplugin.document.LlmStructureReader.ListedUseCase u : useCases) all.add(u.position);
-        return all;
+    default MeasurementScope chooseMeasurementScope(java.util.List<com.cosmic.vpplugin.document.LlmStructureReader.ListedUseCase> useCases,
+                                                    MeasurementScope proposed) {
+        return proposed;
     }
 }

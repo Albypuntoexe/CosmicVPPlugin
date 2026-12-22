@@ -62,7 +62,7 @@ public final class VpModelLookup {
                     return out;
                 }
             } catch (IllegalAccessException | InvocationTargetException | RuntimeException e) {
-                System.out.println("[COSMIC AI] " + method + "(" + modelType + ") non riuscito: " + e);
+                TechLog.add("" + method + "(" + modelType + ") non riuscito: " + e);
             }
         }
         return out;
@@ -181,7 +181,7 @@ public final class VpModelLookup {
                 }
             }
         } catch (IllegalAccessException | InvocationTargetException | RuntimeException e) {
-            System.out.println("[COSMIC AI] " + noArgMethod + " non riuscito: " + e);
+            TechLog.add("" + noArgMethod + " non riuscito: " + e);
         }
     }
 }

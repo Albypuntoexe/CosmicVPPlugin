@@ -1,5 +1,6 @@
 package com.cosmic.vpplugin.listener;
 
+import com.cosmic.vpplugin.service.TechLog;
 import com.vp.plugin.diagram.IDiagramUIModel;
 import com.vp.plugin.model.IAssociation;
 import com.vp.plugin.model.IExtend;
@@ -269,7 +270,7 @@ public class CosmicModelChangeListener implements IProjectListener, IProjectDiag
             model.addPropertyChangeListener(listener);
             attachedPropertyListeners.put(model, listener);
         } catch (Exception ex) {
-            System.out.println("[COSMIC AI][listener] Property change non disponibile per "
+            TechLog.add("[listener] Property change non disponibile per "
                     + safeName(model) + " (" + ex.getClass().getSimpleName() + "): rename/description "
                     + "non verranno sincronizzati in tempo reale per questo elemento.");
         }
@@ -429,7 +430,7 @@ public class CosmicModelChangeListener implements IProjectListener, IProjectDiag
     // ==================================================================
 
     private void log(String message) {
-        System.out.println("[COSMIC AI][listener] " + message);
+        TechLog.add("[listener] " + message);
     }
 
     private String safeName(IProject project) {

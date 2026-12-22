@@ -11,8 +11,16 @@ import java.util.List;
  */
 public final class StructureResult {
 
-    /** Una segnalazione: codice (vedi {@code out/fase1/PIANO_FASE1.md} par. 5), use case (id univoco, "" se del documento) e testo. */
+    /** Una segnalazione: codice, use case (id univoco, "" se del documento) e testo. */
     public static final class Finding {
+        /** Come il plugin ha letto il documento, non che cosa c'e' da sistemare: solo nel file tecnico. */
+        private static final java.util.Set<String> TECHNICAL = java.util.Set.of("PASSO1B_FALLITO", "ATTORI_RICHIESTI_DI_NUOVO",
+                "INCLUDE_RICHIESTO_DI_NUOVO", "ID_RICHIESTO_DI_NUOVO", "RISOLTO_DAL_PUNTO", "PROVA_PARZIALE", "PROVA_NON_TROVATA",
+                "ID_DI_UN_ALTRO", "GENERALIZZAZIONE_ESCLUSA", "RIGA_NON_TROVATA", "ETICHETTA_DAL_DOCUMENTO", "ANCORA_DALL_ID",
+                "TITOLI_DAL_DOCUMENTO", "TITOLO_DIVERSO", "TITOLO_NON_TROVATO", "NOME_DAL_TITOLO", "USE_CASE_RECUPERATO",
+                "RIGHE_RIPARATE", "RIGA_RIPARATA", "ORDINE", "RIGA_SENZA_ETICHETTA_NUMERICA", "ETICHETTA_O_ATTORE",
+                "INTESTAZIONE_ADATTATA");
+
         public final String code;
         public final String useCase;
         public final String message;
@@ -21,6 +29,22 @@ public final class StructureResult {
             this.code = code;
             this.useCase = useCase == null ? "" : useCase;
             this.message = message;
+        }
+
+        /** true se chi misura ha qualcosa da controllare o da decidere nel documento. */
+        public boolean forUser() {
+            return !TECHNICAL.contains(code);
+        }
+
+        /** Il titolo leggibile del tipo di segnalazione. */
+        public String title() {
+            return com.cosmic.vpplugin.i18n.Msg.get("finding." + code);
+        }
+
+        /** Che cosa puo' fare chi misura. */
+        public String suggestion() {
+            String key = "fix." + code, text = com.cosmic.vpplugin.i18n.Msg.get(key);
+            return text.equals(key) ? "" : text;
         }
 
         @Override
@@ -54,6 +78,13 @@ public final class StructureResult {
             this.statedIn = statedIn;
             this.inModel = true;
             this.reason = "";
+        }
+
+        /** Per chi legge: "[UC-1] include [UC-2]", "[UC-3] estende [UC-1]", "[UC-5] specializza [UC-4]". */
+        public String sentence() {
+            if (kind.startsWith("extend")) return "[" + from + "] estende [" + to + "]";
+            if (kind.endsWith("generalization")) return "[" + to + "] specializza [" + from + "]";
+            return "[" + from + "] include [" + to + "]";
         }
 
         @Override

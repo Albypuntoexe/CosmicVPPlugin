@@ -22,8 +22,8 @@ import java.util.Map;
  *  - true/false   -> Boolean
  *  - null         -> null
  *
- * La mappatura verso gli oggetti tipizzati del dominio COSMIC e' delegata a
- * {@link com.cosmic.vpplugin.model.CosmicJsonMapper}.
+ * La mappatura verso gli oggetti tipizzati del dominio COSMIC spetta a
+ * chi lo usa.
  */
 public final class MiniJsonParser {
 

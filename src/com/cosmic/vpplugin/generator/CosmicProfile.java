@@ -1,5 +1,6 @@
 package com.cosmic.vpplugin.generator;
 
+import com.cosmic.vpplugin.service.TechLog;
 import com.vp.plugin.ApplicationManager;
 import com.vp.plugin.model.IModelElement;
 import com.vp.plugin.model.IProfile;
@@ -29,13 +30,13 @@ final class CosmicProfile {
     private static final Map<String, IStereotype> cache = new HashMap<>();
     private static volatile String projectId;
     private static volatile boolean reported;
-    private static volatile Consumer<String> log = m -> System.out.println("[COSMIC AI][profile] " + m);
+    private static volatile Consumer<String> log = m -> TechLog.add("[profile] " + m);
 
     private CosmicProfile() { }
 
     /** Collega il log del plugin e azzera la cache per una nuova esecuzione. */
     static void reset(Consumer<String> sink) {
-        log = sink != null ? sink : (m -> System.out.println("[COSMIC AI][profile] " + m));
+        log = sink != null ? sink : (m -> TechLog.add("[profile] " + m));
         cache.clear();
         reported = false;
         projectId = null;

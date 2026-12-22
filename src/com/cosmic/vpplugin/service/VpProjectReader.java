@@ -244,7 +244,7 @@ final class VpProjectReader {
                     return out;
                 }
             } catch (IllegalAccessException | InvocationTargetException | RuntimeException e) {
-                System.out.println("[COSMIC AI] " + method + "(" + modelType + ") non riuscito: " + e);
+                TechLog.add("" + method + "(" + modelType + ") non riuscito: " + e);
             }
         }
         return out;

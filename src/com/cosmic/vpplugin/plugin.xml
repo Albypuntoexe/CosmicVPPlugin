@@ -1,0 +1,21 @@
+<plugin
+        id="com.cosmic.vpplugin"
+        name="COSMIC AI Analyzer"
+        description="Misura COSMIC dei requisiti con un LLM e diagrammi UML degli use case"
+        provider="Alberto"
+        class="com.cosmic.vpplugin.CosmicPlugin">
+
+    <actionSets>
+        <actionSet id="com.cosmic.vpplugin.set">
+            <action id="com.cosmic.vpplugin.open" actionType="generalAction" label="COSMIC AI Analyzer" tooltip="Apri COSMIC AI Analyzer (Ctrl+Alt+C)" style="normal" menuPath="Tools">
+                <actionController class="com.cosmic.vpplugin.action.CosmicOpenAnalyzerActionController"/>
+            </action>
+        </actionSet>
+        <contextSensitiveActionSet id="com.cosmic.vpplugin.context">
+            <contextTypes all="true"/>
+            <action id="com.cosmic.vpplugin.openContext" label="COSMIC AI Analyzer" menuPath="#">
+                <actionController class="com.cosmic.vpplugin.action.CosmicDiagramContextActionController"/>
+            </action>
+        </contextSensitiveActionSet>
+    </actionSets>
+</plugin>
