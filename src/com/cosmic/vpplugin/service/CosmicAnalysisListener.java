@@ -11,7 +11,23 @@ import com.cosmic.vpplugin.model.CosmicJsonModel.UseCase;
  */
 public interface CosmicAnalysisListener {
 
+    /** Una riga di log gia' con l'ora. */
     void onLog(String message);
+
+    /** v10.1.4 - Il pannello si aggancia: il log dell'ultima analisi, da mostrare al posto di quello che c'e'. */
+    default void onLogReplay(java.util.List<String> lines) {}
+
+    /** v10.1.4 - Un messaggio della chat o della validazione. */
+    default void onChat(ChatStore.Entry entry) {}
+
+    /** v10.1.4 - La conversazione salvata, da mostrare al posto di quella che c'e'. */
+    default void onChatReplay(java.util.List<ChatStore.Entry> entries) {}
+
+    /** v10.1.4 - true finche' una risposta dell'Assistente o della validazione e' in attesa. */
+    default void onChatBusy(boolean busy) {}
+
+    /** La validazione chiede il documento: al modello non sono associati i requisiti. */
+    default void onRequirementsMissing(String reason) {}
 
     /**
      * v4.0 - Chiamato PRIMA di {@link #onBusyStateChanged(boolean) onBusyStateChanged(true)} quando parte una

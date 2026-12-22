@@ -33,12 +33,28 @@ public final class LmStudioStructureClient implements StructureLlm {
 
     /** v10.0 - Con la chiave API della tab Impostazioni (null o vuota = nessuna intestazione), come il client della misura. */
     public LmStudioStructureClient(String endpoint, String model, String reasoning, int timeoutSeconds, String apiKey) {
+        this(endpoint, model, reasoning, timeoutSeconds, apiKey, null);
+    }
+
+    /** v10.1.4 - Con il proxy delle impostazioni (null = quello di Java, cioe' di sistema). */
+    public LmStudioStructureClient(String endpoint, String model, String reasoning, int timeoutSeconds, String apiKey,
+                                   java.net.ProxySelector proxy) {
         this.endpoint = endpoint;
         this.model = model;
         this.reasoning = reasoning;
         this.timeout = Duration.ofSeconds(timeoutSeconds);
         this.apiKey = apiKey == null || apiKey.trim().isEmpty() ? null : apiKey.trim();
-        this.http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(20)).version(HttpClient.Version.HTTP_1_1).build();
+        HttpClient.Builder b = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(20)).version(HttpClient.Version.HTTP_1_1);
+        if (proxy != null) b.proxy(proxy);
+        this.http = b.build();
+    }
+
+    /** v10.1.4 - Errore di trasporto o del server (rete, timeout, 408, 429, 5xx): la stessa richiesta si puo' ritentare. */
+    public static final class TransportException extends IOException {
+        private static final long serialVersionUID = 1L;
+        public TransportException(String message, Throwable cause) {
+            super(message, cause);
+        }
     }
 
     /** Default del componente: LM Studio locale, gpt-oss-20b, ragionamento "medium", 30 minuti per chiamata. */
@@ -67,11 +83,18 @@ public final class LmStudioStructureClient implements StructureLlm {
         if (apiKey != null) rb.header("Authorization", "Bearer " + apiKey);            // mai scritta nei log
         HttpRequest req = rb.build();
         long t0 = System.nanoTime();
-        HttpResponse<String> resp = http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        HttpResponse<String> resp;
+        try {
+            resp = http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            throw new TransportException(e.getClass().getSimpleName() + (e.getMessage() == null ? "" : ": " + e.getMessage()), e);
+        }
         double secs = (System.nanoTime() - t0) / 1e9;
         if (resp.statusCode() / 100 != 2) {
             String b = resp.body() == null ? "" : resp.body();
-            throw new IOException("HTTP " + resp.statusCode() + ": " + (b.length() > 500 ? b.substring(0, 500) : b));
+            String m = "HTTP " + resp.statusCode() + ": " + (b.length() > 500 ? b.substring(0, 500) : b);
+            if (resp.statusCode() >= 500 || resp.statusCode() == 408 || resp.statusCode() == 429) throw new TransportException(m, null);
+            throw new IOException(m);
         }
         return parseReply(resp.body(), secs);
     }

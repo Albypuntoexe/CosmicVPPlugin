@@ -343,6 +343,21 @@ public final class UseCaseDiagramGenerator {
     private IDiagramUIModel firstDiagram;
     private Structure drawnStructure;
     private boolean drawingCompleted;
+    /** v10.1.4 - false = "Genera i diagrammi: no" nelle impostazioni: solo il modello (use case, attori, relazioni). */
+    private boolean drawDiagrams = true;
+
+    public void setDrawDiagrams(boolean draw) {
+        drawDiagrams = draw;
+    }
+
+    /** Proprieta' e relazioni nel MODELLO, senza diagrammi: servono alla sincronizzazione anche quando non si disegna. */
+    private void updateModelOnly(Structure s, List<Plan> plans) {
+        settleOwnership(s);
+        Set<String> wanted = new HashSet<>();
+        ensureUseCaseRelations(s, wanted);
+        ensurePlannedAssociations(plans, wanted);
+        removeStaleRelations(wanted);
+    }
 
     /**
      * v8.2 (P-8.1.5) - Prima fase del disegno, sul modello costruito dal DOCUMENTO (tutti gli use case gia' registrati con
@@ -362,6 +377,10 @@ public final class UseCaseDiagramGenerator {
         }
         drawnStructure = DiagramPlanner.analyze(model);
         logExtendingFragments(drawnStructure);
+        if (!drawDiagrams) {
+            updateModelOnly(drawnStructure, DiagramPlanner.planAll(model));
+            return 0;
+        }
         settleOwnership(drawnStructure);
         List<Plan> plans = DiagramPlanner.planAll(model);
         Set<String> wanted = new HashSet<>();
@@ -524,6 +543,10 @@ public final class UseCaseDiagramGenerator {
     public void finish() {
         if (model == null || useCaseDtos.isEmpty()) {
             logSink.accept("Nessuno use case da disegnare.");
+            return;
+        }
+        if (!drawDiagrams) {
+            updateModelOnly(DiagramPlanner.analyze(model), DiagramPlanner.planAll(model));
             return;
         }
         if (pendingPlans.isEmpty()) {

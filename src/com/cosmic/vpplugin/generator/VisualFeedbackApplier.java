@@ -74,6 +74,13 @@ public final class VisualFeedbackApplier {
         } catch (RuntimeException ignored) { }
     }
 
+    /** v10.1.4 - "Etichette CFP sugli use case": con false il valore resta nel tagged value ma non si vede sulla forma. */
+    private static volatile boolean showCfpLabels = true;
+
+    public static void setShowCfpLabels(boolean show) {
+        showCfpLabels = show;
+    }
+
     /** Applica CFP + violazioni a TUTTI gli use case del modello (uso: ricalcoli globali). */
     public static void applyAll(CosmicJsonModel model, CosmicReport report) {
         Map<String, UseCaseReport> cfpById = new LinkedHashMap<>();
@@ -170,7 +177,7 @@ public final class VisualFeedbackApplier {
                     // nessun interruttore a livello di diagramma: quello acceso dalla v8.0 (salvato nel progetto) torna spento, il default di VP
                     com.vp.plugin.diagram.IDiagramUIModel d = view.getDiagramUIModel();
                     if (d != null && d.isShowTaggedValues()) d.setShowTaggedValues(false);
-                    boolean showCfp = view.isMasterView() && cfpId != null;
+                    boolean showCfp = showCfpLabels && view.isMasterView() && cfpId != null;
                     if (showCfp) {
                         java.util.List<String> hidden = new java.util.ArrayList<>(allIds);
                         hidden.remove(cfpId);

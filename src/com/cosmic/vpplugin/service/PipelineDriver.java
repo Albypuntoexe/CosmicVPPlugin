@@ -166,7 +166,9 @@ public final class PipelineDriver {
             }
         } catch (Throwable t) {
             r.aborted = true;
-            if (t instanceof CancelledSignal || s.isCancellation(t)) {
+            if (t instanceof StopRun) {
+                r.reason = t.getMessage();                 // v10.1.4: arresto voluto dal plugin, il messaggio dice gia' tutto
+            } else if (t instanceof CancelledSignal || s.isCancellation(t)) {
                 r.cancelled = true;
                 r.reason = "interrotta dall'utente";
             } else {
@@ -182,6 +184,15 @@ public final class PipelineDriver {
             for (int i = r.processed; i < total; i++) r.notReached.add(chunks.get(i).id);
         }
         return r;
+    }
+
+    /** v10.1.4 - Il plugin ferma il ciclo (es. il modello e' stato tolto da LM Studio): il messaggio e' il motivo. */
+    public static final class StopRun extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        public StopRun(String reason) {
+            super(reason, null, false, false);
+        }
     }
 
     /** Annullamento arrivato durante la misura (rilanciato senza eccezioni controllate). */
