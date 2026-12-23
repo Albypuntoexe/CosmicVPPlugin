@@ -176,6 +176,8 @@ public final class CosmicAiService {
     private volatile boolean runLoaded;
     /** Perche' ci si e' fermati, se il modello e' stato tolto da LM Studio; altrimenti null. */
     private volatile String modelGone;
+    /** Nella prova con LM Studio vero (2026-12-23) il modello risultava tolto entro mezzo secondo dall'errore. */
+    private static final long REFUSAL_RECHECK_MS = 1_500;
     /** Il client con il proxy delle impostazioni, ricreato solo se il proxy cambia. */
     private HttpClient proxyClient;
     private String proxyClientKey = "";
@@ -443,6 +445,13 @@ public final class CosmicAiService {
     // API pubblica: analisi
     // ======================================================================
 
+    /** Il testo del documento, senza le intestazioni e i pie' di pagina (P-10.1.61). */
+    private String readDocument(File file) throws IOException {
+        com.cosmic.vpplugin.document.RunningLines lines = com.cosmic.vpplugin.document.RunningLines.of(DocumentParserFactory.extractText(file));
+        if (lines.removed > 0) log(Msg.get("log.pageLines", lines.removed, lines.example));
+        return lines.text;
+    }
+
     public void analyzeDocument(File file) {
         if (file == null || !file.isFile()) {
             log(Msg.get("log.noFile"));
@@ -451,7 +460,7 @@ public final class CosmicAiService {
         if (!beginRun(false, "log.start", file.getName())) return;
         final String projectName = stripExtension(file.getName());
         submitRun(() -> {
-            String text = DocumentParserFactory.extractText(file);
+            String text = readDocument(file);
             TechLog.add("Testo estratto: " + text.length() + " caratteri.");
             // stesso documento dell'ultima misura: vale la versione gia' indicata; altrimenti si propone la data del documento
             RunRecord previous = history.isEmpty() ? new RunRecord() : history.get(history.size() - 1);
@@ -492,12 +501,14 @@ public final class CosmicAiService {
         String title = Msg.get(titleKey, now, document);
         if (!state.tryBegin(incremental, title)) return false;
         state.setRunSettings(settings);
+        MeasureConfig.set(MeasureConfig.forSetting(settings.get(CosmicSettings.MEASURE_MODE)));
         ensureExecutors();
         VisualFeedbackApplier.setShowCfpLabels(settings.is(CosmicSettings.CFP_LABELS));
         callLog.clear();
         TechLog.add("======== " + title);
         TechLog.add("Server " + settings.endpointUrl + ", modello " + settings.modelName + ", API key " + (settings.hasApiKey() ? "presente" : "assente")
                 + ", attesa massima " + settings.timeoutSec + " s, richieste contemporanee " + settings.get(CosmicSettings.PARALLEL)
+                + ", misura " + settings.get(CosmicSettings.MEASURE_MODE)
                 + ", proxy " + settings.get(CosmicSettings.PROXY_MODE));
         RunRecord previous = history.isEmpty() ? new RunRecord() : history.get(history.size() - 1);
         RunRecord r = new RunRecord();
@@ -505,6 +516,7 @@ public final class CosmicAiService {
         r.info.put(RunRecord.KIND, incremental ? "remeasure" : "analysis");
         r.info.put(RunRecord.VERSION, PLUGIN_VERSION);
         r.info.put(RunRecord.MODEL, settings.modelName);
+        r.info.put(RunRecord.MEASURE_MODE, settings.get(CosmicSettings.MEASURE_MODE));
         r.info.put(RunRecord.DOCUMENT, document != null ? document : previous.get(RunRecord.DOCUMENT));
         r.info.put(RunRecord.SOFTWARE_VERSION, previous.get(RunRecord.SOFTWARE_VERSION));
         if (incremental) r.info.put(RunRecord.DOCUMENT_HASH, previous.get(RunRecord.DOCUMENT_HASH));
@@ -687,13 +699,17 @@ public final class CosmicAiService {
                     return reply;
                 } catch (LmStudioStructureClient.TransportException e) {
                     healthGate();
-                    if (!retryStructure(e, tag, attempt, RetryPolicy.attempts(e.status))) throw e;
+                    if (!retryStructure(e, tag, attempt, RetryPolicy.attempts(e.status))) {
+                        recheckAfterRefusal();
+                        throw e;
+                    }
                     long wait = RetryPolicy.waitAfter(e.status, e.retryAfter, attempt);
                     llmLog(retryMessage(e.status, e, wait));
                     sleepUnlessCancelled(wait);
                     healthGate();
                 } catch (IOException e) {
                     healthGate();
+                    recheckAfterRefusal();
                     throw e;
                 }
             }
@@ -904,11 +920,11 @@ public final class CosmicAiService {
         return t.isEmpty() ? original : t;
     }
 
-    public static final String PLUGIN_VERSION = "10.1.5";
+    public static final String PLUGIN_VERSION = "10.1.6";
     /** Le novita' di questa versione, per chi usa il plugin: compaiono in Impostazioni, "Informazioni". */
-    public static final String BUILD_FEATURES = "Pulsante nella scheda Plugin e nel menu del tasto destro. Funziona con LM Studio, con altri "
-            + "server locali e con i servizi a consumo compatibili con l'API OpenAI, e non carica né cambia mai i modelli del tuo server. "
-            + "Il report dice da solo come è stata fatta la misura. Log e impostazioni più semplici.";
+    public static final String BUILD_FEATURES = "La misura riconosce le frasi che descrivono più movimenti e distingue ciò che si chiede a un altro "
+            + "sistema da ciò che l'altro sistema risponde. Si può scegliere fra misura accurata e misura veloce. Lo scopo della misura non si chiede più: "
+            + "lo scrive il report. La lettura del documento segnala più casi dubbi e perde meno relazioni.";
 
     /** v6.2 - "Spazi" esotici che l'LLM copia dal .docx: NBSP, U+202F (stretto), spazi larghi, ideografico. */
     private static final java.util.regex.Pattern EXOTIC_SPACES = java.util.regex.Pattern.compile(
@@ -1246,7 +1262,7 @@ public final class CosmicAiService {
         final ProjectIdentity from = currentIdentity();
         auxExecutor.submit(() -> {
             try {
-                String text = DocumentParserFactory.extractText(file);
+                String text = readDocument(file);
                 checkHealth(uiListener());
                 StructureResult read = readStructure(text, uiListener(), null);
                 if (read.chunking.chunks.isEmpty()) throw new IOException(Msg.get("log.noUseCases"));
@@ -1385,7 +1401,13 @@ public final class CosmicAiService {
             if (uc == null) continue;
             String name = "[" + c.id + "] " + c.name;
             int measured = 0;
-            for (FunctionalProcess fp : uc.functionalProcesses) measured += fp.subProcesses.size();
+            for (FunctionalProcess fp : uc.functionalProcesses) {
+                String last = null;                                // le frasi, non i movimenti: una frase composta ne ha piu' d'uno
+                for (SubProcess sp : fp.subProcesses) {
+                    if (!java.util.Objects.equals(last, sp.description)) measured++;
+                    last = sp.description;
+                }
+            }
             if (uc.outOfScope) {
                 outside.add(name);
             } else if (!uc.isMeasurable()) {
@@ -2762,7 +2784,11 @@ public final class CosmicAiService {
                 uc.exceptions.clear();
                 for (FunctionalProcess fp : uc.functionalProcesses) {          // v6.4: tutti gli FP, non solo il primo
                     // v7.0: le frasi sostituite da un frammento o ereditate da un padre non sono testo di QUESTO use case
-                    for (SubProcess sp : fp.subProcesses) if (sp.inlinedFrom == null) uc.mainScenario.add(sp.description);
+                    String last = null;                                        // una frase con piu' movimenti e' una frase sola del testo
+                    for (SubProcess sp : fp.subProcesses) {
+                        if (sp.inlinedFrom == null && !java.util.Objects.equals(last, sp.description)) uc.mainScenario.add(sp.description);
+                        last = sp.description;
+                    }
                 }
                 uc.inlinedFragmentIds.clear();
                 if (measured.expanded != null) uc.inlinedFragmentIds.addAll(measured.expanded.inlinedFragmentIds);
@@ -2922,7 +2948,10 @@ public final class CosmicAiService {
                 throw e;
             } catch (LlmHttpException e) {
                 healthGate();
-                if (!RetryPolicy.temporary(e.status, e.body)) throw new IOException(e.getMessage() + RetryPolicy.hint(e.status, e.body), e);
+                if (!RetryPolicy.temporary(e.status, e.body)) {
+                    recheckAfterRefusal();
+                    throw new IOException(e.getMessage() + RetryPolicy.hint(e.status, e.body), e);
+                }
                 failure = e;
                 status = e.status;
                 retryAfter = e.retryAfter;
@@ -3030,7 +3059,7 @@ public final class CosmicAiService {
                                                   ServerDialect dialect) {
         boolean temperature = dialect.accepts(ServerDialect.Field.TEMPERATURE);
         StringBuilder sb = new StringBuilder();
-        if (measure == null || MeasureConfig.DEFAULT.tag().equals(measure.tag()) && (jsonSchema == null || !measure.jsonSchema)) {
+        if (measure == null) {
             sb.append("{\"model\":\"").append(escapeJson(model)).append(temperature ? "\",\"temperature\":0" : "\"")
               .append(",\"stream\":false,\"messages\":[");
         } else {
@@ -3038,7 +3067,7 @@ public final class CosmicAiService {
             sb.append("{\"model\":\"").append(escapeJson(model)).append('"');
             if (temperature) sb.append(",\"temperature\":").append(measure.temperature);
             if (measure.topP != null) sb.append(",\"top_p\":").append(measure.topP);
-            if (measure.reasoningEffort != null) sb.append(",\"reasoning_effort\":\"").append(escapeJson(measure.reasoningEffort)).append('"');
+            if (measure.reasoningEffort != null && dialect.accepts(ServerDialect.Field.REASONING)) sb.append(",\"reasoning_effort\":\"").append(escapeJson(measure.reasoningEffort)).append('"');
             if (measure.jsonSchema && jsonSchema != null) {
                 sb.append(",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"out\",\"strict\":true,\"schema\":")
                   .append(jsonSchema).append("}}");
@@ -3164,6 +3193,13 @@ public final class CosmicAiService {
         if (why == null) return;
         modelGone = why;
         throw new PipelineDriver.StopRun(why);
+    }
+
+    /** LM Studio interrompe la richiesta prima di segnare il modello come tolto: dopo un errore senza attesa si ricontrolla (P-10.1.55). */
+    private void recheckAfterRefusal() throws InterruptedException {
+        if (!runLoaded) return;
+        Thread.sleep(REFUSAL_RECHECK_MS);
+        healthGate();
     }
 
     /** L'attesa fra due tentativi della struttura, che gira su thread di un pool: "Interrompi" la chiude subito. */

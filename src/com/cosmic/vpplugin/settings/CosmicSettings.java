@@ -43,6 +43,8 @@ public final class CosmicSettings {
     public static final String API_KEY = "apiKey";
     public static final String TIMEOUT = "timeoutSec";
     public static final String PARALLEL = "llm.parallel";
+    /** "accurate" (una richiesta per frase) o "fast" (una per processo funzionale). */
+    public static final String MEASURE_MODE = "measure.mode";
     public static final String PROXY_MODE = "proxy.mode";
     public static final String PROXY_HOST = "proxy.host";
     public static final String PROXY_PORT = "proxy.port";
@@ -62,7 +64,8 @@ public final class CosmicSettings {
         d.put(MODEL, DEFAULT_MODEL);
         d.put(API_KEY, "");
         d.put(TIMEOUT, String.valueOf(DEFAULT_TIMEOUT_SEC));
-        d.put(PARALLEL, "3");
+        d.put(PARALLEL, "1");      // P-10.1.27: con piu' richieste insieme il server da' risposte diverse a ogni lettura
+        d.put(MEASURE_MODE, "accurate");
         d.put(PROXY_MODE, "system");
         d.put(PROXY_HOST, "");
         d.put(PROXY_PORT, "8080");
@@ -220,6 +223,8 @@ public final class CosmicSettings {
                 return range("set.parallel", t, 1, 8);
             case PROXY_PORT:
                 return range("set.proxyPort", t, 1, 65535);
+            case MEASURE_MODE:
+                return choice(key, t, "accurate", "fast");
             case PROXY_MODE:
                 return choice(key, t, "system", "none", "manual");
             default:

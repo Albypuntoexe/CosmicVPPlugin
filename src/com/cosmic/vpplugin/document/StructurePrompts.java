@@ -188,6 +188,10 @@ public final class StructurePrompts {
                     + "once in the catalogue, choose the use case by the name that the step writes with that identifier. Empty list if the step "
                     + "refers to no use case of the catalogue.");
 
+    /** P-10.1.66: come {@link #P2INC}, per una riga che scrive l'id di un altro use case ma non comincia con "Include": puo' essere solo un rimando. */
+    public static final String P2CALL = P2INC + " The step may also only mention the other use case, for example to say where the flow resumes or what "
+            + "happened before: in that case it includes nothing, return an empty list.";
+
     public static final String S2INC = "{\"type\":\"object\",\"properties\":{\"includes\":{\"type\":\"array\",\"items\":{\"type\":\"object\","
             + "\"properties\":{\"target_id\":{\"type\":\"string\"},\"target_name\":{\"type\":\"string\"},\"evidence\":{\"type\":\"string\"}},"
             + "\"required\":[\"target_id\",\"target_name\",\"evidence\"]}}},\"required\":[\"includes\"]}";

@@ -71,6 +71,7 @@ final class SettingsPanel {
         column.setLayout(new BoxLayout(column, BoxLayout.Y_AXIS));
         column.setBorder(BorderFactory.createEmptyBorder(8, 8, 8, 8));
         column.add(connectionGroup());
+        column.add(measureGroup());
         column.add(diagramsGroup());
         column.add(reportGroup());
         column.add(dataGroup());
@@ -107,6 +108,13 @@ final class SettingsPanel {
         modelBox.setEditable(true);
         g.field("set.model", CosmicSettings.MODEL, modelBox, button("set.test", "set.test.tip", this::testConnection));
         g.wide(connectionStatus);
+        return g.panel;
+    }
+
+    private JPanel measureGroup() {
+        Group g = new Group("set.group.measure");
+        g.field("set.measureMode", CosmicSettings.MEASURE_MODE,
+                new Choice(new String[]{"accurate", "fast"}, new String[]{"set.measureMode.accurate", "set.measureMode.fast"}), null);
         return g.panel;
     }
 

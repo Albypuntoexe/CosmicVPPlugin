@@ -177,6 +177,7 @@ public final class ReportWorkbook {
         s.row(Msg.get("report.date"), run.get(RunRecord.DATE));
         s.row(Msg.get("report.tool"), Msg.get("report.tool.value", run.get(RunRecord.VERSION), run.get(RunRecord.MODEL)
                 + (run.get(RunRecord.QUANTIZATION).isEmpty() ? "" : " (" + run.get(RunRecord.QUANTIZATION) + ")")));
+        if (!run.get(RunRecord.MEASURE_MODE).isEmpty()) s.row(Msg.get("report.mode"), Msg.get("report.mode." + run.get(RunRecord.MEASURE_MODE)));
         s.row(Msg.get("report.effort"), Msg.get("report.effort.value", run.get(RunRecord.DURATION), run.get(RunRecord.CALLS),
                 run.get(RunRecord.TOKENS_IN), run.get(RunRecord.TOKENS_OUT)));
         optional(s, "report.interrupted", run.get(RunRecord.INTERRUPTED));

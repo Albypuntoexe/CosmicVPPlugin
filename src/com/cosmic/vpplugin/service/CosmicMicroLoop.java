@@ -159,6 +159,8 @@ public final class CosmicMicroLoop {
 
     /** v8.0 (P-7.5.6) - Celle "attore" note (attori dichiarati dello use case): servono a separarle dal testo del passo. */
     private final java.util.Set<String> knownActorCells = new java.util.LinkedHashSet<>();
+    /** I componenti esterni a cui questo processo chiede qualcosa (P-10.1.68): le loro risposte sono Entry. */
+    private final java.util.Set<String> requestedComponents = new java.util.LinkedHashSet<>();
 
     public CosmicMicroLoop(LlmCall llm, Observer observer) {
         this.llm = llm;
@@ -233,6 +235,13 @@ public final class CosmicMicroLoop {
         // (run v7.5, UC-GES-03.4: "Include UC-GES-03.4.1 (Insertion of the new customer details ...)" -> "The system inserts the new customer
         // details ..."), si ripristinano dal testo originale, cosi' non vengono misurate due volte e il punto di include non si perde
         sentences = restoreIncludeRows(sentences, original, result.notes);
+        sentences = restoreLostText(sentences, original, result.notes);
+
+        requestedComponents.clear();
+        for (Sentence s : sentences) {
+            String c = StepAnalyzer.requestedComponent(s.text);
+            if (c != null) requestedComponents.add(c);
+        }
 
         final int total = sentences.size();
         result.sentences = total;
@@ -260,7 +269,7 @@ public final class CosmicMicroLoop {
                 // v8.0 - riga di include: nessuna chiamata LLM e nessun data movement PROPRIO. Lo use case incluso e' misurato una sola volta
                 // e i suoi movimenti vengono inseriti dopo questa riga ({@link IncludedMovements}).
                 SubProcess inc = new SubProcess();
-                inc.step = s.index;
+                inc.step = result.functionalProcess.subProcesses.size() + 1;
                 inc.description = s.text;
                 result.functionalProcess.subProcesses.add(inc);
                 result.labels.add(s.label);
@@ -299,19 +308,13 @@ public final class CosmicMicroLoop {
                 movement = enforceRules(s, hint, movement, user, total, result);
             }
 
-            SubProcess sp = new SubProcess();
-            sp.step = s.index;
-            sp.description = s.text;
             if (movement != null) {
                 consecutiveTransportFailures = 0;
-                sp.dataMovementType = movement.type;
-                sp.dataGroup = movement.dataGroup;
-                sp.objectOfInterest = movement.objectOfInterest;
-                sp.functionalUser = movement.functionalUser;
-                if (sp.functionalUser == null && "E".equals(movement.type)) {
-                    sp.functionalUser = firstActor(s.actorHint);     // l'Entry arriva dall'attore della riga
-                }
+                for (Movement m : movementsOf(s, hint, movement, total, result)) addMeasured(s, hint, m, hints, result);
             } else {
+                SubProcess sp = new SubProcess();
+                sp.step = result.functionalProcess.subProcesses.size() + 1;
+                sp.description = s.text;
                 sp.unmeasured = true;
                 result.failed.add(s.index + ". " + s.text);
                 observer.onLog("Frase " + s.index + "/" + total + " NON misurata (registrata senza data movement): " + abbreviate(s.text, 90));
@@ -323,16 +326,70 @@ public final class CosmicMicroLoop {
                 } else {
                     consecutiveTransportFailures = 0;     // l'LLM risponde, solo non nel formato atteso
                 }
+                result.functionalProcess.subProcesses.add(sp);
+                result.labels.add(s.label);
+                hints.add(hint);
             }
-            result.functionalProcess.subProcesses.add(sp);
-            result.labels.add(s.label);
-            hints.add(hint);
         }
 
         result.functionalProcess.triggeringEvent = triggeringEventOf(sentences.get(0));
         sanitizeDomainNames(result, hints, sentences, objectCatalog);
         if (IMPLICIT_READ_FOR_PRINT_OR_CALC) addImplicitReads(result, sentences);
         return result;
+    }
+
+    /** Aggiunge al processo un movimento della frase (o la frase senza movimento). */
+    private static void addMeasured(Sentence s, Hint hint, Movement m, List<Hint> hints, Result result) {
+        SubProcess sp = new SubProcess();
+        sp.step = result.functionalProcess.subProcesses.size() + 1;
+        sp.description = s.text;
+        sp.dataMovementType = m.type;
+        sp.dataGroup = m.dataGroup;
+        sp.objectOfInterest = m.objectOfInterest;
+        sp.functionalUser = m.functionalUser;
+        if (sp.functionalUser == null && "E".equals(m.type)) sp.functionalUser = firstActor(s.actorHint);     // l'Entry arriva dall'attore della riga
+        result.functionalProcess.subProcesses.add(sp);
+        result.labels.add(s.label);
+        hints.add(hint);
+    }
+
+    /**
+     * I movimenti di una frase misurata: di solito quello trovato. Se la frase elenca piu' cose o contiene piu' azioni, una seconda domanda
+     * chiede quali ({@link CompoundSentence}, SPECIFICA C6). Con meno di due parti valide, o senza risposta, resta quello trovato.
+     */
+    private List<Movement> movementsOf(Sentence s, Hint hint, Movement first, int total, Result result) throws InterruptedException {
+        List<Movement> one = Collections.singletonList(first);
+        if (first.type == null) return one;
+        boolean message = CosmicMicroLoop.isMessageName(first);
+        if (!CompoundSentence.isCandidate(s.text, message)) return one;
+        boolean software = CompoundSentence.softwareActs(s.actorHint, s.text, knownActorCells, first.type);
+        observer.checkCancelled();
+        List<Movement> parts = new ArrayList<>();
+        try {
+            String raw = llm.call(CosmicPrompts.SYSTEM_COMPOUND, CosmicPrompts.userCompound(s.text, software));
+            for (Movement p : CompoundSentence.parts(raw, s.text, software, first.type, objectCatalog)) {
+                String user = p.functionalUser != null ? p.functionalUser : p.type.equals(first.type) ? first.functionalUser : null;
+                Movement named = new Movement(user, p.type, p.dataGroup, p.objectOfInterest);
+                Movement m = enforceRules(s, hint, named, null, total, result, false);
+                if (m.type != null) parts.add(m);
+            }
+        } catch (IOException e) {
+            observer.onLog("Frase " + s.index + "/" + total + ": domanda sulla frase composta non riuscita (" + e.getMessage() + "), tengo la prima misura.");
+        }
+        if (parts.size() < 2) return one;
+        StringBuilder list = new StringBuilder();
+        for (Movement m : parts) list.append(list.length() == 0 ? "" : ", ").append(m.type).append(' ').append(m.dataGroup);
+        result.notes.add("Frase con piu' movimenti (" + abbreviate(s.text, 60) + "): " + list + ".");
+        observer.onLog("Frase " + s.index + "/" + total + ": " + parts.size() + " movimenti (" + list + ").");
+        return parts;
+    }
+
+    private static boolean isMessageName(Movement m) {
+        SubProcess sp = new SubProcess();
+        sp.dataMovementType = m.type;
+        sp.dataGroup = m.dataGroup;
+        sp.objectOfInterest = m.objectOfInterest;
+        return isMessageMovement(sp);
     }
 
     // ======================================================================
@@ -462,10 +519,13 @@ public final class CosmicMicroLoop {
             if (hint.system == SystemKind.BLANK_FORM && !"E".equals(m.type)) why = "mostra una form vuota (nessun dato dall'archivio)";
             else if (hint.system == SystemKind.ASKS_CONFIRMATION) why = "e' solo una richiesta di conferma";
             else if (hint.system == SystemKind.FORMAT_VALIDATION && !"E".equals(m.type)) why = "verifica solo il formato di dati gia' inseriti";
-            else if (hint.user != null && hint.user.forbidsEntry() && "E".equals(m.type)) {
+            else if (hint.user != null && hint.user.forbidsEntry()
+                    && ("E".equals(m.type) || hint.user == StepAnalyzer.UserStep.CONTROL && StepAnalyzer.isOnlyControl(s.text))) {
                 why = hint.user == StepAnalyzer.UserStep.CLICK_OPENS
                         ? "il click apre soltanto una schermata/form (nessun dato identificativo)"
                         : "e' un passo di controllo (conferma, chiusura, annullamento, pulsante dopo l'inserimento dei dati)";
+            } else if (hint.user == null && StepAnalyzer.isOnlyControl(s.text) && StepAnalyzer.hasActorSubject(s.text, knownActorCells)) {
+                why = "e' un passo di controllo dell'utente, anche se la colonna dell'attore dice '" + s.actorHint + "'";
             } else if (("E".equals(m.type) || "X".equals(m.type)) && !StepAnalyzer.isSystemStep(s.actorHint, s.text)
                     && (StepAnalyzer.isControlButton(s.text) || isControlLabel(m.dataGroup) || isControlLabel(m.objectOfInterest))) {
                 // v7.3 - "clicks the 'Continue'/'Cancel' button": il data group proposto e' il nome del pulsante, non un dato del dominio
@@ -477,6 +537,14 @@ public final class CosmicMicroLoop {
                 observer.onLog("Frase " + s.index + "/" + total + ": " + m.type + " scartato, " + why + ".");
                 return noMovement();
             }
+            // la richiesta a un componente esterno e' una Exit verso quel componente (P-10.1.68, SPECIFICA C6)
+            String component = StepAnalyzer.opensWithRequest(s.text) ? StepAnalyzer.requestedComponent(s.text) : null;
+            if (component != null && ("E".equals(m.type) || "X".equals(m.type))) {
+                if ("E".equals(m.type)) observer.onLog("Frase " + s.index + "/" + total + ": richiesta a " + component + ", da Entry a Exit.");
+                return new Movement(component, "X", m.dataGroup, m.objectOfInterest);
+            }
+            String replying = StepAnalyzer.replyingComponent(s.text, requestedComponents);
+            if (replying != null) return new Movement(replying, "E", m.dataGroup, m.objectOfInterest);
             return m;
         }
 
@@ -608,13 +676,12 @@ public final class CosmicMicroLoop {
             }
         }
 
-        int step = 0;
         for (int i = 0; i < total; i++) {
             Sentence s = sentences.get(i);
             Hint h = sentenceHints.get(i);
             if (s.isInclude()) {
                 SubProcess inc = new SubProcess();
-                inc.step = ++step;
+                inc.step = result.functionalProcess.subProcesses.size() + 1;
                 inc.description = s.text;
                 result.functionalProcess.subProcesses.add(inc);
                 result.labels.add(s.label);
@@ -624,7 +691,7 @@ public final class CosmicMicroLoop {
             List<Movement> ms = answers.get(s.index);
             if (ms == null || ms.isEmpty()) {
                 SubProcess sp = new SubProcess();
-                sp.step = ++step;
+                sp.step = result.functionalProcess.subProcesses.size() + 1;
                 sp.description = s.text;
                 sp.unmeasured = true;
                 result.failed.add(s.index + ". " + s.text);
@@ -635,18 +702,9 @@ public final class CosmicMicroLoop {
                 continue;
             }
             for (Movement raw : ms) {
-                Movement m = enforceRules(s, h, raw, user, total, result, false);
-                SubProcess sp = new SubProcess();
-                sp.step = ++step;
-                sp.description = s.text;
-                sp.dataMovementType = m.type;
-                sp.dataGroup = m.dataGroup;
-                sp.objectOfInterest = m.objectOfInterest;
-                sp.functionalUser = m.functionalUser;
-                if (sp.functionalUser == null && "E".equals(m.type)) sp.functionalUser = firstActor(s.actorHint);
-                result.functionalProcess.subProcesses.add(sp);
-                result.labels.add(s.label);
-                hints.add(h);
+                Movement first = enforceRules(s, h, raw, user, total, result, false);
+                List<Movement> found = cosmet ? Collections.singletonList(first) : movementsOf(s, h, first, total, result);
+                for (Movement m : found) addMeasured(s, h, m, hints, result);
             }
         }
     }
@@ -1442,6 +1500,52 @@ public final class CosmicMicroLoop {
     }
 
     /** true se almeno una parola significativa delle frasi dello Split compare nelle righe originali (P-10.1.11). */
+    /**
+     * Lo Split divide le frasi, non le accorcia (P-10.1.69). Se da una riga del documento esce una frase sola e le mancano parole della riga
+     * ("searches for foods and the associated categories" -> "searches for foods"), vale il testo del documento. Nel dubbio non si tocca nulla:
+     * righe con piu' periodi, frasi che possono venire anche da un'altra riga, parole che si ritrovano nella frase accanto (riga divisa).
+     */
+    static List<Sentence> restoreLostText(List<Sentence> split, List<Sentence> original, List<String> notes) {
+        if (split == original) return split;
+        List<Sentence> out = new ArrayList<>(split);
+        for (Sentence row : original) {
+            if (row.isInclude() || row.text.trim().matches("(?s).*[.;]\\s+\\S.*")) continue;
+            java.util.Set<String> all = new java.util.HashSet<>(words(row.text));
+            int only = -1, derived = 0;
+            for (int i = 0; i < out.size(); i++) {
+                if (out.get(i).isInclude()) continue;
+                java.util.Set<String> mine = new java.util.HashSet<>(words(out.get(i).text));
+                java.util.Set<String> shared = new java.util.HashSet<>(mine);
+                shared.retainAll(all);
+                if (mine.size() < 2 || shared.size() < DERIVED_FROM_ROW * mine.size()) continue;
+                derived++;
+                only = i;
+            }
+            if (derived != 1) continue;
+            double d = dice(words(row.text), words(out.get(only).text));
+            boolean elsewhere = false;
+            for (Sentence other : original) elsewhere |= other != row && dice(words(other.text), words(out.get(only).text)) >= d;
+            if (elsewhere) continue;
+            all.removeAll(words(out.get(only).text));
+            java.util.Set<String> gone = new java.util.HashSet<>(all);
+            gone.removeAll(NO_CONTENT);
+            if (only > 0) gone.removeAll(words(out.get(only - 1).text));
+            if (only + 1 < out.size()) gone.removeAll(words(out.get(only + 1).text));
+            if (gone.isEmpty()) continue;
+            Sentence s = out.get(only);
+            out.set(only, new Sentence(s.index, row.text, s.actorHint, s.section, s.label));
+            notes.add("Lo Split aveva tolto parole a una frase (" + String.join(", ", new java.util.TreeSet<>(all)) + "): uso la riga del documento, \""
+                    + abbreviate(row.text, 100) + "\".");
+        }
+        return out;
+    }
+
+    /** Quota delle parole di una frase dello Split che devono stare nella riga da cui la si fa derivare. */
+    private static final double DERIVED_FROM_ROW = 0.8;
+    /** Parole che lo Split puo' togliere senza perdere nessun dato. */
+    private static final java.util.Set<String> NO_CONTENT = new java.util.HashSet<>(java.util.Arrays.asList(
+            "each", "every", "all", "any", "then", "also", "finally", "having", "following"));
+
     private static boolean sharesWords(List<Sentence> split, List<Sentence> original) {
         java.util.Set<String> o = new java.util.HashSet<>();
         for (Sentence s : original) o.addAll(words(s.text));

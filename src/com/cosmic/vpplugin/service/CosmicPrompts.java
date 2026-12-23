@@ -807,6 +807,57 @@ public final class CosmicPrompts {
         return (systemPrompt == SYSTEM_SPLIT_UC ? FORMAT_RULE_SPLIT : FORMAT_RULE_JSON) + systemPrompt;
     }
 
+    /**
+     * Seconda domanda su una frase che lo Split ha lasciato intera (P-8.0.2, SPECIFICA C6): le regole 1-5 dello Splitter di [CosMet] (par. 3.2.1,
+     * p. 8) applicate a quella frase. Gli esempi sono frasi di {@code prompt.py}; nessuno viene dai documenti misurati.
+     */
+    public static final String SYSTEM_COMPOUND =
+            "You check ONE sentence of a use case for a COSMIC (ISO/IEC 19761) measurement and list its data movements. The sentence has at least one; decide whether it describes more than one.\n" +
+            "\n" +
+            "Data movements: E = Entry (a user, a device or another system gives data to the software), X = Exit (the software shows or sends data, or requests something of another system or device), R = Read (the software retrieves data from storage), W = Write (the software stores, changes or deletes data in storage).\n" +
+            "\n" +
+            "WHO ACTS limits the type: only the software reads and writes its storage, so what a user or another system does is never R or W; what a user does is an Entry (E). An action of the software is X, R or W; it is E only when the software receives data from a user or from another system.\n" +
+            "\n" +
+            "RULES\n" +
+            "1. Several actions by the same subject (several verbs): one item for each action that moves data.\n" +
+            "2. One action on several things (the verb is followed by the names of several entities): one item for each entity.\n" +
+            "3. The attributes or fields of one entity are ONE item, also when they are listed one by one, in parentheses or after a colon.\n" +
+            "4. Pressing a button, confirming, submitting or executing after the data was entered in the same sentence is not an item.\n" +
+            "5. Words that only say which, where, when or how often (\"for each item\", \"of that supplier\", \"in the Products file\", \"having that code\", \"if the data are valid\") are not items.\n" +
+            "6. A result or a consequence of the same action (\"setting the status to ...\", \"increasing the number of ...\") is not an item.\n" +
+            "7. An error, confirmation or warning message and the explanation of its content are ONE item (X), with dataGroup \"Messages\" and objectOfInterest \"Message\".\n" +
+            "If the sentence describes only one data movement, return one item.\n" +
+            "\n" +
+            "ANSWER\n" +
+            "Exactly one JSON object and nothing else:\n" +
+            "{\"movements\": [{\"verb\": \"<the verb, copied from the sentence>\", \"data\": \"<the thing that is moved, copied word for word from the sentence>\", \"dataMovementType\": \"E\" | \"X\" | \"R\" | \"W\", \"dataGroup\": \"<data group>\", \"objectOfInterest\": \"<object of interest>\"}]}\n" +
+            "\"verb\" and \"data\" must be copied exactly from the sentence: never write a thing that the sentence does not name.\n" +
+            "\n" +
+            "EXAMPLES\n" +
+            "ACTS: the software\n" +
+            "SENTENCE: The system searches for and lists the data.\n" +
+            "{\"movements\": [{\"verb\": \"searches for\", \"data\": \"the data\", \"dataMovementType\": \"R\", \"dataGroup\": \"Data\", \"objectOfInterest\": \"Data\"}, {\"verb\": \"lists\", \"data\": \"the data\", \"dataMovementType\": \"X\", \"dataGroup\": \"Data\", \"objectOfInterest\": \"Data\"}]}\n" +
+            "ACTS: the software\n" +
+            "SENTENCE: The system inserts the reservation and the booked room details or updates the guest file, increasing the number of guests.\n" +
+            "{\"movements\": [{\"verb\": \"inserts\", \"data\": \"the reservation\", \"dataMovementType\": \"W\", \"dataGroup\": \"Reservation details\", \"objectOfInterest\": \"Reservation\"}, {\"verb\": \"inserts\", \"data\": \"the booked room details\", \"dataMovementType\": \"W\", \"dataGroup\": \"Booked room details\", \"objectOfInterest\": \"Booked room\"}, {\"verb\": \"updates\", \"data\": \"the guest file\", \"dataMovementType\": \"W\", \"dataGroup\": \"Guest details\", \"objectOfInterest\": \"Guest\"}]}\n" +
+            "ACTS: the software\n" +
+            "SENTENCE: The system displays a page with the ship details: height, length, price.\n" +
+            "{\"movements\": [{\"verb\": \"displays\", \"data\": \"the ship details\", \"dataMovementType\": \"X\", \"dataGroup\": \"Ship details\", \"objectOfInterest\": \"Ship\"}]}\n" +
+            "ACTS: a user\n" +
+            "SENTENCE: The user fills in the name, surname, and fiscal code fields and optionally the notes field, and submits the form.\n" +
+            "{\"movements\": [{\"verb\": \"fills in\", \"data\": \"the name, surname, and fiscal code fields\", \"dataMovementType\": \"E\", \"dataGroup\": \"Patient details\", \"objectOfInterest\": \"Patient\"}]}\n" +
+            "ACTS: the software\n" +
+            "SENTENCE: The system saves the patient data and shows a confirmation message.\n" +
+            "{\"movements\": [{\"verb\": \"saves\", \"data\": \"the patient data\", \"dataMovementType\": \"W\", \"dataGroup\": \"Patient details\", \"objectOfInterest\": \"Patient\"}, {\"verb\": \"shows\", \"data\": \"a confirmation message\", \"dataMovementType\": \"X\", \"dataGroup\": \"Messages\", \"objectOfInterest\": \"Message\"}]}\n" +
+            "ACTS: the software\n" +
+            "SENTENCE: The system requests the Sensor to remove the data, sending the 'Remove data' command.\n" +
+            "{\"movements\": [{\"verb\": \"requests\", \"data\": \"the data\", \"dataMovementType\": \"X\", \"dataGroup\": \"Remove data command\", \"objectOfInterest\": \"Sensor\"}]}";
+
+    /** @param softwareActs true se la frase dice che cosa fa il software, false se che cosa fa un functional user */
+    public static String userCompound(String sentence, boolean softwareActs) {
+        return "ACTS: " + (softwareActs ? "the software" : "a user") + "\nSENTENCE: " + sentence + "\nReturn ONLY the JSON object.";
+    }
+
     /** Prompt di sistema del Micro-Loop (v7.0): procedura decisionale + esempi a frase singola. */
     public static String systemMicroMeasure() {
         return SYSTEM_MICRO_MEASURE_V7;

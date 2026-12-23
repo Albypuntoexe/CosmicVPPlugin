@@ -44,8 +44,8 @@ public final class LlmStructureReader {
 
     /** Parametri del componente (default dalla pre-analisi). */
     public static final class Options {
-        /** Chiamate del passo 2 insieme (due richieste grandi insieme hanno dato HTTP 400; le piccole reggono fino a 3). */
-        public int parallel = 3;
+        /** Chiamate del passo 2 insieme. Una alla volta la lettura delle righe si ripete identica, con 3 no (P-10.1.27); oltre 3 il server ha dato HTTP 400. */
+        public int parallel = 1;
         /** Passo 1: con 32000 il ragionamento esauriva i token su Albergate (2 run su 3, batteria del 2026-12-16); 44000 + ~20000 di prompt
          *  stanno nel contesto di 65536 con cui il modello e' caricato. */
         public int pass1MaxTokens = 44000;
@@ -135,6 +135,7 @@ public final class LlmStructureReader {
         Heading own;
         List<Heading> groups = new ArrayList<>();
         String writtenId;                 // id come scritto (sottostringa del documento)
+        boolean idUnwritten;              // l'id dell'LLM non e' nel testo dello use case
         String name;
         String uniqueId;
         // passo 2: relazioni (2a) e righe dello scenario (2b)
@@ -200,7 +201,10 @@ public final class LlmStructureReader {
 
         // --- ancore, use case non elencati (passo 0.3 della fase 2), taglio ---
         List<Uc> anchored = anchorAll(anchor, ucs);
+        dropSections(anchor, anchored);
+        dropDoubles(anchor, anchored);
         recoverUnlisted(anchor, anchored, ucs.size());
+        recoverSkipped(anchor, anchored);
         splitHeadings(anchor, anchored);
         segment(anchor, anchored);
         String catalogue = catalogue(anchored);
@@ -324,7 +328,7 @@ public final class LlmStructureReader {
                 continue;
             }
             u.anchor = m;
-            used.add(m.start);
+            used.add(a.lineStart(m.start));
             cursor = m.start + 1;
         }
         List<Uc> anchored = new ArrayList<>();
@@ -377,12 +381,14 @@ public final class LlmStructureReader {
         if (outline.isEmpty()) return;
         Set<Integer> ownLevels = new HashSet<>(), known = new HashSet<>(), used = new HashSet<>();
         for (Uc u : anchored) {
-            used.add(u.anchor.start);
+            used.add(a.lineStart(u.anchor.start));
             if (u.own != null) {
                 known.add(u.own.start);
                 for (int[] e : outline) if (e[0] == u.own.start) ownLevels.add(e[1]);
             }
             for (Heading g : u.groups) known.add(g.start);
+            // il titolo su cui lo use case e' ancorato e' suo, comunque lo si sia ritrovato: riletto, lo use case entrerebbe due volte (P-10.1.57)
+            for (int[] e : outline) if (a.lineStart(e[0]) == a.lineStart(u.anchor.start)) known.add(e[0]);
         }
         int order = nextOrder, k = 0;
         boolean added = false;
@@ -423,7 +429,7 @@ public final class LlmStructureReader {
                 // prima batteria della fase 2 il passo 1 su "Case study" (Rice cooker) proponeva come use case 22 frasi di un elenco puntato
                 if (m == null || here || a.lineStart(m.start) != a.lineStart(e[0])) continue;
                 u.anchor = m;
-                used.add(m.start);
+                used.add(a.lineStart(m.start));
                 if (!u.ownLine.trim().isEmpty() && "titolo".equals(u.anchorVia)) u.own = heading(a, u.ownLine, m.start, m.end + 1, false);
                 else if (ID_HEADING.equals(u.anchorVia)) ownFromIdHeading(a, u);
                 u.groups = ancestors(a, outline, u);
@@ -453,12 +459,167 @@ public final class LlmStructureReader {
         }
     }
 
+    /**
+     * P-10.1.60. Il testo fra uno use case dell'elenco e il successivo contiene due volte le etichette della tabella ("Description", "Primary
+     * actor", "MAIN SCENARIO"): c'e' uno use case che l'elenco non riporta. Batteria B1: "Book a room" preso per il titolo della sua sezione. Si
+     * ripete il passo 1 su quel tratto, e uno use case entra se la sua ancora si ritrova li' e ha una tabella sua, dopo quella del precedente.
+     * Non dipende dai livelli dei titoli. Se la rilettura non basta si segnala: non si perde uno use case in silenzio.
+     */
+    private void recoverSkipped(TextAnchor a, List<Uc> anchored) {
+        if (!opt.recoverUnlisted) return;
+        Set<String> labels = tableLabels(a, anchored);
+        if (labels.size() < 3) return;
+        List<int[]> outline = outline(a);
+        Set<Integer> used = new HashSet<>();
+        int order = 0, k = 0;
+        for (Uc u : anchored) {
+            used.add(a.lineStart(u.anchor.start));
+            order = Math.max(order, u.order + 1);
+        }
+        List<Uc> listed = new ArrayList<>(anchored);
+        for (int i = -1; i < listed.size(); i++) {
+            Uc prev = i < 0 ? null : listed.get(i);
+            int from = prev == null ? 0 : a.lineStart(prev.anchor.start);
+            int to = i + 1 < listed.size() ? a.lineStart(listed.get(i + 1).anchor.start) : a.text().length();
+            int missing = tables(a.substring(from, to), labels) - (prev == null ? 0 : 1);
+            if (missing <= 0) continue;
+            String after = prev == null ? "" : prev.llmName;
+            progress.stage(Msg.get("ui.stage.title", abbreviate(after, 80)), 0, 0);
+            List<Uc> found = new ArrayList<>();
+            try {
+                StructureLlm.Reply r = callJson(StructurePrompts.P1, StructurePrompts.pass1User(a.substring(from, to)), StructurePrompts.S1,
+                        opt.pass1MaxTokens, "pass1s_" + (++k));
+                for (Uc u : parsePass1(MiniJsonParser.parseObject(r.content))) {
+                    u.anchor = locate(a, u, from, to, used);
+                    if (u.anchor != null) found.add(u);
+                }
+            } catch (Exception ex) {
+                log.accept("Rilettura del testo dopo '" + after + "' non riuscita: " + ex.getMessage());            // segue USE_CASE_NON_LETTO
+            }
+            found.sort((x, y) -> Integer.compare(x.anchor.start, y.anchor.start));
+            int last = from;
+            boolean first = prev == null;
+            for (Uc u : found) {
+                int start = a.lineStart(u.anchor.start);
+                if (used.contains(start) || !first && tables(a.substring(last, start), labels) == 0 || tables(a.substring(start, to), labels) == 0) continue;
+                u.order = order++;
+                used.add(start);
+                last = start;
+                first = false;
+                missing--;
+                if (!u.ownLine.trim().isEmpty() && "titolo".equals(u.anchorVia)) u.own = heading(a, u.ownLine, u.anchor.start, u.anchor.end + 1, false);
+                else if (ID_HEADING.equals(u.anchorVia)) ownFromIdHeading(a, u);
+                if (!outline.isEmpty()) u.groups = ancestors(a, outline, u);
+                else if (prev != null) u.groups = new ArrayList<>(prev.groups);
+                anchored.add(u);
+                flag("USE_CASE_RECUPERATO", label(u), "lo use case '" + u.llmName + "' non era nell'elenco del passo 1, ma il documento ha una tabella in piu': "
+                        + "riletto quel tratto, la sua ancora si ritrova (P-10.1.60).");
+            }
+            if (missing > 0) {
+                flag("USE_CASE_NON_LETTO", prev == null ? "" : label(prev), "il testo " + (prev == null ? "prima del primo use case" : "dopo '" + after + "'")
+                        + " contiene " + (missing == 1 ? "un'altra tabella" : "altre " + missing + " tabelle") + " come quelle degli use case, che nessuno use case letto riporta.");
+            }
+        }
+        anchored.sort((x, y) -> Integer.compare(x.anchor.start, y.anchor.start));
+    }
+
+    /**
+     * P-10.1.65. Una voce dell'elenco che e' il titolo di sezione di altri use case e non ha nessuna delle etichette della tabella e' una sezione,
+     * non uno use case (B1, M8: "F-GES-01: Room management", seguita da un paragrafo che la misura avrebbe preso per uno scenario).
+     */
+    private void dropSections(TextAnchor a, List<Uc> anchored) {
+        Set<String> labels = tableLabels(a, anchored);
+        if (labels.size() < 3) return;
+        Set<Integer> sections = new HashSet<>();
+        for (Uc u : anchored) for (Heading g : u.groups) sections.add(a.lineStart(g.start));
+        for (int i = 0; i < anchored.size(); i++) {
+            Uc u = anchored.get(i);
+            int start = a.lineStart(u.anchor.start), end = i + 1 < anchored.size() ? a.lineStart(anchored.get(i + 1).anchor.start) : a.text().length();
+            if (!sections.contains(start) || !Collections.disjoint(lineLabels(a.substring(start, end)).keySet(), labels)) continue;
+            flag("SEZIONE_NON_USE_CASE", label(u), "l'elenco del passo 1 riporta come use case '" + u.llmName + "', che nel documento e' il titolo di sezione di altri "
+                    + "use case e non ha nessuno dei campi che gli altri hanno: non entra nel modello.");
+            anchored.remove(i--);
+        }
+    }
+
+    /**
+     * P-10.1.60. Due voci dell'elenco con lo stesso id e una tabella sola sono lo stesso use case, scritto due volte dall'LLM (B1, documento
+     * doppio: "Telephone bill" e "Telephone bill (B)" sulla stessa tabella): resta la prima. Due use case diversi con lo stesso id hanno ognuno la
+     * sua tabella (Albergate, UC-PRE-01).
+     */
+    private void dropDoubles(TextAnchor a, List<Uc> anchored) {
+        Set<String> labels = tableLabels(a, anchored);
+        if (labels.size() < 3) return;
+        for (int i = 0; i < anchored.size(); i++) {
+            Uc y = anchored.get(i), x = null;
+            String id = idKey(y.llmId);
+            if (id.isEmpty()) continue;
+            int start = a.lineStart(y.anchor.start), end = i + 1 < anchored.size() ? a.lineStart(anchored.get(i + 1).anchor.start) : a.text().length();
+            if (i > 0 && id.equals(idKey(anchored.get(i - 1).llmId))) {                      // vicine: in tutto una tabella sola
+                if (tables(a.substring(a.lineStart(anchored.get(i - 1).anchor.start), end), labels) <= 1) x = anchored.get(i - 1);
+            } else if (tables(a.substring(start, end), labels) == 0) {                       // lontane: questa e' caduta su un altro punto del testo
+                for (int z = 0; z < anchored.size(); z++) if (Math.abs(z - i) > 1 && id.equals(idKey(anchored.get(z).llmId))) x = anchored.get(z);
+            }
+            if (x == null) continue;
+            flag("VOCE_DOPPIA", label(x), "l'elenco del passo 1 riporta due volte lo use case '" + x.llmId + "' ('" + x.llmName + "' e '" + y.llmName
+                    + "'), ma il documento ne ha una tabella sola: ne resta uno.");
+            anchored.remove(i--);
+        }
+    }
+
+    /** Le etichette della tabella degli use case: quelle scritte una volta sola in almeno meta' di loro. */
+    private static Set<String> tableLabels(TextAnchor a, List<Uc> anchored) {
+        Map<String, Integer> once = new HashMap<>();
+        for (int i = 0; i < anchored.size(); i++) {
+            int to = i + 1 < anchored.size() ? anchored.get(i + 1).anchor.start : a.text().length();
+            for (Map.Entry<String, Integer> e : lineLabels(a.substring(anchored.get(i).anchor.start, to)).entrySet()) {
+                if (e.getValue() == 1) once.merge(e.getKey(), 1, Integer::sum);
+            }
+        }
+        Set<String> labels = new HashSet<>();
+        for (Map.Entry<String, Integer> e : once.entrySet()) if (e.getValue() >= 3 && e.getValue() * 2 >= anchored.size()) labels.add(e.getKey());
+        return labels;
+    }
+
+    /** Quante tabelle di use case ci sono nel testo: quante volte vi compaiono almeno due terzi delle etichette. */
+    private static int tables(String text, Set<String> labels) {
+        Map<String, Integer> here = lineLabels(text);
+        List<Integer> counts = new ArrayList<>();
+        for (String l : labels) counts.add(here.getOrDefault(l, 0));
+        counts.sort(Collections.reverseOrder());
+        return counts.get((labels.size() * 2 + 2) / 3 - 1);
+    }
+
+    /** L'inizio di ogni riga, fino alla tabulazione o ai due punti, con il numero di volte; le righe lunghe senza etichetta non contano. */
+    private static Map<String, Integer> lineLabels(String text) {
+        Map<String, Integer> out = new HashMap<>();
+        for (String line : text.split("\n")) {
+            String l = line.trim();
+            int cut = l.indexOf('\t');
+            if (cut < 0) cut = l.indexOf(':');
+            String label = nameKey(cut < 0 ? l : l.substring(0, cut));
+            if (label.length() <= 40 && label.replaceAll("[^\\p{L}]", "").length() >= 3) out.merge(label, 1, Integer::sum);
+        }
+        return out;
+    }
+
+    /** @param used inizi delle righe su cui e' gia' ancorato uno use case: una riga ne ancora uno solo (P-10.1.60) */
     private TextAnchor.Match locate(TextAnchor a, Uc u, int from, int to, Set<Integer> used) {
         String own = stripMarks(u.ownLine);
         TextAnchor.Match m = firstUnused(a, own, from, to, true, used);
         if (m != null) {
             u.anchorVia = "titolo";
             return m;
+        }
+        // P-10.1.57: l'LLM cita il titolo con uno spazio in piu' o in meno (K01719: "CPM:US1.004- Add" senza lo spazio), o lo da' solo come riga
+        // del titolo: vale la riga del documento
+        for (String quote : new String[]{own, stripMarks(u.titleLine)}) {
+            m = headingLine(a, quote, from, to, used);
+            if (m != null) {
+                u.ownLine = m.text;
+                u.anchorVia = "titolo";
+                return m;
+            }
         }
         m = firstUnused(a, u.titleLine, from, to, true, used);
         if (m != null) {
@@ -472,7 +633,7 @@ public final class LlmStructureReader {
                 TextAnchor.Match im = a.find(u.llmId, pos, to, true, false);
                 if (im == null) break;
                 String after = TextAnchor.lower(TextAnchor.normalize(a.substring(im.end, im.end + u.llmName.length() + 200)));
-                if (after.contains(nameKey) && !used.contains(im.start)) {
+                if (after.contains(nameKey) && !used.contains(a.lineStart(im.start))) {
                     u.anchorVia = "id e nome";
                     return im;
                 }
@@ -487,7 +648,7 @@ public final class LlmStructureReader {
             while (true) {
                 TextAnchor.Match im = a.find(u.llmId, pos, to, true, false);
                 if (im == null) break;
-                if (headingStarts.contains(im.start) && !used.contains(im.start)) {
+                if (headingStarts.contains(im.start) && !used.contains(a.lineStart(im.start))) {
                     u.anchorVia = ID_HEADING;
                     return im;
                 }
@@ -498,6 +659,18 @@ public final class LlmStructureReader {
         if (m != null) {
             u.anchorVia = "nome";
             return m;
+        }
+        return null;
+    }
+
+    /** Il primo titolo del documento uguale alla citazione a meno di spazi e maiuscole; null se non c'e'. */
+    private TextAnchor.Match headingLine(TextAnchor a, String quote, int from, int to, Set<Integer> used) {
+        String key = nameKey(quote).replace(" ", "");
+        if (key.isEmpty()) return null;
+        for (int start : new java.util.TreeSet<>(headingStarts)) {
+            if (start < from || start >= to || used.contains(a.lineStart(start))) continue;
+            String line = a.substring(start, a.lineEnd(start)).trim();
+            if (nameKey(line).replace(" ", "").equals(key)) return a.find(line, start, a.lineEnd(start), true, false);
         }
         return null;
     }
@@ -526,7 +699,7 @@ public final class LlmStructureReader {
         while (pos < to) {
             TextAnchor.Match m = a.find(quote, pos, to, true, preferLine);
             if (m == null) return null;
-            if (!used.contains(m.start)) return m;
+            if (!used.contains(a.lineStart(m.start))) return m;
             pos = m.start + 1;
         }
         return null;
@@ -709,13 +882,18 @@ public final class LlmStructureReader {
             if (im != null) {
                 u.writtenId = im.text.trim();
             } else if (!u.llmId.trim().isEmpty()) {
-                u.writtenId = u.llmId.trim();
-                flag("ID_NON_TROVATO", label, "l'id '" + u.llmId + "' non è scritto nel testo dello use case.");
+                u.writtenId = idVariant(a.substring(u.segStart, u.segEnd), u.llmId);
+                if (u.writtenId == null) {
+                    u.writtenId = u.llmId.trim();
+                    u.idUnwritten = true;
+                }
             } else {
                 u.writtenId = "";
             }
         }
         askMissingIds(a, ucs);
+        idsFromTable(a, ucs);
+        namesFromTable(a, ucs);
         int n = 0;
         for (Uc u : ucs) {
             n++;
@@ -724,6 +902,126 @@ public final class LlmStructureReader {
                 flag("ID_ASSENTE", u.writtenId, "id non trovato per lo use case '" + u.name + "': nel modello è " + u.writtenId + ".");
             }
         }
+    }
+
+    /**
+     * L'id come lo scrive il documento, quando l'LLM ha cambiato solo un separatore o uno spazio (P-10.1.20: "UC-PRE-04-4" per "UC-PRE-04.4").
+     *
+     * @return null se il testo non lo scrive, o se ne scrive piu' d'uno che si distingue solo per il separatore
+     */
+    static String idVariant(String text, String id) {
+        StringBuilder p = new StringBuilder("(?<![\\p{L}\\p{N}])");
+        int parts = 0;
+        for (String part : TextAnchor.normalize(id).split("[^\\p{L}\\p{N}]+")) {
+            if (part.isEmpty()) continue;
+            if (parts++ > 0) p.append(" ?[-._/:] ?");
+            p.append(Pattern.quote(part));
+        }
+        if (parts < 2) return null;
+        java.util.regex.Matcher m = Pattern.compile(p + "(?!\\p{L}|\\p{N}|[-._/]\\p{N})", Pattern.CASE_INSENSITIVE).matcher(TextAnchor.normalize(text));
+        String found = null;
+        while (m.find()) {
+            String written = m.group().replace(" ", "");
+            if (found != null && !found.equalsIgnoreCase(written)) return null;
+            if (found == null) found = written;
+        }
+        return found;
+    }
+
+    /**
+     * P-10.1.58 (scelta di progetto): se il documento da' due id allo stesso use case e uno e' anche di un altro, vale quello che e' solo suo,
+     * scritto nel suo testo davanti al suo nome. U-CURE: titolo "UC.AI008 - Patient classification", tabella "UC.AI0010 - Patient
+     * classification", e UC.AI008 e' SVC model training. P-10.1.62: lo stesso se l'id dell'LLM non e' scritto nel testo dello use case (Albergate con
+     * refusi: "UC-PRE-00", dal titolo F-PRE-00, per "ID UC-PRE-01 Book a room"); allora vale anche un id che ha pure un altro use case.
+     */
+    private void idsFromTable(TextAnchor a, List<Uc> ucs) {
+        Map<String, Integer> count = new HashMap<>();
+        for (Uc u : ucs) if (!u.writtenId.isEmpty()) count.merge(idKey(u.writtenId), 1, Integer::sum);
+        for (Uc u : ucs) {
+            if (u.name.isEmpty() || !u.idUnwritten && count.getOrDefault(idKey(u.writtenId), 0) < 2) continue;
+            Set<String> own = idsBeforeName(a, u);
+            own.removeIf(id -> !u.idUnwritten && count.containsKey(idKey(id)) || !idLetters(id).equals(idLetters(u.writtenId)));
+            if (own.size() != 1) continue;
+            String id = own.iterator().next();
+            if (u.idUnwritten) {
+                flag("ID_DAL_DOCUMENTO", id, "l'LLM indicava l'id '" + u.writtenId + "', che nel suo testo non c'è: si usa '" + id + "', scritto davanti al nome.");
+                u.idUnwritten = false;
+            } else {
+                flag("ID_DIVERSO", id, "il documento gli dà due id: '" + id + "' e '" + u.writtenId + "', che è anche di un altro use case. Si usa il primo.");
+            }
+            count.merge(idKey(u.writtenId), -1, Integer::sum);
+            count.merge(idKey(id), 1, Integer::sum);
+            u.writtenId = id;
+        }
+        for (Uc u : ucs) if (u.idUnwritten) flag("ID_NON_TROVATO", label(u), "l'id '" + u.llmId + "' non è scritto nel testo dello use case.");
+    }
+
+    /** Gli id che il testo dello use case scrive subito davanti al suo nome. */
+    private static Set<String> idsBeforeName(TextAnchor a, Uc u) {
+        java.util.regex.Matcher m = Pattern.compile("(?<![\\p{L}\\p{N}])(\\p{L}[\\p{L}\\p{N}:._/-]*\\p{N}) ?[-:]? ?" + Pattern.quote(TextAnchor.normalize(u.name)) + "(?![\\p{L}\\p{N}])",
+                Pattern.CASE_INSENSITIVE).matcher(TextAnchor.normalize(a.substring(u.segStart, u.segEnd)));
+        Set<String> ids = new LinkedHashSet<>();
+        while (m.find()) ids.add(m.group(1));
+        return ids;
+    }
+
+    private static String idLetters(String id) {
+        return idKey(id).replaceAll("[^\\p{L}]", "");
+    }
+
+    /**
+     * P-10.1.21 (scelta di progetto): se il documento da' due nomi allo stesso use case, vale quello della sua tabella, nella cella dopo l'id, e
+     * la differenza si segnala. Che quella cella contenga il nome lo dice il documento stesso: deve essere cosi' per almeno 4 use case su 5.
+     * Albergate, UC-PRE-03.0: "Blocked rooms management" nella tabella, "Blocked rooms check" nel titolo; l'LLM sceglieva ora l'uno ora l'altro.
+     */
+    private void namesFromTable(TextAnchor a, List<Uc> ucs) {
+        Map<Uc, String> cells = new LinkedHashMap<>();
+        int same = 0;
+        for (Uc u : ucs) {
+            String cell = cellAfterId(a, u);
+            if (cell == null) continue;
+            cells.put(u, cell);
+            if (nameKey(cell).equals(nameKey(u.name))) same++;
+        }
+        boolean nameField = cells.size() >= 3 && same * 5 >= cells.size() * 4;
+        for (Uc u : ucs) {
+            String cell = nameField ? cells.get(u) : null;
+            if (cell != null && !nameKey(cell).equals(nameKey(u.name)) && !isLabel(a, ucs, cell)) {
+                flag("NOME_DIVERSO", label(u), "il documento gli dà due nomi: '" + cell + "' nella tabella e '" + u.name + "' altrove. Si usa quello della tabella.");
+                u.name = cell;
+            } else if (cell != null && u.own != null && !u.own.line.isEmpty() && !writesName(u.own.line, u.name)) {
+                flag("NOME_DIVERSO", label(u), "il documento gli dà due nomi: '" + u.name + "' nella tabella e '" + clean(u.own.line) + "' nel titolo. Si usa quello della tabella.");
+            }
+        }
+    }
+
+    /** Il testo della cella che segue quella dell'id; null se l'id non chiude una cella, da solo o dopo una parola ("ID UC-1"). */
+    private static String cellAfterId(TextAnchor a, Uc u) {
+        if (u.writtenId.isEmpty()) return null;
+        String text = a.text();
+        for (int pos = u.segStart; pos < u.segEnd; ) {
+            TextAnchor.Match m = a.find(u.writtenId, pos, u.segEnd, true, false);
+            if (m == null) return null;
+            pos = m.start + 1;
+            int cellStart = m.start, after = m.end;
+            while (cellStart > u.segStart && "\t\n\r".indexOf(text.charAt(cellStart - 1)) < 0) cellStart--;
+            while (after < u.segEnd && text.charAt(after) == ' ') after++;
+            if (!text.substring(cellStart, m.start).trim().matches("\\p{L}*[:.]?") || after >= u.segEnd || "\t\n\r".indexOf(text.charAt(after)) < 0) continue;
+            while (after < u.segEnd && Character.isWhitespace(text.charAt(after))) after++;
+            int end = after;
+            while (end < u.segEnd && "\t\n\r".indexOf(text.charAt(end)) < 0) end++;
+            String cell = clean(text.substring(after, end));
+            return cell.isEmpty() ? null : cell;
+        }
+        return null;
+    }
+
+    /** true se la cella e' un'etichetta della tabella ("Description"): sta da sola su una riga o in una cella di piu' use case. */
+    private static boolean isLabel(TextAnchor a, List<Uc> ucs, String cell) {
+        Pattern whole = Pattern.compile("(?m)(?:^|\\t)\\s*" + Pattern.quote(cell) + "\\s*(?:\\t|$)");
+        int in = 0;
+        for (Uc u : ucs) if (whole.matcher(a.substring(u.segStart, u.segEnd)).find()) in++;
+        return in > 2;
     }
 
     /**
@@ -756,7 +1054,7 @@ public final class LlmStructureReader {
                 continue;
             }
             String id = m.text.trim();
-            if (taken.contains(idKey(id))) {
+            if (taken.contains(idKey(id)) && !idsBeforeName(a, u).contains(id)) {          // davanti al suo nome e' il suo, anche se doppio (S3)
                 flag("ID_DI_UN_ALTRO", label(u), "id '" + id + "' proposto per lo use case '" + u.name + "': e' l'id di un altro use case dell'elenco, "
                         + "escluso.");
                 continue;
@@ -1021,7 +1319,8 @@ public final class LlmStructureReader {
             for (Map<String, Object> m : maps(u.p2.get("extension_points"))) {
                 String point = str(m.get("point")).trim(), ev = str(m.get("evidence"));
                 if (!str(m.get("extending_id")).trim().isEmpty() || !str(m.get("extending_name")).trim().isEmpty()) continue;
-                if (nameInside(point.isEmpty() ? ev : point, ucs) != null) continue;          // RISOLTO_DAL_PUNTO nell'assemblaggio
+                // RISOLTO_DAL_PUNTO nell'assemblaggio
+                if (entryUseCase(point.isEmpty() ? ev : point, ucs, u) != null || nameInside(point.isEmpty() ? ev : point, ucs) != null) continue;
                 if ((point.isEmpty() ? ev : point).trim().isEmpty()) continue;
                 todo.add(new Object[]{u, m});
             }
@@ -1107,6 +1406,8 @@ public final class LlmStructureReader {
      * scritto) produce una chiamata piccola che chiede all'LLM quale use case del catalogo la riga includa. La risposta si aggiunge agli include
      * del passo 2a e passa dalla stessa verifica (S1, S2, S3). Senza la relazione la misura non espanderebbe la riga (C4, passo 0.4). Batteria
      * della fase 2, Albergate run 2: mancavano Book a room -> Search for available rooms e Reserve rooms -> Create a new customer.
+     * <p>P-10.1.66: lo stesso per una riga che scrive l'id di un altro use case con parole sue ("... executes the main scenario of UC-GES-03.2",
+     * U5) quando nessuna relazione li lega ({@link #calledWithoutRelation}); la domanda dice anche che un semplice rimando non e' un include.
      */
     private void runIncludeRepair(TextAnchor a, List<Uc> ucs, String catalogue) throws InterruptedException {
         List<Object[]> todo = new ArrayList<>();
@@ -1116,12 +1417,16 @@ public final class LlmStructureReader {
             for (String line : u.flowRead.lines) {
                 String text = line.contains("\t") ? line.substring(line.lastIndexOf('\t') + 1) : line;
                 String target = UseCaseChunk.includeTargetOf(text);
-                if (target == null || !asked.add(idKey(target))) continue;
+                if (target == null) {
+                    for (String id : calledWithoutRelation(text, ucs, u)) if (asked.add(idKey(id))) todo.add(new Object[]{u, text, StructurePrompts.P2CALL});
+                    continue;
+                }
+                if (!asked.add(idKey(target))) continue;
                 boolean related = false;
                 for (Map<String, Object> m : maps(u.p2.get("includes"))) {
                     if (idKey(str(m.get("target_id"))).equals(idKey(target)) && !nameKey(str(m.get("target_name"))).equals(nameKey(u.name))) related = true;
                 }
-                if (!related) todo.add(new Object[]{u, text});
+                if (!related) todo.add(new Object[]{u, text, StructurePrompts.P2INC});
             }
         }
         if (todo.isEmpty()) return;
@@ -1136,7 +1441,7 @@ public final class LlmStructureReader {
                 fs.add(pool.submit(() -> {
                     String tag = String.format("pass2inc_%03d_%d_%s", u.order + 1, n, u.writtenId.replaceAll("[^A-Za-z0-9._-]+", "_"));
                     try {
-                        StructureLlm.Reply r = callJson(StructurePrompts.P2INC, StructurePrompts.pass2incUser(catalogue, u.writtenId, u.name, row),
+                        StructureLlm.Reply r = callJson((String) t[2], StructurePrompts.pass2incUser(catalogue, u.writtenId, u.name, row),
                                 StructurePrompts.S2INC, opt.pass2MaxTokens, tag);
                         Map<String, Object> m = MiniJsonParser.parseObject(r.content);
                         List<Map<String, Object>> found = maps(m.get("includes"));
@@ -1146,7 +1451,7 @@ public final class LlmStructureReader {
                             inc.addAll(found);
                             u.p2.put("includes", inc);
                         }
-                        flag("INCLUDE_RICHIESTO_DI_NUOVO", label(u), "riga di include '" + abbreviate(row, 80) + "' senza un include del passo 2a: richiesto "
+                        flag("INCLUDE_RICHIESTO_DI_NUOVO", label(u), "riga di include o di richiamo '" + abbreviate(row, 80) + "' senza un include del passo 2a: richiesto "
                                 + "di nuovo, l'LLM indica " + (found.isEmpty() ? "nessuno use case" : found.get(0).get("target_id") + " " + found.get(0).get("target_name"))
                                 + " (verificato come gli altri).");
                     } catch (Exception e) {
@@ -1165,6 +1470,33 @@ public final class LlmStructureReader {
         } finally {
             pool.shutdownNow();
         }
+    }
+
+    /**
+     * P-10.1.66: gli id di altri use case che la riga scrive per intero ("UC-1.2" non vale dentro "UC-1.2.1") e che nessuna relazione letta lega a
+     * questo use case, ne' include ne' extend, in nessuno dei due versi. Un id senza lettere o senza cifre non si cerca: sarebbe un numero qualsiasi.
+     */
+    private static List<String> calledWithoutRelation(String text, List<Uc> ucs, Uc u) {
+        List<String> out = new ArrayList<>();
+        String row = TextAnchor.normalize(text), own = idKey(u.writtenId);
+        for (Uc c : ucs) {
+            String key = idKey(c.writtenId);
+            if (c == u || key.equals(own) || !key.matches("(?s).*\\p{L}.*") || !key.matches("(?s).*\\d.*") || out.contains(c.writtenId)) continue;
+            StringBuilder id = new StringBuilder("(?<![\\p{L}\\p{N}])");
+            for (char ch : key.toCharArray()) id.append(Pattern.quote(String.valueOf(ch))).append("\\s*");
+            id.setLength(id.length() - 3);
+            if (!Pattern.compile(id + "(?![\\p{L}\\p{N}]|[-._/]\\p{N})", Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE).matcher(row).find()) continue;
+            if (refersTo(u, "includes", "target_id", key) || refersTo(u, "extends", "base_id", key) || refersTo(c, "extends", "base_id", own)
+                    || refersTo(u, "extension_points", "extending_id", key) || refersTo(c, "extension_points", "extending_id", own)) continue;
+            out.add(c.writtenId);
+        }
+        return out;
+    }
+
+    private static boolean refersTo(Uc u, String relation, String field, String idKey) {
+        if (u.p2 == null) return false;
+        for (Map<String, Object> m : maps(u.p2.get(relation))) if (idKey(str(m.get(field))).equals(idKey)) return true;
+        return false;
     }
 
     /**
@@ -1217,6 +1549,17 @@ public final class LlmStructureReader {
                 String point = str(m.get("point")).trim();
                 String ev = str(m.get("evidence"));
                 String eid = str(m.get("extending_id")).trim(), ename = str(m.get("extending_name")).trim();
+                // P-10.1.8: la voce e' il nome di un solo use case. Decide il documento, non l'LLM, che la attribuiva ora all'uno ora all'altro;
+                // ma se lo use case scelto dall'LLM nomina questo base nella sua Entry Condition, il documento sta dalla parte dell'LLM (Albergate:
+                // "Print bill" di Calculate total bill e' Print total bill, non il Print bill del ristorante)
+                Uc named = entryUseCase(point.isEmpty() ? ev : point, ucs, u);
+                if (named != null && !idKey(eid).equals(idKey(named.writtenId)) && (eid.isEmpty() || !idKey(point + " " + ev).contains(idKey(eid)))
+                        && !startsAfter(eid, ename, u, ucs)) {
+                    flag("RISOLTO_DAL_PUNTO", label(u), "extension point '" + abbreviate(point.isEmpty() ? ev : point, 80) + "': la voce è il nome di '" + named.name
+                            + "'" + (eid.isEmpty() && ename.isEmpty() ? "" : ", l'LLM indicava '" + (eid + " " + ename).trim() + "'") + ".");
+                    eid = named.writtenId;
+                    ename = named.name;
+                }
                 if (eid.isEmpty() && ename.isEmpty()) {
                     // l'LLM non ha indicato lo use case: lo si cerca nella voce, solo per nome ESATTO del catalogo (il piu' lungo, se unico)
                     Uc byPoint = nameInside(point.isEmpty() ? ev : point, ucs);
@@ -1397,12 +1740,11 @@ public final class LlmStructureReader {
                 continue;
             }
             extendsOf.computeIfAbsent(ext, k -> new ArrayList<>()).add(new UseCaseChunk.ExtendRef(base.uniqueId, r.point));
-            if (!writesIdOrName(r.point + " " + r.evidence, ext)) {
-                // v10.1.2 (P-10.1.8): la voce non scrive ne' l'id ne' il nome esatto dello use case che l'LLM le attribuisce (Albergate: 'Step No. 3 -
-                // Insert new customer' attribuita fra un run e l'altro a Insert a new customer o a Create a new customer). La scelta e' dell'LLM, non
-                // del documento: si segnala perche' l'ingegnere la veda
+            if (!writesId(r.point + " " + r.evidence, ext) && !entryKey(r.point).equals(entryKey(ext.name))) {
+                // P-10.1.8, P-10.1.53: la voce non scrive l'id dello use case e non e' il suo nome, a meno degli articoli (Albergate: 'Delete food'
+                // per Remove food, 'Cancel reservation services' per Cancel reservation). La scelta e' dell'LLM, non del documento: si segnala
                 flag("EXTENSION_POINT_ATTRIBUITO", base.uniqueId, "l'extension point '" + abbreviate(r.point, 80) + "' è attribuito a [" + ext.uniqueId
-                        + "] '" + ext.name + "', ma il documento non ne scrive né l'id né il nome esatto.");
+                        + "] '" + ext.name + "', ma non ne scrive l'id e non coincide con il suo nome.");
             }
             if (linked(includes, ext, base)) {
                 flag("INCLUDE_ED_EXTEND", ext.uniqueId, "estende [" + base.uniqueId + "] e i due sono legati anche da un include: il documento dichiara entrambe le relazioni.");
@@ -1534,6 +1876,20 @@ public final class LlmStructureReader {
                 em = a.find(q.substring(1, q.length() - 1), u.segStart, u.segEnd, true, false);
             }
         }
+        if (em == null) em = a.findIgnoringSpaces(evidence, u.segStart, u.segEnd);
+        if (em == null && kind.equals("include") && !id.trim().isEmpty() && u.flowRead != null) {
+            // P-10.1.63: l'LLM cambia una parola della riga ("Operator executes the main scenario of UC-GES-03.2" per "The user ... executes"): vale
+            // la riga dello scenario che scrive quell'id, se e' una sola
+            int rows = 0;
+            for (int[] span : u.flowRead.spans) {
+                TextAnchor.Match im = a.find(id, span[0], span[1], true, false);
+                boolean longer = im != null && a.substring(im.end, im.end + 2).matches("(?s)[\\p{L}\\p{N}].*|[-._/]\\p{N}");          // UC-1.2 in "UC-1.2.1"
+                if (im != null && !longer && rows++ == 0) em = a.find(a.substring(span[0], span[1]).trim(), span[0], span[1], true, false);
+            }
+            if (rows != 1) em = null;
+            if (em != null) flag("PROVA_PARZIALE", label(u), "include verso '" + (id + " " + name).trim() + "': la prova '" + abbreviate(evidence, 80)
+                    + "' non è scritta così, ma una riga dello scenario scrive quell'id ('" + abbreviate(clean(em.text), 80) + "').");
+        }
         if (em == null) {
             flag("PROVA_NON_TROVATA", label(u), kindName(kind) + " verso '" + id + " " + name + "': la prova '" + abbreviate(evidence, 80)
                     + "' non e' scritta nel testo dello use case: esclusa.");
@@ -1633,11 +1989,41 @@ public final class LlmStructureReader {
         return k.replaceAll("(?<![0-9])0+(?=[0-9])", "");
     }
 
-    /** true se il testo scrive l'id (anche senza gli zeri iniziali) o il nome esatto dello use case; nessuna segnalazione. */
-    private static boolean writesIdOrName(String text, Uc u) {
+    /** true se il testo scrive l'id dello use case, anche senza gli zeri iniziali; nessuna segnalazione. */
+    private static boolean writesId(String text, Uc u) {
         String k = idKey(u.writtenId);
         String t = idKey(text);
-        return (!k.isEmpty() && (t.contains(k) || writesIdWithoutZeros(t, k))) || writesName(text, u.name);
+        return !k.isEmpty() && (t.contains(k) || writesIdWithoutZeros(t, k));
+    }
+
+    /**
+     * Lo use case di cui la voce e' il nome, a meno del passo ("Step No. 3 -") e degli articoli: "Insert new customer" = "Insert a new
+     * customer". null se nessuno o piu' d'uno. Scelta di progetto: gli articoli non distinguono due use case, ogni altra parola si'.
+     */
+    private static Uc entryUseCase(String entry, List<Uc> ucs, Uc base) {
+        String t = entryKey(entry);
+        Uc hit = null;
+        for (Uc c : ucs) {
+            if (c == base || t.isEmpty() || !t.equals(entryKey(c.name))) continue;
+            if (hit != null) return null;
+            hit = c;
+        }
+        return hit;
+    }
+
+    /** true se la Entry Condition dello use case indicato dall'LLM scrive l'id o il nome di {@code base}. */
+    private static boolean startsAfter(String id, String name, Uc base, List<Uc> ucs) {
+        for (Uc c : ucs) {
+            if (c == base || c.p2 == null || !(id.isEmpty() ? nameKey(c.name).equals(nameKey(name)) : idKey(c.writtenId).equals(idKey(id)))) continue;
+            String entry = str(c.p2.get("entry_condition"));
+            if (writesId(entry, base) || writesName(entry, base.name)) return true;
+        }
+        return false;
+    }
+
+    /** Il nome in una voce: senza passo ("Step No. 3 -", "4."), maiuscole, punteggiatura e articoli. */
+    private static String entryKey(String s) {
+        return (" " + nameKey(StepLabel.withoutStep(s).replaceFirst("^\\d+(?:\\.\\d+)*[.)]\\s+", "")).replaceAll("[^\\p{L}\\p{N}]+", " ") + " ").replaceAll(" (?:a|an|the)(?= )", "").trim();
     }
 
     /** true se il testo scrive il nome esatto (forma normalizzata, senza maiuscole e punteggiatura) dello use case. */
@@ -1677,6 +2063,8 @@ public final class LlmStructureReader {
                     for (Heading g : o.groups) if (o != u && g.start == u.own.start) u.opensArea = true;
                 }
             }
+            // P-10.1.33: l'LLM da' quel titolo ora allo use case, ora solo alle sezioni; il nome uguale a quello della sezione dice la stessa cosa
+            if (u.areaName != null && nameKey(u.areaName).equals(nameKey(u.name))) u.opensArea = true;
         }
     }
 

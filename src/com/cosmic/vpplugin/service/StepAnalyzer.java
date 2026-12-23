@@ -117,6 +117,43 @@ public final class StepAnalyzer {
         return Pattern.compile("\\b" + Pattern.quote(bare) + "\\b").matcher(m.group(1)).find() ? actorCell.trim() : null;
     }
 
+    /** "requests the ML Engine to process ...", "requests the Messanger component to notify ...": gruppo 1 = il componente. */
+    private static final Pattern REQUESTS_COMPONENT = Pattern.compile("(?i)\\b(?:requests|commands|instructs)\\s+(?:the\\s+)?((?:[\\w'-]+\\s+){0,3}?[\\w'-]+?)"
+            + "(?:\\s+(?:component|device|system|module))?\\s+to\\s+[a-z]+");
+    private static final String SYSTEM_SUBJECT = "(?i)^(?:(?:in\\s+step|if|when|then)\\b[^.]*,\\s*)?(?:the\\s+)?system\\s+";
+    private static final Pattern SYSTEM_ACTS = Pattern.compile(SYSTEM_SUBJECT);
+    private static final Pattern OPENS_WITH_REQUEST = Pattern.compile(SYSTEM_SUBJECT + "(?:requests|commands|instructs)\\b");
+
+    /**
+     * Il componente esterno a cui il sistema chiede qualcosa, o null (P-10.1.68). E' il functional user che riceve l'Exit: [CosMet] par. 3.1, p. 7
+     * ("Exit (from the system towards the external components)"), [MM] Part 1, RULE 7 e 17 a).
+     */
+    public static String requestedComponent(String text) {
+        if (text == null || NON_HUMAN_USER.matcher(norm(text)).find() || !SYSTEM_ACTS.matcher(text.trim()).find()) return null;
+        Matcher m = REQUESTS_COMPONENT.matcher(text);
+        if (!m.find()) return null;
+        String name = FunctionalUserResolver.clean(m.group(1));
+        return name == null || FunctionalUserResolver.isGeneric(name) || FunctionalUserResolver.isSystem(name) ? null : name;
+    }
+
+    /**
+     * Il componente che risponde al sistema ("The ML Engine replies with the analysis."), fra quelli a cui il processo ha chiesto qualcosa, o null.
+     * E' l'altro verso della stessa regola: "Entry (from the external components to the system)".
+     */
+    static String replyingComponent(String text, java.util.Collection<String> requested) {
+        if (text == null) return null;
+        for (String c : requested) {
+            if (Pattern.compile("(?i)^(?:the\\s+)?" + Pattern.quote(c) + "(?:\\s+(?:component|device|system|module))?\\s+(?:replies|responds|answers|returns|sends|provides|transmits)\\b")
+                    .matcher(text.trim()).find()) return c;
+        }
+        return null;
+    }
+
+    /** true se la richiesta a un componente esterno e' l'azione della frase, non la seconda di una frase composta. */
+    static boolean opensWithRequest(String text) {
+        return text != null && OPENS_WITH_REQUEST.matcher(text.trim()).find();
+    }
+
     // ======================================================================
     // Passi dell'utente
     // ======================================================================
@@ -221,6 +258,31 @@ public final class StepAnalyzer {
         String t = norm(text);
         if (!isControl(t)) return false;
         return !(isClickOnly(t) && hasItemComplement(t));
+    }
+
+    /**
+     * true se nel passo l'utente si limita a confermare, annullare, chiudere, scorrere o consultare, e il sistema non compare: nessun
+     * movimento di nessun tipo (P-10.1.22; [CosMet] Fig. 12: "The Hotel Manager browses the results. No data movement."). Una frase che
+     * nomina anche il sistema puo' descrivere un'azione sua, e resta all'LLM.
+     */
+    public static boolean isOnlyControl(String text) {
+        return isControlStep(text) && !norm(text).contains("system");
+    }
+
+    /**
+     * true se la frase comincia con chi agisce, ed e' uno degli attori dati o un utente generico ("The Hotel Manager browses ...", "The user ...").
+     * Serve quando la colonna dell'attore dice "System" e la frase la smentisce (P-10.1.22; Albergate, Search for customers e Search for services).
+     */
+    public static boolean hasActorSubject(String text, java.util.Collection<String> actors) {
+        String t = norm(text).replaceFirst("^the ", "");
+        if (t.matches("(?:user|actor)\\b.*")) return true;
+        for (String cell : actors) {
+            for (String a : cell.split("[,;/]|\\bor\\b")) {
+                String n = norm(a).replaceFirst("^the ", "");
+                if (!n.isEmpty() && !n.equals("system") && t.startsWith(n + " ")) return true;
+            }
+        }
+        return false;
     }
 
     /**

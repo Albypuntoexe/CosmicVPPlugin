@@ -332,18 +332,12 @@ public final class DiagramPlanner {
         return s.isEmpty() ? raw.trim() : s;
     }
 
-    private static final Pattern STEP_PREFIX = Pattern.compile(
-            "(?i)^step\\s*(?:no\\.?|n\\.?|nr\\.?|number|#)?\\s*\\d+[a-z]?(?:\\.\\w+)*\\s*[-\u2013\u2014:.]\\s*");
-
     /**
      * Come si legge un extension point dentro l'ovale: "Step No. 6 - View room details" -&gt; "View room details" (il numero del passo resta
      * nella descrizione; nel compartimento allungava ogni riga).
      */
     public static String extensionPointLabel(String raw) {
-        if (raw == null) return "";
-        String trimmed = raw.trim();
-        String stripped = STEP_PREFIX.matcher(trimmed).replaceFirst("").trim();
-        return stripped.isEmpty() ? trimmed : stripped;
+        return com.cosmic.vpplugin.document.StepLabel.withoutStep(raw);
     }
 
     private static final Pattern STEP_NUMBER = Pattern.compile(

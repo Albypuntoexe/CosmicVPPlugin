@@ -34,6 +34,8 @@ public final class RunRecord {
     /** Quale versione del software descrive il documento misurato. */
     public static final String SOFTWARE_VERSION = "softwareVersion";
     public static final String MODEL = "model";
+    /** Il valore di {@code CosmicSettings.MEASURE_MODE} con cui si e' misurato. */
+    public static final String MEASURE_MODE = "measureMode";
     public static final String QUANTIZATION = "quantization";
     public static final String VERSION = "version";
     public static final String DURATION = "duration";

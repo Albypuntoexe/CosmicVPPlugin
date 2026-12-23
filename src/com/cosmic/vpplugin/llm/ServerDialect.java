@@ -81,6 +81,7 @@ public final class ServerDialect {
         if (tokenLimit(f)) return text.contains(Field.MAX_TOKENS.json) || text.contains(Field.MAX_COMPLETION_TOKENS.json);
         boolean mentioned = f == Field.JSON_SCHEMA
                 ? text.contains("response_format") || text.contains("json_schema") || text.contains("structured output")
+                || text.contains("grammar")         // LM Studio traduce lo schema in una grammatica, che con alcuni modelli non parte (P-10.1.59)
                 : f == Field.REASONING ? text.contains("reasoning") : text.contains(f.json);
         return mentioned && text.matches("(?s).*(unsupported|not support|unrecognized|unknown|unexpected|not permitted|not allowed|extra (inputs|fields)"
                 + "|only the default|invalid).*");

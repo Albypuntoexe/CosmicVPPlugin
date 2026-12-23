@@ -131,6 +131,25 @@ public final class TextAnchor {
         return first;
     }
 
+    /**
+     * Come {@link #find} senza maiuscole, ma senza contare gli spazi: il documento scrive "UC-PRE- 01" e l'LLM cita "UC-PRE-01" (P-10.1.54).
+     * Le lettere e la punteggiatura devono essere le stesse.
+     */
+    public Match findIgnoringSpaces(String quote, int from, int to) {
+        String q = lower(normalize(quote)).replace(" ", "");
+        if (q.isEmpty()) return null;
+        int nFrom = normIndexAtOrAfter(Math.max(0, from)), nTo = normIndexAtOrAfter(Math.min(original.length(), to));
+        StringBuilder hay = new StringBuilder();
+        int[] at = new int[Math.max(0, nTo - nFrom)];
+        for (int i = nFrom; i < nTo; i++) {
+            if (normLower.charAt(i) == ' ') continue;
+            at[hay.length()] = i;
+            hay.append(normLower.charAt(i));
+        }
+        int idx = hay.indexOf(q);
+        return idx < 0 ? null : toMatch(at[idx], at[idx + q.length() - 1] + 1);
+    }
+
     /** Ultima occorrenza nell'intervallo [from, to): serve per i titoli di sezione che precedono uno use case. */
     public Match findLast(String quote, int from, int to, boolean ignoreCase, boolean preferLine) {
         String q = normalize(quote);

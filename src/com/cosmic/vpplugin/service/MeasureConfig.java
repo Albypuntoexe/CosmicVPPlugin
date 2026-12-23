@@ -31,12 +31,15 @@ public final class MeasureConfig {
     public final double temperature;
     /** top_p; null = non inviato (default del server). */
     public final Double topP;
-    /** "low" | "medium" | "high"; null = non inviato (il server usa il suo default, "low" per gpt-oss: P-9.4.7). */
+    /** "low" | "medium" | "high"; null = non inviato. Di default "low" esplicito (P-10.1.26): senza, la misura cambiava con le impostazioni del server. */
     public final String reasoningEffort;
     /** true = uscita vincolata con {@code response_format}/{@code json_schema} sulle risposte JSON della misura (non sullo Split). */
     public final boolean jsonSchema;
 
-    public static final MeasureConfig DEFAULT = new MeasureConfig(Mode.MICRO, 0.0, null, null, false);
+    public static final MeasureConfig DEFAULT = new MeasureConfig(Mode.MICRO, 0.0, null, "low", false);
+
+    /** La modalita' veloce delle impostazioni: una richiesta per processo funzionale, con le stesse regole e gli stessi parametri. */
+    public static final MeasureConfig FAST = new MeasureConfig(Mode.PROCESS, 0.0, null, "low", false);
 
     private static volatile MeasureConfig current = DEFAULT;
 
@@ -46,6 +49,11 @@ public final class MeasureConfig {
         this.topP = topP;
         this.reasoningEffort = reasoningEffort == null || reasoningEffort.trim().isEmpty() ? null : reasoningEffort.trim();
         this.jsonSchema = jsonSchema;
+    }
+
+    /** La configurazione per il valore di {@code CosmicSettings.MEASURE_MODE}. */
+    public static MeasureConfig forSetting(String mode) {
+        return "fast".equals(mode) ? FAST : DEFAULT;
     }
 
     public static MeasureConfig current() {
