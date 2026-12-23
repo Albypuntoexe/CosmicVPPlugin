@@ -1,5 +1,6 @@
 package com.cosmic.vpplugin.calculator;
 
+import com.cosmic.vpplugin.i18n.Msg;
 import com.cosmic.vpplugin.model.CosmicJsonModel;
 import com.cosmic.vpplugin.model.CosmicJsonModel.FunctionalArea;
 import com.cosmic.vpplugin.model.CosmicJsonModel.FunctionalProcess;
@@ -152,7 +153,7 @@ public final class CosmicCalculator {
                 problems.add("[" + fp.fpId + "] " + fp.warning);
             }
             if (!fp.unknownMovementTypes.isEmpty()) {
-                problems.add("[" + fp.fpId + "] Data movement non riconosciuti: " + fp.unknownMovementTypes);
+                problems.add("[" + fp.fpId + "] " + Msg.get("calc.unknown", fp.unknownMovementTypes));
             }
         }
         if (problems.isEmpty()) {
@@ -173,12 +174,10 @@ public final class CosmicCalculator {
         boolean hasWriteOrExit = fpReport.writeCount > 0 || fpReport.exitCount > 0;
         if (fpReport.totalCfp < 2 || !hasEntry || !hasWriteOrExit) {
             List<String> why = new ArrayList<>();
-            if (!hasEntry) why.add("manca l'Entry che avvia il processo");
-            if (!hasWriteOrExit) why.add("manca un Write o un Exit (il processo non produce ne' memorizza nulla)");
-            if (why.isEmpty()) why.add("meno di 2 CFP");
-            fpReport.warning = "Il processo funzionale non rispetta la regola minima COSMIC "
-                    + "(>= 2 CFP, con almeno una Entry e una Write/Exit): " + String.join("; ", why)
-                    + ". CFP attuali = " + fpReport.totalCfp + ". Verificare i requisiti di origine.";
+            if (!hasEntry) why.add(Msg.get("calc.noEntry"));
+            if (!hasWriteOrExit) why.add(Msg.get("calc.noOutcome"));
+            if (why.isEmpty()) why.add(Msg.get("calc.tooSmall"));
+            fpReport.warning = Msg.get("calc.warning", String.join("; ", why), fpReport.totalCfp);
         }
 
         return fpReport;
@@ -331,61 +330,6 @@ public final class CosmicCalculator {
                 }
             }
             return null;
-        }
-
-        /** Report leggibile, pensato per essere stampato nella JTextArea di log. */
-        public String toText() {
-            StringBuilder sb = new StringBuilder();
-            sb.append("=== COSMIC Functional Size Measurement ===\n");
-            sb.append("Progetto: ").append(projectName).append("\n");
-            sb.append("TOTALE: ").append(totalCfp).append(" CFP\n\n");
-
-            for (AreaReport area : areas) {
-                sb.append("## Area funzionale [").append(area.label).append("]");
-                if (area.subsystem != null) {
-                    sb.append(" (").append(area.subsystem).append(")");
-                }
-                sb.append(" -> ").append(area.totalCfp).append(" CFP, ").append(area.useCases.size()).append(" use case\n");
-                for (UseCaseReport uc : area.useCases) {
-                    if (!uc.measurable) {
-                        sb.append("- Use Case [").append(uc.id).append("] ").append(uc.name)
-                          .append(" -> non misurabile (").append("abstract".equals(uc.role) ? "astratto: misurano i figli concreti"
-                                  : "frammento incluso: contato negli use case che lo includono").append(")\n");
-                        continue;
-                    }
-                    sb.append("- Use Case [").append(uc.id).append("] ").append(uc.name);
-                    if (uc.composite) sb.append(" -> contenitore: nessun data movement proprio (i processi inclusi sono misurati nei loro use case)\n");
-                    else if (uc.totalCfp > 0) sb.append(" -> ").append(uc.totalCfp).append(" CFP\n");
-                    else sb.append(" -> non misurato\n");
-                    for (FunctionalProcessReport fp : uc.functionalProcesses) {
-                        sb.append("    * FP [").append(fp.fpId).append("] ").append(fp.fpName);
-                        if (fp.totalCfp > 0) {
-                            sb.append(": E=").append(fp.entryCount)
-                              .append(" X=").append(fp.exitCount)
-                              .append(" R=").append(fp.readCount)
-                              .append(" W=").append(fp.writeCount)
-                              .append(" -> ").append(fp.totalCfp).append(" CFP\n");
-                        } else {
-                            sb.append(": non misurato\n");
-                        }
-                        if (fp.note != null) {
-                            sb.append("      [NOTA] ").append(fp.note).append("\n");
-                        }
-                        if (fp.warning != null) {
-                            sb.append("      [WARNING] ").append(fp.warning).append("\n");
-                        }
-                        if (!fp.unknownMovementTypes.isEmpty()) {
-                            sb.append("      [WARNING] Data movement type non riconosciuti: ")
-                              .append(fp.unknownMovementTypes).append("\n");
-                        }
-                    }
-                    if (uc.functionalProcesses.isEmpty()) {
-                        sb.append("    (nessun Functional Process ancora mappato per questo Use Case)\n");
-                    }
-                }
-                sb.append("\n");
-            }
-            return sb.toString();
         }
 
         /** Vista "a mappa" per chi preferisce lavorare con dati strutturati invece di testo (stessa gerarchia del modello). */

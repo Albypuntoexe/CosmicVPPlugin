@@ -48,9 +48,6 @@ import java.util.function.Supplier;
  */
 final class SettingsPanel {
 
-    private static final Color OK = new Color(0, 120, 0);
-    private static final Color BAD = new Color(180, 0, 0);
-
     /** Chiave dell'impostazione -> componente che la mostra. */
     private final Map<String, JComponent> fields = new LinkedHashMap<>();
     private final JComboBox<String> modelBox = new JComboBox<>();
@@ -59,9 +56,13 @@ final class SettingsPanel {
     private final JLabel status = wrapped();
     private final Runnable onRemoveData;
     private final Supplier<Component> dialogParent;
+    private final Runnable onLanguageChanged;
     private JComponent root;
-    SettingsPanel(Runnable onRemoveData, Supplier<Component> dialogParent) {
+
+    /** @param onLanguageChanged riapre il pannello nella lingua nuova */
+    SettingsPanel(Runnable onRemoveData, Runnable onLanguageChanged, Supplier<Component> dialogParent) {
         this.onRemoveData = onRemoveData;
+        this.onLanguageChanged = onLanguageChanged;
         this.dialogParent = dialogParent;
     }
 
@@ -74,6 +75,7 @@ final class SettingsPanel {
         column.add(measureGroup());
         column.add(diagramsGroup());
         column.add(reportGroup());
+        column.add(interfaceGroup());
         column.add(dataGroup());
         column.add(advancedGroup());
         column.add(Box.createVerticalGlue());
@@ -137,6 +139,13 @@ final class SettingsPanel {
         return g.panel;
     }
 
+    private JPanel interfaceGroup() {
+        Group g = new Group("set.group.interface");
+        g.field("set.language", CosmicSettings.LANGUAGE, new Choice(new String[]{"auto", "it", "en"},
+                new String[]{"set.language.auto", "set.language.it", "set.language.en"}), null);
+        return g.panel;
+    }
+
     private JPanel dataGroup() {
         Group g = new Group("set.group.data");
         JButton remove = new JButton(Msg.get("ui.data.remove"));
@@ -176,7 +185,7 @@ final class SettingsPanel {
         if (c instanceof Choice) ((Choice) c).select(v);
         else if (c instanceof JCheckBox) ((JCheckBox) c).setSelected("true".equals(v));
         else if (c == modelBox) modelBox.getEditor().setItem(v);
-        else ((JTextField) c).setText(v);
+        else if (!((JTextField) c).getText().equals(v)) ((JTextField) c).setText(v);
     }
 
     private String value(JComponent c) {
@@ -209,35 +218,41 @@ final class SettingsPanel {
         try {
             CosmicSettings.save(form());
             load();
-            boolean running = CosmicAiService.getInstance().settingsSaved();
-            say(OK, Msg.get(running ? "set.saved.running" : "set.saved", now()));
+            applied(running -> Msg.get(running ? "set.saved.running" : "set.saved", now()));
         } catch (IllegalArgumentException e) {
-            say(BAD, e.getMessage());
+            say(Theme.errorText(), e.getMessage());
         }
     }
 
     private void restore() {
         CosmicSettings.resetToDefaults();
         load();
-        CosmicAiService.getInstance().settingsSaved();
-        say(OK, Msg.get("set.restored"));
+        applied(running -> Msg.get("set.restored"));
+    }
+
+    /** Le impostazioni sono cambiate: vale subito cio' che puo' valere, e un'altra lingua riapre il pannello. */
+    private void applied(java.util.function.Function<Boolean, String> message) {
+        String before = Msg.language();
+        boolean running = CosmicAiService.getInstance().settingsSaved();
+        say(Theme.goodText(), message.apply(running));
+        if (!Msg.language().equals(before)) onLanguageChanged.run();
     }
 
     private void testConnection() {
         CosmicSettings.Snapshot s = fromForm(connectionStatus);
         if (s == null) return;
-        connectionStatus.setForeground(Color.DARK_GRAY);
+        connectionStatus.setForeground(Theme.text());
         connectionStatus.setText(Msg.get("set.testing"));
         CosmicAiService.getInstance().testConnection(s, (models, text) -> {
             Object chosen = modelBox.getEditor().getItem();
             modelBox.removeAllItems();
             for (String m : models) modelBox.addItem(m);
             modelBox.getEditor().setItem(chosen);
-            connectionStatus.setForeground(Color.DARK_GRAY);
-            connectionStatus.setText(html(text));
+            connectionStatus.setForeground(Theme.text());
+            connectionStatus.setText(UiKit.html(text));
         }, error -> {
-            connectionStatus.setForeground(BAD);
-            connectionStatus.setText(html(error));
+            connectionStatus.setForeground(Theme.errorText());
+            connectionStatus.setText(UiKit.html(error));
         });
     }
 
@@ -245,20 +260,20 @@ final class SettingsPanel {
         try {
             return CosmicSettings.of(CosmicSettings.validate(form()));
         } catch (IllegalArgumentException e) {
-            errorLabel.setForeground(BAD);
-            errorLabel.setText(html(e.getMessage()));
+            errorLabel.setForeground(Theme.errorText());
+            errorLabel.setText(UiKit.html(e.getMessage()));
             return null;
         }
     }
 
     private void exportSettings() {
-        File f = save("cosmic-impostazioni.json", ".json");
+        File f = save(Msg.get("set.exportSettings.file"), ".json");
         if (f == null) return;
         try {
             Files.write(f.toPath(), CosmicSettings.exportJson(CosmicSettings.load().values()).getBytes(StandardCharsets.UTF_8));
-            say(OK, Msg.get("set.exported", f.getName()));
+            say(Theme.goodText(), Msg.get("set.exported", f.getName()));
         } catch (IOException e) {
-            say(BAD, e.getMessage());
+            say(Theme.errorText(), e.getMessage());
         }
     }
 
@@ -268,10 +283,9 @@ final class SettingsPanel {
         try {
             CosmicSettings.save(CosmicSettings.importJson(new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8)));
             load();
-            CosmicAiService.getInstance().settingsSaved();
-            say(OK, Msg.get("set.imported", f.getName()));
+            applied(running -> Msg.get("set.imported", f.getName()));
         } catch (IOException | IllegalArgumentException e) {
-            say(BAD, e.getMessage());
+            say(Theme.errorText(), e.getMessage());
         }
     }
 
@@ -283,7 +297,7 @@ final class SettingsPanel {
         } catch (RuntimeException | LinkageError e) {
             // fuori da VP (test): resta "?"
         }
-        JTextArea text = new JTextArea(Msg.get("set.about.text", CosmicAiService.PLUGIN_VERSION, CosmicAiService.BUILD_FEATURES, vp,
+        JTextArea text = new JTextArea(Msg.get("set.about.text", CosmicAiService.PLUGIN_VERSION, "en".equals(Msg.language()) ? CosmicAiService.BUILD_FEATURES_EN : CosmicAiService.BUILD_FEATURES, vp,
                 com.cosmic.vpplugin.service.TechLog.path()), 13, 50);
         text.setEditable(false);
         text.setOpaque(false);
@@ -316,7 +330,7 @@ final class SettingsPanel {
 
     private void say(Color color, String text) {
         status.setForeground(color);
-        status.setText(html(text));
+        status.setText(UiKit.html(text));
     }
 
     private static String now() {
@@ -324,11 +338,6 @@ final class SettingsPanel {
     }
 
     // ------------------------------------------------------------------ costruzione
-
-    /** Testo che va a capo dentro un'etichetta. */
-    private static String html(String s) {
-        return "<html>" + s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") + "</html>";
-    }
 
     private static JLabel wrapped() {
         return new JLabel(" ");
@@ -364,6 +373,7 @@ final class SettingsPanel {
 
         void field(String labelKey, String key, JComponent field, JComponent extra) {
             fields.put(key, field);
+            if (field instanceof JTextField) TextUndo.install((JTextField) field);
             JLabel label = new JLabel(Msg.get(labelKey));
             label.setLabelFor(field);
             String tip = Msg.get(labelKey + ".tip");

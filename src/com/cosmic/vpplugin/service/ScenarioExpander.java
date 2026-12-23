@@ -1,5 +1,6 @@
 package com.cosmic.vpplugin.service;
 
+import com.cosmic.vpplugin.i18n.Msg;
 import com.cosmic.vpplugin.document.UseCaseChunk;
 import com.cosmic.vpplugin.document.UseCaseChunk.StepRow;
 
@@ -158,12 +159,11 @@ public final class ScenarioExpander {
                 e.rows.set(i, new StepRow(r.label, r.actor, stripped + (hadDot ? "." : ""), r.section, r.main));
                 e.rows.add(i + 1, new StepRow(r.label + ".x1", r.actor, include, r.section, r.main));
                 i++;
-                notes.add("Passo " + r.label + ": il richiamo di [" + target + "] (\"" + abbreviateText(r.text, 70) + "\") e' un punto di include: "
-                        + "si misura la parte che lo precede e, subito dopo, si inseriscono i movimenti di [" + target + "].");
+                notes.add(Msg.get("note.callSplit", r.label, target, abbreviateText(r.text, 70)));
             } else {
                 String include = "Include " + target + " (" + r.text.trim().replaceAll("[.]+$", "") + ")";
                 e.rows.set(i, new StepRow(r.label, r.actor, include, r.section, r.main));
-                notes.add("Passo " + r.label + ": richiamo di [" + target + "] trattato come riga di include (vi si inseriscono i suoi movimenti).");
+                notes.add(Msg.get("note.call", r.label, target));
             }
         }
         return notes;
@@ -188,8 +188,7 @@ public final class ScenarioExpander {
             for (String[] ext : extensions) {
                 if (!writesId(r.text, ext[0]) && !writesName(r.text, ext[1])) continue;
                 e.rows.set(i, new StepRow(r.label, r.actor, UseCaseChunk.extendCallRow(ext[0], r.text), r.section, r.main));
-                notes.add("Passo " + (r.label == null ? "" : r.label) + ": avvia l'estensione [" + ext[0] + "] " + ext[1] + " (\""
-                        + abbreviateText(r.text, 70) + "\"): richiamo, nessun data movement in questo processo (l'estensione e' un processo a se').");
+                notes.add(Msg.get("note.callsExtension", r.label == null ? "" : r.label, ext[0], ext[1], abbreviateText(r.text, 70)));
                 break;
             }
         }
@@ -252,8 +251,7 @@ public final class ScenarioExpander {
             }
             if (target == null) continue;
             e.rows.set(i, new StepRow(r.label, r.actor, "Include " + target + " (" + r.text.trim().replaceAll("[.]+$", "") + ")", r.section, r.main));
-            notes.add("Passo " + r.label + ": la frase richiama [" + target + "] (\"" + abbreviateText(r.text, 70) + "\"), use case incluso: "
-                    + "e' il punto di include, vi si inseriscono i suoi movimenti (misurato una sola volta).");
+            notes.add(Msg.get("note.callIncluded", r.label, target, abbreviateText(r.text, 70)));
         }
         return notes;
     }

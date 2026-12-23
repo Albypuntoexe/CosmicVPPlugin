@@ -39,6 +39,8 @@ public final class AnalysisState implements CosmicAnalysisListener {
     private boolean incremental;
     private boolean ran;
     private String failure;
+    /** Come e' finita l'ultima analisi, per il riepilogo; null mentre ne gira una o prima della prima. */
+    private RunEnd runEnd;
     /** true dopo un cambio di progetto a run in corso: le sue righe si vedono ma non entrano nel log del nuovo progetto. */
     private boolean orphan;
     private int chatPending;
@@ -64,6 +66,14 @@ public final class AnalysisState implements CosmicAnalysisListener {
     public synchronized CosmicSettings.Snapshot runSettings() { return running ? runSettings : null; }
     public synchronized void setRunSettings(CosmicSettings.Snapshot settings) { runSettings = settings; }
     public synchronized boolean isCancelRequested() { return cancelRequested; }
+    synchronized String failure() { return failure; }
+
+    /** Dopo ogni altra notifica di fine: il pannello ne fa il riepilogo, anche se si apre piu' tardi. */
+    public synchronized void setRunEnd(RunEnd end) {
+        if (running) return;
+        runEnd = end;
+        if (panel != null) panel.onRunSummary(end);
+    }
     public synchronized CosmicAnalysisListener panel() { return panel; }
 
     /** Il pallino, o null; riceve subito lo stato vero. */
@@ -102,6 +112,7 @@ public final class AnalysisState implements CosmicAnalysisListener {
         orphan = false;
         incremental = incrementalRun;
         failure = null;
+        runEnd = null;
         done = 0;
         total = 0;
         stepText = null;
@@ -131,7 +142,9 @@ public final class AnalysisState implements CosmicAnalysisListener {
         chat.clear();
         orphan = running;
         chatPending = 0;
+        runEnd = null;
         if (panel != null) {
+            panel.onRunSummary(null);
             panel.onLogReplay(logs.current());
             panel.onChatReplay(chat.entries());
             panel.onChatBusy(false);
@@ -150,6 +163,8 @@ public final class AnalysisState implements CosmicAnalysisListener {
             p.onBusyStateChanged(true);
             if (stepText != null) p.onProgress(done, total, stepText);
             else if (structStage != null) p.onStructureProgress(structStage, structDone, structTotal, structSeconds, structTotalSeconds);
+        } else if (runEnd != null) {
+            p.onRunSummary(runEnd);
         }
         notifyAll();
     }

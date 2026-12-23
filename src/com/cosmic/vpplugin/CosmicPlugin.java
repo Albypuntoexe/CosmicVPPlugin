@@ -27,6 +27,7 @@ public class CosmicPlugin implements VPPlugin {
     public void loaded(VPPluginInfo info) {
         TechLog.open(info.getPluginDir(), "COSMIC AI Analyzer " + CosmicAiService.PLUGIN_VERSION + ", Visual Paradigm "
                 + ApplicationManager.instance().getBuildNo() + ", Java " + System.getProperty("java.version") + ", " + System.getProperty("os.name"));
+        CosmicAiService.getInstance().applyLanguage();
         CosmicAiService.getInstance().start();
         installGlobalShortcut();
         ApplicationManager.instance().getViewManager().showMessage(startMessage(info));

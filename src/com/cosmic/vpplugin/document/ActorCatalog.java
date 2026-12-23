@@ -1,5 +1,6 @@
 package com.cosmic.vpplugin.document;
 
+import com.cosmic.vpplugin.i18n.Msg;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -195,7 +196,7 @@ public final class ActorCatalog {
             return false;
         }
         if (isAncestorKey(ck, pk)) {
-            notes.add("Specializzazione ignorata perche' circolare: '" + child + "' e' gia' un antenato di '" + parent + "'.");
+            notes.add(Msg.get("valid.actor.circular", child, parent));
             return false;
         }
         known.add(ck);
@@ -908,7 +909,7 @@ public final class ActorCatalog {
         }
         int added = edges().size() - before;
         if (added > 0) {
-            notes.add("Generalizzazioni fra attori dichiarate nel testo introduttivo/tabella degli attori: " + added + ".");
+            notes.add(Msg.get("valid.actor.declared", added));
         }
         return added;
     }
@@ -1047,8 +1048,7 @@ public final class ActorCatalog {
                 }
                 if (parents.computeIfAbsent(child, x -> new LinkedHashSet<>()).add(parent)) {
                     inferredEdges.add(child + ">" + parent);
-                    notes.add("Gerarchia attori DEDOTTA dal nome (non dichiarata nel documento): '" + display.get(child)
-                            + "' specializza '" + display.get(parent) + "'.");
+                    notes.add(Msg.get("valid.actor.inferred", display.get(child), display.get(parent)));
                 }
                 break;
             }

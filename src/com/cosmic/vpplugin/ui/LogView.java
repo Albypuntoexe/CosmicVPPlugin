@@ -37,6 +37,7 @@ final class LogView {
     }
 
     JComponent component() { return scroll; }
+    JComponent pane() { return pane; }
 
     void add(String line) {
         StyledDocument doc = pane.getStyledDocument();
@@ -76,11 +77,11 @@ final class LogView {
     private static SimpleAttributeSet style(Level level) {
         SimpleAttributeSet a = new SimpleAttributeSet();
         if (level == Level.ERROR) {
-            StyleConstants.setForeground(a, UiKit.ERROR_TEXT);
-            StyleConstants.setBackground(a, UiKit.ERROR_BACK);
+            StyleConstants.setForeground(a, Theme.errorText());
+            StyleConstants.setBackground(a, Theme.errorBack());
         } else if (level == Level.WARNING) {
-            StyleConstants.setForeground(a, UiKit.WARNING_TEXT);
-            StyleConstants.setBackground(a, UiKit.WARNING_BACK);
+            StyleConstants.setForeground(a, Theme.warningText());
+            StyleConstants.setBackground(a, Theme.warningBack());
         } else if (level == Level.RESULT) {
             StyleConstants.setBold(a, true);
         }

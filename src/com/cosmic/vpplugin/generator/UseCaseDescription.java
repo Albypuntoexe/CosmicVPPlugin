@@ -1,5 +1,6 @@
 package com.cosmic.vpplugin.generator;
 
+import com.cosmic.vpplugin.i18n.Msg;
 import com.cosmic.vpplugin.model.CosmicJsonModel.FunctionalProcess;
 import com.cosmic.vpplugin.model.CosmicJsonModel.SubProcess;
 import com.cosmic.vpplugin.model.CosmicJsonModel.UseCase;
@@ -30,8 +31,6 @@ import java.security.NoSuchAlgorithmException;
 public final class UseCaseDescription {
 
     public static final String COSMIC_MARKER = "--- COSMIC Functional Processes";
-    public static final String VIOLATION_MARKER = "[COSMIC AI - VIOLAZIONE]";
-    private static final String REFERENCE_PREFIX = "Riferimento nel documento:";
 
     private UseCaseDescription() { }
 
@@ -77,8 +76,7 @@ public final class UseCaseDescription {
         if (!any && !nonMeasurable && uc.notes.isEmpty()) return "";
         StringBuilder sb = new StringBuilder();
         if (nonMeasurable) {
-            sb.append(COSMIC_MARKER).append(" (nessuno: ")
-              .append(uc.abstractUc ? "use case astratto" : "frammento incluso").append(") ---\n");
+            sb.append(COSMIC_MARKER).append(" (").append(Msg.get(uc.abstractUc ? "desc.none.abstract" : "desc.none.included")).append(") ---\n");
         } else {
             sb.append(COSMIC_MARKER).append(" (").append(uc.functionalProcesses.size()).append(") ---\n");
         }
@@ -88,7 +86,7 @@ public final class UseCaseDescription {
             for (SubProcess sp : fp.subProcesses) {
                 sb.append("    ").append(sp.step).append(". ").append(sp.description);
                 if (sp.unmeasured) {
-                    sb.append(" [NON MISURATA]");
+                    sb.append(" [").append(Msg.get("desc.unmeasured")).append("]");
                 } else if (sp.dataMovementType != null) {
                     sb.append(" [").append(sp.dataMovementType)
                       .append(" - DG:").append(sp.dataGroup)
@@ -96,13 +94,13 @@ public final class UseCaseDescription {
                 } else {
                     sb.append(" [No data movement]");
                 }
-                if (sp.inlinedFrom != null) sb.append(" (da ").append(sp.inlinedFrom).append(")");
-                if (sp.manuallyEdited) sb.append(" (modificato a mano)");
+                if (sp.inlinedFrom != null) sb.append(" (").append(Msg.get("desc.from", sp.inlinedFrom)).append(")");
+                if (sp.manuallyEdited) sb.append(" (").append(Msg.get("desc.edited")).append(")");
                 sb.append("\n");
             }
         }
         for (String note : uc.notes) {
-            sb.append("  Nota: ").append(note).append("\n");
+            sb.append("  ").append(Msg.get("struct.note", note)).append("\n");
         }
         return sb.toString();
     }
@@ -121,7 +119,7 @@ public final class UseCaseDescription {
     /** Aggiunge la nota di violazione in coda (da usare dopo {@link #withCosmicBlock}). */
     public static String withViolationNote(String description, String violationMessage) {
         return (description == null ? "" : description.stripTrailing())
-                + "\n\n" + VIOLATION_MARKER + " " + violationMessage;
+                + "\n\n" + Msg.get("desc.violation") + " " + violationMessage;
     }
 
     /**
@@ -137,7 +135,7 @@ public final class UseCaseDescription {
         for (int i = 0; i < lines.length; i++) {
             String line = lines[i];
             if (i == 0 && ucId != null && line.trim().startsWith("[" + ucId + "]")) continue;
-            if (line.trim().startsWith(REFERENCE_PREFIX)) continue;
+            if (isReference(line.trim())) continue;
             sb.append(line).append('\n');
         }
         return sb.toString().strip();
@@ -165,9 +163,16 @@ public final class UseCaseDescription {
         if (description == null) return "";
         int cut = description.length();
         int a = description.indexOf(COSMIC_MARKER);
-        int b = description.indexOf(VIOLATION_MARKER);
         if (a >= 0) cut = Math.min(cut, a);
-        if (b >= 0) cut = Math.min(cut, b);
+        for (String marker : Msg.inAllLanguages("desc.violation")) {
+            int b = description.indexOf(marker);
+            if (b >= 0) cut = Math.min(cut, b);
+        }
         return description.substring(0, cut).stripTrailing();
+    }
+
+    private static boolean isReference(String line) {
+        for (String prefix : Msg.inAllLanguages("desc.reference")) if (line.startsWith(prefix)) return true;
+        return false;
     }
 }

@@ -54,6 +54,8 @@ public final class CosmicSettings {
     public static final String CFP_LABELS = "diagrams.cfpLabels";
     public static final String EXPORT_DIR = "export.folder";
     public static final String EXPORT_OPEN = "export.openAfter";
+    /** "auto" (la lingua del sistema), "it" o "en": interfaccia, log e report. */
+    public static final String LANGUAGE = "ui.language";
 
     /** Chiave -&gt; default. */
     public static final Map<String, String> DEFAULTS;
@@ -75,6 +77,7 @@ public final class CosmicSettings {
         d.put(CFP_LABELS, "true");
         d.put(EXPORT_DIR, "");
         d.put(EXPORT_OPEN, "false");
+        d.put(LANGUAGE, "auto");
         DEFAULTS = Collections.unmodifiableMap(d);
     }
 
@@ -227,6 +230,8 @@ public final class CosmicSettings {
                 return choice(key, t, "accurate", "fast");
             case PROXY_MODE:
                 return choice(key, t, "system", "none", "manual");
+            case LANGUAGE:
+                return choice(key, t, "auto", "it", "en");
             default:
                 return t;
         }
@@ -280,23 +285,59 @@ public final class CosmicSettings {
         }
     }
 
-    /** Dove l'utente ha lasciato il pannello ridotto; null = mai spostato. Sta in un nodo suo: non e' una voce del modulo ne' dei file esportati. */
+    /** Dove l'utente ha lasciato il pannello ridotto; null = mai spostato. */
     public static java.awt.Point dotPosition() {
-        if (storedOverride != null) return null;
         try {
-            String[] xy = node().node("window").get("dot", "").split(",");
+            String[] xy = memo("dot").split(",");
             return xy.length == 2 ? new java.awt.Point(Integer.parseInt(xy[0]), Integer.parseInt(xy[1])) : null;
         } catch (RuntimeException e) {
             return null;
         }
     }
 
-    public static void saveDotPosition(java.awt.Point p) {
-        if (storedOverride != null) return;
+    public static void saveDotPosition(java.awt.Point p) { saveMemo("dot", p.x + "," + p.y); }
+
+    private static final int RECENT = 5;
+
+    /** Gli ultimi documenti usati, dal piu' recente; quelli che non ci sono piu' non compaiono. */
+    public static List<java.io.File> recentDocuments() {
+        List<java.io.File> out = new java.util.ArrayList<>();
+        for (String path : memo("recent").split("\n")) {
+            java.io.File f = new java.io.File(path);
+            if (!path.isEmpty() && f.isFile()) out.add(f);
+        }
+        return out;
+    }
+
+    public static void addRecentDocument(java.io.File file) {
+        java.util.LinkedHashSet<String> paths = new java.util.LinkedHashSet<>();
+        paths.add(file.getAbsolutePath());
+        for (String path : memo("recent").split("\n")) if (!path.isEmpty()) paths.add(path);
+        List<String> kept = new java.util.ArrayList<>(paths);
+        saveMemo("recent", String.join("\n", kept.subList(0, Math.min(RECENT, kept.size()))));
+    }
+
+    /** Cio' che il plugin ricorda da solo; sta in un nodo suo: non sono voci del modulo ne' dei file esportati. "" se non c'e'. */
+    public static String memo(String key) {
+        Map<String, String> test = storedOverride;
+        if (test != null) return test.getOrDefault("memo." + key, "");
         try {
-            node().node("window").put("dot", p.x + "," + p.y);
+            return node().node("window").get(key, "");
         } catch (RuntimeException e) {
-            TechLog.add("Posizione del pannello ridotto non salvata: " + e);
+            return "";
+        }
+    }
+
+    public static void saveMemo(String key, String value) {
+        Map<String, String> test = storedOverride;
+        if (test != null) {
+            test.put("memo." + key, value);
+            return;
+        }
+        try {
+            node().node("window").put(key, value);
+        } catch (RuntimeException e) {
+            TechLog.add("\"" + key + "\" non salvato: " + e);          // per esempio oltre gli 8 KB di una preferenza
         }
     }
 

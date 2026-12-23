@@ -1,5 +1,6 @@
 package com.cosmic.vpplugin.service;
 
+import com.cosmic.vpplugin.i18n.Msg;
 import com.cosmic.vpplugin.document.UseCaseChunk;
 import com.cosmic.vpplugin.model.CosmicJsonModel.FunctionalProcess;
 import com.cosmic.vpplugin.model.CosmicJsonModel.SubProcess;
@@ -88,8 +89,7 @@ public final class IncludedMovements {
                         c.functionalUser = null;
                         rep.absorbedEntries++;
                         if (notes != null) {
-                            notes.add("Include di [" + id + "]: la sua Entry di avvio (\"" + abbreviate(b.description, 60) + "\") e' lo stesso scambio "
-                                    + "dell'Entry appena acquisita dal chiamante (form compilata nel chiamante, inviata nell'incluso): non si aggiunge.");
+                            notes.add(Msg.get("note.sameEntry", id, abbreviate(b.description, 60)));
                         }
                     }
                 }
@@ -103,11 +103,10 @@ public final class IncludedMovements {
         int n = 1;
         for (SubProcess sp : caller.subProcesses) sp.step = n++;
         if (notes != null && !rep.insertedIds.isEmpty()) {
-            notes.add("Use case inclusi " + rep.insertedIds + ": misurati una sola volta e riusati; i loro " + rep.insertedMovements
-                    + " data movement sono inseriti qui, al punto di include, e contano in questo processo funzionale (v8.0, G-2).");
+            notes.add(Msg.get("note.included", String.join(", ", rep.insertedIds), rep.insertedMovements));
         }
         for (String m : rep.missing) {
-            if (notes != null) notes.add("Include di [" + m + "]: nessuna misura disponibile (use case non trovato, astratto o include ciclico).");
+            if (notes != null) notes.add(Msg.get("note.includeNoMeasure", m));
         }
         return rep;
     }

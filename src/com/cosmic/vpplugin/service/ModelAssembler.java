@@ -1,5 +1,6 @@
 package com.cosmic.vpplugin.service;
 
+import com.cosmic.vpplugin.i18n.Msg;
 import com.cosmic.vpplugin.document.ActorCatalog;
 import com.cosmic.vpplugin.document.UseCaseChunk;
 import com.cosmic.vpplugin.model.CosmicJsonModel;
@@ -30,7 +31,7 @@ public final class ModelAssembler {
         uc.id = chunk.id;                       // identita' ORIGINALE dal documento, mai dall'LLM
         uc.name = chunk.name;
         uc.subsystem = chunk.subsystem;
-        uc.specification = chunk.reference == null ? "" : "Riferimento nel documento: " + chunk.reference;
+        uc.specification = chunk.reference == null ? "" : Msg.get("desc.reference") + " " + chunk.reference;
         uc.mainScenario.addAll(chunk.mainSentences);
         uc.exceptions.addAll(chunk.otherSentences);
         uc.entryCondition = chunk.meta.entryCondition;
@@ -64,7 +65,7 @@ public final class ModelAssembler {
         if (uc.isMeasurable()) {
             if (measured.functionalProcesses.isEmpty()) {
                 FunctionalProcess empty = new FunctionalProcess();
-                empty.triggeringEvent = measured.error == null ? "" : "(misura non riuscita: " + measured.error + ")";
+                empty.triggeringEvent = measured.error == null ? "" : Msg.get("note.failed", measured.error);
                 measured.functionalProcesses.add(empty);
             }
             int n = 1;
@@ -121,17 +122,17 @@ public final class ModelAssembler {
         }
         // v7.2 - Functional User ripulito e risolto sugli attori REALI dello use case (mai "5.1 User", mai celle vuote su un Entry, mai "user")
         int fuFixed = FunctionalUserResolver.normalizeUseCase(model, uc);
-        if (fuFixed > 0) uc.notes.add("Functional User normalizzato su " + fuFixed + " data movement (attori dello use case al posto di valori generici o sporchi).");
+        if (fuFixed > 0) uc.notes.add(Msg.count("note.users", fuFixed));
         return uc;
     }
 
     /** v8.2 - Testo del processo funzionale di uno use case misurabile non ancora misurato (scheletro dal documento). */
-    public static final String NOT_YET_MEASURED = "(non ancora misurato)";
+    public static String notYetMeasured() { return Msg.get("note.notYet"); }
 
     /**
      * v8.2 (P-8.1.5) - Lo use case come lo descrive il DOCUMENTO, prima di qualunque misura: identita', relazioni (include, extend,
      * generalizzazione), attori dichiarati e ruolo strutturale ({@link UseCaseMeasurer#structuralRole}). Nessun data movement: uno use case
-     * misurabile ha un solo processo funzionale vuoto, "{@value #NOT_YET_MEASURED}", come uno use case la cui misura e' fallita. E' la base
+     * misurabile ha un solo processo funzionale vuoto, {@link #notYetMeasured}, come uno use case la cui misura e' fallita. E' la base
      * da cui si pianificano e disegnano i diagrammi all'inizio dell'analisi; la misura sostituira' l'elemento quando arriva.
      *
      * <p>Unica differenza strutturale possibile rispetto allo use case misurato: se il documento non dichiara alcun attore, l'attore viene
@@ -150,7 +151,7 @@ public final class ModelAssembler {
         o.role = role == null ? UseCaseMeasurer.Role.CONCRETE : role;
         o.outOfScope = outOfScope;
         UseCase uc = buildUseCase(model, chunk, o, area, allChunks, knownUseCaseIds, catalog);
-        for (FunctionalProcess fp : uc.functionalProcesses) fp.triggeringEvent = NOT_YET_MEASURED;
+        for (FunctionalProcess fp : uc.functionalProcesses) fp.triggeringEvent = notYetMeasured();
         return uc;
     }
 

@@ -103,7 +103,7 @@ public final class PipelineDriver {
                 boolean failed = false;
                 try {
                     measured = s.measure(chunk);
-                    if (measured == null) throw new java.io.IOException("use case non trovato nel motore di misura");
+                    if (measured == null) throw new java.io.IOException(Msg.get("note.notFound"));
                     if (measured.unusable) {
                         failed = true;
                         if (r.firstError == null) r.firstError = Msg.get("run.badAnswer");

@@ -1,5 +1,6 @@
 package com.cosmic.vpplugin.document;
 
+import com.cosmic.vpplugin.i18n.Msg;
 import com.cosmic.vpplugin.json.MiniJsonParser;
 import com.cosmic.vpplugin.llm.RetryPolicy;
 import com.cosmic.vpplugin.llm.ServerDialect;
@@ -151,13 +152,13 @@ public final class LmStudioStructureClient implements StructureLlm {
         try {
             parsed = MiniJsonParser.parse(raw);
         } catch (RuntimeException e) {
-            throw new IOException("risposta non JSON: " + abbreviate(raw));
+            throw new IOException(Msg.get("llm.notJson", abbreviate(raw)));
         }
-        if (!(parsed instanceof Map)) throw new IOException("risposta inattesa: " + abbreviate(raw));
+        if (!(parsed instanceof Map)) throw new IOException(Msg.get("llm.unexpected", abbreviate(raw)));
         Map<String, Object> root = (Map<String, Object>) parsed;
-        if (root.get("error") != null) throw new IOException("errore dal server: " + abbreviate(String.valueOf(root.get("error"))));
+        if (root.get("error") != null) throw new IOException(Msg.get("llm.serverError", abbreviate(String.valueOf(root.get("error")))));
         Object choices = root.get("choices");
-        if (!(choices instanceof List) || ((List<Object>) choices).isEmpty()) throw new IOException("risposta senza 'choices'");
+        if (!(choices instanceof List) || ((List<Object>) choices).isEmpty()) throw new IOException(Msg.get("llm.noChoices"));
         Map<String, Object> first = (Map<String, Object>) ((List<Object>) choices).get(0);
         Map<String, Object> message = first.get("message") instanceof Map ? (Map<String, Object>) first.get("message") : null;
         String content = message == null || message.get("content") == null ? "" : String.valueOf(message.get("content"));

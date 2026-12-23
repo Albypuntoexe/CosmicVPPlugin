@@ -82,9 +82,9 @@ public final class StructureResult {
 
         /** Per chi legge: "[UC-1] include [UC-2]", "[UC-3] estende [UC-1]", "[UC-5] specializza [UC-4]". */
         public String sentence() {
-            if (kind.startsWith("extend")) return "[" + from + "] estende [" + to + "]";
-            if (kind.endsWith("generalization")) return "[" + to + "] specializza [" + from + "]";
-            return "[" + from + "] include [" + to + "]";
+            if (kind.startsWith("extend")) return com.cosmic.vpplugin.i18n.Msg.get("rel.extends", from, to);
+            if (kind.endsWith("generalization")) return com.cosmic.vpplugin.i18n.Msg.get("rel.specializes", to, from);
+            return com.cosmic.vpplugin.i18n.Msg.get("rel.includes", from, to);
         }
 
         @Override

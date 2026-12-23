@@ -1,5 +1,7 @@
 package com.cosmic.vpplugin.document;
 
+import com.cosmic.vpplugin.i18n.Msg;
+
 import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.Method;
@@ -77,8 +79,7 @@ public final class PdfDocumentParser implements DocumentParser {
                 Method getText = stripperClass.getMethod("getText", documentClass);
                 String text = (String) getText.invoke(stripper, document);
                 if (text == null || text.isBlank()) {
-                    throw new IOException("PDFBox non ha estratto testo da '" + file.getName()
-                            + "' (probabilmente e' un PDF scansionato/immagine: servirebbe OCR, non supportato).");
+                    throw new IOException(Msg.get("file.scannedPdf", file.getName()));
                 }
                 return text.trim();
             } finally {
@@ -88,8 +89,7 @@ public final class PdfDocumentParser implements DocumentParser {
         } catch (IOException io) {
             throw io;
         } catch (ReflectiveOperationException reflectiveEx) {
-            throw new IOException("Errore durante l'invocazione di PDFBox (versione del jar incompatibile?): "
-                    + reflectiveEx, reflectiveEx);
+            throw new IOException(Msg.get("file.pdfbox", reflectiveEx), reflectiveEx);
         }
     }
 
@@ -109,10 +109,7 @@ public final class PdfDocumentParser implements DocumentParser {
         File libDir = new File(pluginDir, "lib");
         File jar = findPdfBoxJar(libDir);
         if (jar == null) {
-            throw new IOException("Apache PDFBox non trovato. Copia il jar 'pdfbox-app-*.jar' "
-                    + "(scaricabile da https://pdfbox.apache.org/download.cgi) nella cartella:\n"
-                    + libDir.getAbsolutePath()
-                    + "\ne riprova (non serve riavviare Visual Paradigm, viene caricato al volo).");
+            throw new IOException(Msg.get("file.noPdfbox", libDir.getAbsolutePath()));
         }
         try {
             URL jarUrl = jar.toURI().toURL();
@@ -121,7 +118,7 @@ public final class PdfDocumentParser implements DocumentParser {
             cachedPdfBoxLoader = new URLClassLoader(new URL[]{jarUrl}, null);
             return cachedPdfBoxLoader;
         } catch (MalformedURLException e) {
-            throw new IOException("Percorso del jar PDFBox non valido: " + jar, e);
+            throw new IOException(Msg.get("file.pdfboxPath", jar), e);
         }
     }
 

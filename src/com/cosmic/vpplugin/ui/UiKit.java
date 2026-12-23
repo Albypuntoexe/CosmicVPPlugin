@@ -1,6 +1,15 @@
 package com.cosmic.vpplugin.ui;
 
+import java.awt.event.ComponentEvent;
+import java.awt.event.ComponentAdapter;
+import java.awt.Dimension;
+import javax.swing.BorderFactory;
+import javax.swing.BoxLayout;
+import javax.swing.Icon;
+import javax.swing.JButton;
+import javax.swing.JComponent;
 import javax.swing.JLabel;
+import javax.swing.JPanel;
 import javax.swing.JTextPane;
 import javax.swing.text.AbstractDocument;
 import javax.swing.text.LabelView;
@@ -8,29 +17,75 @@ import javax.swing.text.StyledEditorKit;
 import javax.swing.text.View;
 import javax.swing.text.ViewFactory;
 import java.awt.Color;
+import java.awt.Component;
+import java.awt.FlowLayout;
 import java.awt.Font;
+import java.awt.FontMetrics;
 import java.awt.Graphics;
 import java.awt.Graphics2D;
+import java.awt.GridBagLayout;
 import java.awt.RenderingHints;
 
-/** Colori e pezzi comuni delle schede. */
+/** Pezzi comuni delle schede. */
 final class UiKit {
-
-    static final Color HINT = new Color(90, 90, 90);
-    static final Color ERROR_TEXT = new Color(160, 0, 0), ERROR_BACK = new Color(255, 228, 226);
-    static final Color WARNING_TEXT = new Color(122, 72, 0), WARNING_BACK = new Color(255, 242, 204);
 
     private UiKit() { }
 
-    /** Il colore di un movimento: accompagna sempre la lettera, non la sostituisce. */
-    static Color movementColor(String type) {
-        switch (type == null ? "" : type) {
-            case "E": return new Color(27, 122, 61);
-            case "X": return new Color(186, 84, 0);
-            case "R": return new Color(28, 95, 168);
-            case "W": return new Color(122, 50, 148);
-            default: return new Color(120, 120, 120);
+    /** La lettera del movimento in un quadratino del suo colore. */
+    static final class Badge implements Icon {
+        private final String letter;
+        private final int size;
+
+        Badge(String letter, Font font) {
+            this.letter = letter == null ? "" : letter;
+            this.size = Math.max(14, Math.round(font.getSize2D() * 1.35f));
         }
+
+        @Override public int getIconWidth() { return size; }
+        @Override public int getIconHeight() { return size; }
+
+        @Override
+        public void paintIcon(Component c, Graphics g, int x, int y) {
+            if (letter.isEmpty()) return;
+            Graphics2D g2 = smooth(g);
+            g2.setColor(Theme.movement(letter));
+            g2.fillRoundRect(x, y, size, size, 6, 6);
+            g2.setColor(Color.WHITE);
+            g2.setFont(c.getFont().deriveFont(Font.BOLD, size * 0.72f));
+            FontMetrics m = g2.getFontMetrics();
+            g2.drawString(letter, x + (size - m.stringWidth(letter)) / 2f, y + (size + m.getAscent() - m.getDescent()) / 2f);
+            g2.dispose();
+        }
+    }
+
+    /** L'altezza di una riga di tabella: segue il carattere di VP, anche ingrandito. */
+    static int rowHeight(Component c) { return Math.max(22, c.getFontMetrics(c.getFont()).getHeight() + 7); }
+
+    /** Testo che va a capo dentro un'etichetta. */
+    static String html(String s) {
+        return "<html>" + s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\n", "<br>") + "</html>";
+    }
+
+    /** Una scheda ancora vuota: che cosa ci sara' e che cosa fare per averlo. */
+    static JPanel emptyState(String title, String text, JButton... actions) {
+        JLabel head = new JLabel(title);
+        head.setFont(head.getFont().deriveFont(Font.BOLD, head.getFont().getSize2D() + 3));
+        JLabel body = new JLabel("<html><div style='width:330px;text-align:center'>" + html(text).substring(6));
+        body.setForeground(Theme.hint());
+        JPanel column = new JPanel();
+        column.setLayout(new BoxLayout(column, BoxLayout.Y_AXIS));
+        for (JComponent c : new JComponent[]{head, body}) {
+            c.setAlignmentX(Component.CENTER_ALIGNMENT);
+            c.setBorder(BorderFactory.createEmptyBorder(0, 12, 10, 12));      // con lo schermo ingrandito il testo si allarga un po'
+            column.add(c);
+        }
+        JPanel row = new JPanel(new FlowLayout(FlowLayout.CENTER, 6, 0));
+        for (JButton b : actions) row.add(b);
+        row.setAlignmentX(Component.CENTER_ALIGNMENT);
+        if (actions.length > 0) column.add(row);
+        JPanel all = new JPanel(new GridBagLayout());
+        all.add(column);
+        return all;
     }
 
     static Graphics2D smooth(Graphics g) {
@@ -40,16 +95,44 @@ final class UiKit {
         return g2;
     }
 
+    /** Un elenco a discesa largo quanto la sua voce piu' lunga: in Windows da solo la taglia. */
+    static <T> javax.swing.JComboBox<T> wider(javax.swing.JComboBox<T> box) {
+        Dimension d = box.getPreferredSize();
+        int longest = 0;
+        for (int i = 0; i < box.getItemCount(); i++) longest = Math.max(longest, box.getFontMetrics(box.getFont()).stringWidth(String.valueOf(box.getItemAt(i))));
+        box.setPreferredSize(new Dimension(Math.max(d.width, longest + 40), d.height));
+        return box;
+    }
+
     static JLabel hint(String text) {
         JLabel l = new JLabel(text);
-        l.setForeground(HINT);
-        l.setFont(l.getFont().deriveFont(Font.PLAIN, 11f));
+        l.setForeground(Theme.hint());
+        l.setFont(l.getFont().deriveFont(Font.PLAIN, Math.max(11f, l.getFont().getSize2D() - 1)));
         return l;
     }
 
     /** Un testo in sola lettura che va a capo sempre, anche dentro un percorso o un id senza spazi. */
-    static JTextPane readOnlyText() {
-        JTextPane pane = new JTextPane();
+    static JTextPane readOnlyText() { return configured(new JTextPane()); }
+
+    /** Come sopra, alto quanto il suo testo nella larghezza di {@code box}: da solo, prima di comparire, direbbe un'altezza qualunque. */
+    static JTextPane textIn(JComponent box, int margin) {
+        JTextPane pane = configured(new JTextPane() {
+            private static final long serialVersionUID = 1L;
+            @Override
+            public Dimension getPreferredSize() {
+                int width = box.getWidth() <= margin ? 600 : box.getWidth() - margin;
+                View all = getUI().getRootView(this);
+                all.setSize(width, Integer.MAX_VALUE);
+                return new Dimension(width, (int) Math.ceil(all.getPreferredSpan(View.Y_AXIS)) + getInsets().top + getInsets().bottom);
+            }
+        });
+        box.addComponentListener(new ComponentAdapter() {
+            @Override public void componentResized(ComponentEvent e) { pane.revalidate(); }
+        });
+        return pane;
+    }
+
+    private static JTextPane configured(JTextPane pane) {
         pane.setEditorKit(new WrapKit());
         pane.setEditable(false);
         return pane;

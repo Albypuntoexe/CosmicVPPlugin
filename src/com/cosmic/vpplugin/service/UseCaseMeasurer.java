@@ -1,5 +1,6 @@
 package com.cosmic.vpplugin.service;
 
+import com.cosmic.vpplugin.i18n.Msg;
 import com.cosmic.vpplugin.document.UseCaseChunk;
 import com.cosmic.vpplugin.document.UseCaseChunk.StepRow;
 import com.cosmic.vpplugin.model.CosmicJsonModel.FunctionalProcess;
@@ -358,8 +359,7 @@ public final class UseCaseMeasurer {
             }
             for (String p : exp.inheritedFromIds) {
                 UseCaseChunk pc = byId.get(p);
-                o.notes.add("Generalizzazione: i passi del genitore astratto [" + p + "]" + (pc == null ? "" : " " + pc.name)
-                        + " sono ereditati da questo use case concreto.");
+                o.notes.add(Msg.get("note.inherits", (p + "] " + (pc == null ? "" : pc.name)).trim()));
             }
             // 2) i punti di include scritti dentro una frase diventano righe di include (vi si inseriranno i movimenti dell'incluso)
             o.notes.addAll(ScenarioExpander.rewriteExecuteReferences(exp));
@@ -371,7 +371,7 @@ public final class UseCaseMeasurer {
             // 3) classificazione strutturale
             if (chunk.meta.abstractUc) {
                 o.role = Role.ABSTRACT;
-                o.notes.add("Use case ASTRATTO: non e' misurabile (nessun CFP); i figli concreti ereditano passi e attori e sono misurati al suo posto.");
+                o.notes.add(Msg.get("note.abstract"));
                 hooks.onLog(chunk, "use case astratto: escluso dalla misura.");
                 outcomes.put(id, o);
                 return o;
@@ -382,15 +382,13 @@ public final class UseCaseMeasurer {
                 for (UseCaseChunk.SectionScenario s : sectionCallersOf.getOrDefault(id, Collections.<UseCaseChunk.SectionScenario>emptyList())) {
                     callers.add(s.chunk.id + " (" + s.chunk.name + ")");
                 }
-                o.notes.add("Raggiungibile solo dentro il flusso di " + callers + " (non e' associato a un attore come punto d'ingresso del suo package): "
-                        + "nessun processo funzionale proprio. Misurato una sola volta; i suoi data movement sono inseriti e contati nei chiamanti.");
+                o.notes.add(Msg.get("note.fragment", String.join(", ", callers)));
                 hooks.onLog(chunk, "nessun FP proprio: misurato una volta e inserito in " + callers + ".");
             }
             for (String[] ext : extendersOf.getOrDefault(id, new ArrayList<String[]>())) {
                 UseCaseChunk ec = byId.get(ext[0]);
-                o.notes.add("Estensione <<extend>>: [" + ext[0] + "]" + (ec == null ? "" : " " + ec.name)
-                        + (ext[1].isEmpty() ? "" : " (punto di estensione: " + ext[1] + ")")
-                        + " e' un processo funzionale distinto, con il proprio evento scatenante: i suoi CFP non sono contati qui.");
+                o.notes.add(Msg.get("note.extension", ("[" + ext[0] + "]" + (ec == null ? "" : " " + ec.name)
+                        + (ext[1].isEmpty() ? "" : " (extension point: " + ext[1] + ")"))));
             }
 
             // 4) corpo: prima i corpi degli inclusi (in profondita'), poi la misura LLM dei passi propri, poi l'inserimento dei corpi inclusi
@@ -506,14 +504,12 @@ public final class UseCaseMeasurer {
         }
         if (candidates.size() == 1) return candidates.get(0);
         if (candidates.size() > 1) {
-            if (notes != null) notes.add("Riga di include di [" + written + "]: piu' use case inclusi con quell'id " + idsOf(candidates)
-                    + "; si usa il primo.");
+            if (notes != null) notes.add(Msg.get("note.includeSameId", written, idsOf(candidates)));
             return candidates.get(0);
         }
         UseCaseChunk byText = resolve(written);
         if (byText != null && notes != null) {
-            notes.add("Riga di include di [" + written + "] senza la relazione <<include>> nella struttura del documento (convertita in extend o "
-                    + "non dichiarata): non espansa.");
+            notes.add(Msg.get("note.includeNoRelation", written));
         }
         return null;
     }
@@ -551,7 +547,7 @@ public final class UseCaseMeasurer {
         try {
             fp = measureRows(tmp, sc, exp);
         } catch (IOException e) {
-            host.notes.add("Scenario della sezione [" + sc.id + "] " + sc.name + " non misurato (" + e.getMessage() + "): resta il processo dei passi propri.");
+            host.notes.add(Msg.get("note.sectionFailed", sc.id, sc.name, e.getMessage()));
             hooks.onLog(host.chunk, "scenario della sezione " + sc.id + " non misurato: " + e.getMessage());
             return IncludedMovements.copy(host.body);
         }
@@ -560,10 +556,7 @@ public final class UseCaseMeasurer {
         host.notes.addAll(tmp.notes);
         recordInserted(host.expanded, insertIncluded(sc, fp, host.notes));
         fp.fpName = sc.name;
-        host.notes.add("Processo funzionale \"" + sc.name + "\": e' lo scenario della sezione [" + sc.id + "]" + (sec.declaredId == null ? ""
-                : " (la sua tabella porta l'id " + sec.declaredId + ")") + ", misurato come un'unica unita' con gli use case inclusi espansi ([CosMet] "
-                + "par. 4.3). E' mostrato qui perche' questo e' lo use case del package associato all'attore da cui il flusso parte (R15). Agli altri "
-                + "chiamanti di questo use case si inseriscono solo i movimenti dei suoi passi propri.");
+        host.notes.add(Msg.get(sec.declaredId == null ? "note.section" : "note.section.id", sc.name, sc.id, sec.declaredId));
         hooks.onLog(host.chunk, "ospita lo scenario della sezione " + sc.id + " (" + sc.name + "): un FP con gli inclusi espansi.");
         return fp;
     }
@@ -587,7 +580,7 @@ public final class UseCaseMeasurer {
     static String triggeringEventOf(FunctionalProcess fp) {
         for (SubProcess sp : fp.subProcesses) {
             String t = sp.description == null ? "" : sp.description.trim();
-            if (t.isEmpty() || UseCaseChunk.callTargetOf(t) != null || t.startsWith(CosmicMicroLoop.IMPLICIT_READ_PREFIX)) continue;
+            if (t.isEmpty() || UseCaseChunk.callTargetOf(t) != null || CosmicMicroLoop.isImplicitRead(t)) continue;
             while (t.endsWith(".")) t = t.substring(0, t.length() - 1).trim();
             return t;
         }
@@ -619,8 +612,7 @@ public final class UseCaseMeasurer {
         if (rows.isEmpty() && !hasStepText(lines)) {
             // v10.1.2 (P-10.1.11): senza righe dello scenario lo Split riceveva un testo vuoto e rispondeva con un rifiuto, che il Micro-Loop
             // misurava come un'Exit (K01726, US1.003, fase 4: un FP da 1 CFP). Nessuna chiamata: la misura fallisce con il motivo, visibile
-            throw new IOException("lo use case non ha righe dello scenario nel testo letto: non misurato (nessuna chiamata allo Split). "
-                    + "Da controllare sul documento e sulle segnalazioni della lettura della struttura.");
+            throw new IOException(Msg.get("note.noScenario"));
         }
         hooks.checkCancelled();
         UseCaseChunk segChunk = chunk.withScenarioLines(lines);
@@ -630,13 +622,13 @@ public final class UseCaseMeasurer {
         List<FunctionalProcess> partFps = new ArrayList<>();
         for (int p = 0; p < parts.size(); p++) {
             hooks.checkCancelled();
-            String suffix = parts.size() > 1 ? " (parte " + (p + 1) + "/" + parts.size() + ")" : "";
-            hooks.onStage(chunk, "Step 1/2: split" + suffix);
+            String suffix = parts.size() > 1 ? Msg.get("ui.stage.part", p + 1, parts.size()) : "";
+            hooks.onStage(chunk, Msg.get("ui.stage.split") + suffix);
             String part = trimNewlines(parts.get(p));
             String[] split = splitter.split(part);
             if (split[0] == split[1]) hooks.onLog(chunk, "output dello Split vuoto: uso lo scenario originale per la misura.");
-            hooks.onStage(chunk, "Step 2/2: misura" + suffix);
-            CosmicMicroLoop loop = new CosmicMicroLoop(llm, observerFor(chunk, "Step 2/2: misura" + suffix)).withKnownActors(chunk.primaryActors)
+            hooks.onStage(chunk, Msg.get("ui.stage.measure") + suffix);
+            CosmicMicroLoop loop = new CosmicMicroLoop(llm, observerFor(chunk, Msg.get("ui.stage.measure") + suffix)).withKnownActors(chunk.primaryActors)
                     .withObjectCatalog(objectCatalog);
             CosmicMicroLoop.Result r = loop.measure(chunk.name, split[0], split[1]);
             o.sentences += r.sentences;

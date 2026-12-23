@@ -1,5 +1,7 @@
 package com.cosmic.vpplugin.document;
 
+import com.cosmic.vpplugin.i18n.Msg;
+
 import javax.xml.stream.XMLInputFactory;
 import javax.xml.stream.XMLStreamConstants;
 import javax.xml.stream.XMLStreamException;
@@ -64,19 +66,17 @@ public final class DocxDocumentParser implements DocumentParser {
         try (ZipFile zip = new ZipFile(file)) {
             ZipEntry entry = zip.getEntry(DOCUMENT_XML_ENTRY);
             if (entry == null) {
-                throw new IOException("Il file '" + file.getName()
-                        + "' non contiene " + DOCUMENT_XML_ENTRY + ": non e' un .docx valido "
-                        + "(o e' protetto/cifrato, non supportato).");
+                throw new IOException(Msg.get("file.badDocx", file.getName()));
             }
             Map<String, StyleInfo> styles = readStyles(zip);
             String text;
             try (InputStream in = zip.getInputStream(entry)) {
                 text = parseBody(in, styles);
             } catch (XMLStreamException e) {
-                throw new IOException("XML del .docx non leggibile: " + e.getMessage(), e);
+                throw new IOException(Msg.get("file.brokenDocx", e.getMessage()), e);
             }
             if (text.isBlank()) {
-                throw new IOException("Nessun testo estraibile da '" + file.getName() + "'.");
+                throw new IOException(Msg.get("file.empty", file.getName()));
             }
             return text;
         }

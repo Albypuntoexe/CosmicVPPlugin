@@ -333,7 +333,7 @@ public final class CosmicModelSerializer {
     public static CosmicJsonModel fromJson(String json) {
         Map<String, Object> root = MiniJsonParser.parseObject(json);
         CosmicJsonModel m = new CosmicJsonModel();
-        m.projectName = str(root.get("projectName"), "Progetto COSMIC AI");
+        m.projectName = str(root.get("projectName"), "COSMIC AI");
         m.systemName = str(root.get("systemName"), null);          // v5: assente nei file precedenti
         m.vpSystemId = str(root.get("vpSystemId"), null);
 

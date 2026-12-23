@@ -1,5 +1,6 @@
 package com.cosmic.vpplugin.service;
 
+import com.cosmic.vpplugin.i18n.Msg;
 import com.cosmic.vpplugin.calculator.CosmicCalculator;
 import com.cosmic.vpplugin.calculator.CosmicCalculator.AreaReport;
 import com.cosmic.vpplugin.calculator.CosmicCalculator.CosmicReport;
@@ -61,7 +62,7 @@ public final class CosmicCsvExporter {
                     for (FunctionalProcess f : dto.functionalProcesses) fpById.put(f.fpId, f);
                 }
                 if (uc.functionalProcesses.isEmpty()) {
-                    row(sb, uc.id, uc.name, "", "", "", "", "", "", "", "Nessun Functional Process misurato: verificare lo use case",
+                    row(sb, uc.id, uc.name, "", "", "", "", "", "", "", Msg.get("csv.noProcess"),
                             "", "", subsystem, area.label);
                     continue;
                 }
@@ -70,7 +71,7 @@ public final class CosmicCsvExporter {
                     String fu = fpDto == null ? "" : fur.processUser(fpDto);
                     boolean measured = fp.totalCfp > 0;
                     String warning = fp.warning == null ? "" : fp.warning;
-                    if (!measured && warning.isEmpty()) warning = "Processo senza data movement: non misurato";
+                    if (!measured && warning.isEmpty()) warning = Msg.get("csv.noMovement");
                     row(sb, uc.id, uc.name, fp.fpId, fp.fpName,
                             measured ? String.valueOf(fp.entryCount) : "", measured ? String.valueOf(fp.exitCount) : "",
                             measured ? String.valueOf(fp.readCount) : "", measured ? String.valueOf(fp.writeCount) : "",
@@ -105,7 +106,7 @@ public final class CosmicCsvExporter {
             ucs += areaUcs;
             fps += areaFps;
         }
-        row(sb, "TOTALE", "", "", String.valueOf(ucs), String.valueOf(report.totalCfp), String.valueOf(fps));
+        row(sb, Msg.get("csv.total"), "", "", String.valueOf(ucs), String.valueOf(report.totalCfp), String.valueOf(fps));
         return sb.toString();
     }
 
@@ -140,12 +141,12 @@ public final class CosmicCsvExporter {
 
     /** Spiega perche' un data movement riconosciuto vale 0 CFP, o da dove viene un sotto-processo costruito dal programma. */
     static String noteOf(SubProcess sp, int cfp) {
-        if (sp.unmeasured) return "Frase non misurata (risposta LLM mancante): da verificare";
-        if (sp.description != null && sp.description.startsWith(CosmicMicroLoop.IMPLICIT_READ_PREFIX)) {
-            return "Read implicita: i dati stampati/calcolati vengono dall'archivio";
+        if (sp.unmeasured) return Msg.get("csv.unmeasured");
+        if (CosmicMicroLoop.isImplicitRead(sp.description)) {
+            return Msg.get("csv.implicitRead");
         }
         if (sp.dataMovementType != null && !sp.dataMovementType.trim().isEmpty() && cfp == 0) {
-            return "Duplicato: stesso tipo, data group e oggetto gia' contati nel processo (un messaggio conta una sola volta)";
+            return Msg.get("csv.duplicate");
         }
         return "";
     }

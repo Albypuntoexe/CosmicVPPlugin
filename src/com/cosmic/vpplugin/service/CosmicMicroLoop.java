@@ -1,5 +1,6 @@
 package com.cosmic.vpplugin.service;
 
+import com.cosmic.vpplugin.i18n.Msg;
 import com.cosmic.vpplugin.json.MiniJsonParser;
 import com.cosmic.vpplugin.model.CosmicJsonModel.FunctionalProcess;
 import com.cosmic.vpplugin.model.CosmicJsonModel.SubProcess;
@@ -229,7 +230,7 @@ public final class CosmicMicroLoop {
             }
         }
         if (sentences.isEmpty()) {
-            throw new IOException("nessuna frase individuata nello scenario");
+            throw new IOException(Msg.get("note.noSentence"));
         }
         // v8.0 (G-2) - le righe "Include UC-X" sono i punti in cui si inseriscono i movimenti degli inclusi: se lo Split le ha riscritte in prosa
         // (run v7.5, UC-GES-03.4: "Include UC-GES-03.4.1 (Insertion of the new customer details ...)" -> "The system inserts the new customer
@@ -320,8 +321,8 @@ public final class CosmicMicroLoop {
                 observer.onLog("Frase " + s.index + "/" + total + " NON misurata (registrata senza data movement): " + abbreviate(s.text, 90));
                 if (transportFailure) {
                     if (++consecutiveTransportFailures >= MAX_CONSECUTIVE_TRANSPORT_FAILURES) {
-                        throw new IOException(MAX_CONSECUTIVE_TRANSPORT_FAILURES + " frasi consecutive senza risposta dall'LLM: "
-                                + (lastTransportError == null ? "" : lastTransportError.getMessage()), lastTransportError);
+                        throw new IOException(Msg.get("note.noAnswers", MAX_CONSECUTIVE_TRANSPORT_FAILURES,
+                                lastTransportError == null ? "" : lastTransportError.getMessage()), lastTransportError);
                     }
                 } else {
                     consecutiveTransportFailures = 0;     // l'LLM risponde, solo non nel formato atteso
@@ -379,7 +380,7 @@ public final class CosmicMicroLoop {
         if (parts.size() < 2) return one;
         StringBuilder list = new StringBuilder();
         for (Movement m : parts) list.append(list.length() == 0 ? "" : ", ").append(m.type).append(' ').append(m.dataGroup);
-        result.notes.add("Frase con piu' movimenti (" + abbreviate(s.text, 60) + "): " + list + ".");
+        result.notes.add(Msg.get("note.compound", abbreviate(s.text, 60), list));
         observer.onLog("Frase " + s.index + "/" + total + ": " + parts.size() + " movimenti (" + list + ").");
         return parts;
     }
@@ -409,6 +410,13 @@ public final class CosmicMicroLoop {
     public static final boolean IMPLICIT_READ_FOR_PRINT_OR_CALC = false;
     /** Prefisso della descrizione dei sotto-processi creati dal programma e non da una frase dello scenario. */
     public static final String IMPLICIT_READ_PREFIX = "[Read implicita] ";
+
+    /** Il sotto-processo creato per una Read implicita, in qualunque lingua sia stato scritto. */
+    public static boolean isImplicitRead(String description) {
+        if (description == null) return false;
+        for (String t : Msg.inAllLanguages("note.implicitRead")) if (description.startsWith(t.substring(0, t.indexOf(']') + 1))) return true;
+        return false;
+    }
 
     /** Che cosa il programma ha riconosciuto in una frase (vedi {@link StepAnalyzer}). */
     private enum SystemKind { NONE, BLANK_FORM, ASKS_CONFIRMATION, FORMAT_VALIDATION }
@@ -516,24 +524,22 @@ public final class CosmicMicroLoop {
         // 1) declassamenti
         if (m.type != null) {
             String why = null;
-            if (hint.system == SystemKind.BLANK_FORM && !"E".equals(m.type)) why = "mostra una form vuota (nessun dato dall'archivio)";
-            else if (hint.system == SystemKind.ASKS_CONFIRMATION) why = "e' solo una richiesta di conferma";
-            else if (hint.system == SystemKind.FORMAT_VALIDATION && !"E".equals(m.type)) why = "verifica solo il formato di dati gia' inseriti";
+            if (hint.system == SystemKind.BLANK_FORM && !"E".equals(m.type)) why = Msg.get("note.why.blankForm");
+            else if (hint.system == SystemKind.ASKS_CONFIRMATION) why = Msg.get("note.why.confirmation");
+            else if (hint.system == SystemKind.FORMAT_VALIDATION && !"E".equals(m.type)) why = Msg.get("note.why.format");
             else if (hint.user != null && hint.user.forbidsEntry()
                     && ("E".equals(m.type) || hint.user == StepAnalyzer.UserStep.CONTROL && StepAnalyzer.isOnlyControl(s.text))) {
                 why = hint.user == StepAnalyzer.UserStep.CLICK_OPENS
-                        ? "il click apre soltanto una schermata/form (nessun dato identificativo)"
-                        : "e' un passo di controllo (conferma, chiusura, annullamento, pulsante dopo l'inserimento dei dati)";
+                        ? Msg.get("note.why.opens") : Msg.get("note.why.control");
             } else if (hint.user == null && StepAnalyzer.isOnlyControl(s.text) && StepAnalyzer.hasActorSubject(s.text, knownActorCells)) {
-                why = "e' un passo di controllo dell'utente, anche se la colonna dell'attore dice '" + s.actorHint + "'";
+                why = Msg.get("note.why.controlOf", s.actorHint);
             } else if (("E".equals(m.type) || "X".equals(m.type)) && !StepAnalyzer.isSystemStep(s.actorHint, s.text)
                     && (StepAnalyzer.isControlButton(s.text) || isControlLabel(m.dataGroup) || isControlLabel(m.objectOfInterest))) {
                 // v7.3 - "clicks the 'Continue'/'Cancel' button": il data group proposto e' il nome del pulsante, non un dato del dominio
-                why = "e' un pulsante di puro controllo (Cancel/Continue/Back/Close/OK): nessun dato del dominio attraversa il confine";
+                why = Msg.get("note.why.button");
             }
             if (why != null) {
-                result.notes.add("Passo " + s.index + " (" + abbreviate(s.text, 60) + "): nessun data movement, " + why
-                        + ". La risposta dell'LLM (" + m.type + ") e' stata scartata dalla regola.");
+                result.notes.add(Msg.get("note.dropped", s.index, abbreviate(s.text, 60), why, m.type));
                 observer.onLog("Frase " + s.index + "/" + total + ": " + m.type + " scartato, " + why + ".");
                 return noMovement();
             }
@@ -644,7 +650,7 @@ public final class CosmicMicroLoop {
             }
         }
         if (answers == null) {
-            throw transport != null ? transport : new IOException("risposta della misura per processo non interpretabile");
+            throw transport != null ? transport : new IOException(Msg.get("run.badAnswer"));
         }
 
         // domanda mirata (solo PROCESS): una chiamata per le righe in cui l'Entry attesa manca
@@ -963,9 +969,8 @@ public final class CosmicMicroLoop {
             SubProcess sp = subs.get(i);
             if ("R".equals(sp.dataMovementType)) return dropped;          // da qui in poi i dati hanno una sorgente nel processo
             if (!"X".equals(sp.dataMovementType) || sp.unmeasured || sp.manuallyEdited || isMessageMovement(sp)) continue;
-            notes.add("Passo " + sp.step + " (" + abbreviate(sp.description == null ? "" : sp.description, 60)
-                    + "): nessun data movement, Exit prima dell'Entry che avvia il processo e senza alcuna Read: i dati ("
-                    + sp.dataGroup + ") non sono stati ricevuti ne' letti da questo processo (gia' mostrati da un altro processo).");
+            notes.add(Msg.get("note.exitUnsourced", sp.step, abbreviate(sp.description == null ? "" : sp.description, 60),
+                    sp.dataGroup));
             sp.dataMovementType = null;
             sp.dataGroup = null;
             sp.objectOfInterest = null;
@@ -1004,8 +1009,8 @@ public final class CosmicMicroLoop {
             String clean = FunctionalUserResolver.cleanActor(sp.functionalUser);       // "user", "the actor", "System": nessun destinatario
             String fu = clean == null ? "" : clean.trim().toLowerCase(java.util.Locale.ROOT);
             if (!fu.isEmpty() && !clocks.contains(fu)) continue;
-            notes.add("Passo " + sp.step + " (" + abbreviate(sp.description == null ? "" : sp.description, 60) + "): nessun data movement, "
-                    + "l'Exit sarebbe diretto all'orologio (" + primaryActors + "), che genera solo l'evento scatenante e non riceve dati.");
+            notes.add(Msg.get("note.exitToClock", sp.step, abbreviate(sp.description == null ? "" : sp.description, 60),
+                    String.join(", ", primaryActors)));
             sp.dataMovementType = null;
             sp.dataGroup = null;
             sp.objectOfInterest = null;
@@ -1103,8 +1108,7 @@ public final class CosmicMicroLoop {
             if (("E".equals(type) || "X".equals(type)) && (uiDg || uiOoi)
                     && (isControlLabel(sp.dataGroup) || isControlLabel(sp.objectOfInterest) || StepAnalyzer.isControlButton(text)
                         || (h.user != null && h.user.forbidsEntry()))) {
-                result.notes.add("Passo " + sp.step + " (" + abbreviate(text, 60) + "): nessun data movement, il \"dato\" proposto ("
-                        + sp.dataGroup + ") e' un elemento dell'interfaccia di controllo, non un data group del dominio.");
+                result.notes.add(Msg.get("note.uiElement", sp.step, abbreviate(text, 60), sp.dataGroup));
                 sp.dataMovementType = null;
                 sp.dataGroup = null;
                 sp.objectOfInterest = null;
@@ -1150,8 +1154,7 @@ public final class CosmicMicroLoop {
             if (!blank(dg)) sp.dataGroup = dg.trim();
             String after = sp.dataGroup + " / " + sp.objectOfInterest;
             if (!after.equals(before)) {
-                result.notes.add("Passo " + sp.step + " (" + abbreviate(text, 60) + "): data group / oggetto di interesse ricondotti al dominio ("
-                        + before + " -> " + after + ").");
+                result.notes.add(Msg.get("note.renamed", sp.step, abbreviate(text, 60), before, after));
             }
         }
     }
@@ -1185,7 +1188,7 @@ public final class CosmicMicroLoop {
         List<StepAnalyzer.Row> rows = new ArrayList<>(subs.size());
         for (final SubProcess sp : subs) {
             final String text = sp.description == null ? "" : sp.description;
-            final boolean implicit = text.startsWith(IMPLICIT_READ_PREFIX);
+            final boolean implicit = isImplicitRead(text);
             rows.add(new StepAnalyzer.Row() {
                 @Override public String actor() { return implicit ? "System" : null; }
                 @Override public String text() { return text; }
@@ -1219,9 +1222,8 @@ public final class CosmicMicroLoop {
             sp.objectOfInterest = ooi;
             sp.dataGroup = domainDataGroup("E", kind, text, ooi);
             sp.functionalUser = null;                                     // risolto dal FunctionalUserResolver (attore dello use case)
-            notes.add("Entry mancante nel processo \"" + abbreviate(fp.triggeringEvent == null ? "" : fp.triggeringEvent, 60) + "\": il passo "
-                    + sp.step + " (" + abbreviate(text, 60) + ") e' stato promosso a Entry (" + sp.dataGroup + " / " + ooi
-                    + ") perche' innesca il trattamento di dati del passo " + domain.step + " (" + domain.dataMovementType + ").");
+            notes.add(Msg.get("note.entryAdded", sp.step, abbreviate(text, 60), sp.dataGroup, ooi, domain.step,
+                    domain.dataMovementType));
             return true;
         }
         return false;
@@ -1245,15 +1247,14 @@ public final class CosmicMicroLoop {
                     && sp.objectOfInterest != null && !"Message".equalsIgnoreCase(sp.objectOfInterest.trim())
                     && !alreadyRead(out, sp.objectOfInterest)) {
                 SubProcess read = new SubProcess();
-                read.description = IMPLICIT_READ_PREFIX + "il sistema legge dall'archivio i dati che poi stampa/calcola (" + abbreviate(s.text, 70) + ")";
+                read.description = Msg.get("note.implicitRead", abbreviate(s.text, 70));
                 read.dataMovementType = "R";
                 read.dataGroup = sp.dataGroup;
                 read.objectOfInterest = sp.objectOfInterest;
                 out.add(read);
                 outLabels.add(label);
                 inserted = true;
-                result.notes.add("Passo " + s.index + " (" + abbreviate(s.text, 60) + "): aggiunta una Read implicita di '" + sp.objectOfInterest
-                        + "' perche' il processo stampa/calcola dati e non li ha ancora letti dall'archivio.");
+                result.notes.add(Msg.get("note.readAdded", s.index, abbreviate(s.text, 60), sp.objectOfInterest));
             }
             out.add(sp);
             outLabels.add(label);
@@ -1475,8 +1476,7 @@ public final class CosmicMicroLoop {
                 Sentence old = out.get(best);
                 restored = new Sentence(old.index, inc.text, inc.actorHint != null ? inc.actorHint : old.actorHint, old.section, old.label);
                 out.set(best, restored);
-                notes.add("Lo Split aveva riscritto la riga di include di [" + target + "] (\"" + abbreviate(old.text, 60) + "\"): ripristinata, "
-                        + "vi si inseriscono i movimenti dell'incluso (nessuna misura propria).");
+                notes.add(Msg.get("note.includeRestored", target, abbreviate(old.text, 60)));
             } else {
                 int after = -1;
                 if (oi > 0) {
@@ -1488,7 +1488,7 @@ public final class CosmicMicroLoop {
                 }
                 restored = new Sentence(0, inc.text, inc.actorHint, inc.section, inc.label);
                 out.add(after + 1, restored);
-                notes.add("Lo Split aveva perso la riga di include di [" + target + "]: reinserita dopo la frase corrispondente del testo originale.");
+                notes.add(Msg.get("note.includeLost", target));
             }
             changed = true;
         }
@@ -1534,8 +1534,7 @@ public final class CosmicMicroLoop {
             if (gone.isEmpty()) continue;
             Sentence s = out.get(only);
             out.set(only, new Sentence(s.index, row.text, s.actorHint, s.section, s.label));
-            notes.add("Lo Split aveva tolto parole a una frase (" + String.join(", ", new java.util.TreeSet<>(all)) + "): uso la riga del documento, \""
-                    + abbreviate(row.text, 100) + "\".");
+            notes.add(Msg.get("note.wordsLost", String.join(", ", new java.util.TreeSet<>(all)), abbreviate(row.text, 100)));
         }
         return out;
     }

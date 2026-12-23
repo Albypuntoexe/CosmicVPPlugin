@@ -26,8 +26,6 @@ import java.util.List;
 /** La conversazione con l'Assistente a bolle: a destra chi scrive, a sinistra le risposte. Il testo si seleziona e si copia. */
 final class ChatView {
 
-    private static final Color MINE = new Color(214, 230, 250), THEIRS = new Color(238, 238, 238);
-
     private final Column column = new Column();
     private final JScrollPane scroll = new JScrollPane(column);
     private final JLabel empty = UiKit.hint(Msg.get("chat.empty"));
@@ -87,7 +85,7 @@ final class ChatView {
 
         Column() {
             super(null);
-            setBackground(Color.WHITE);
+            setBackground(Theme.surface());
         }
 
         private int arrange(int width, boolean place) {
@@ -124,7 +122,7 @@ final class ChatView {
             super(new BorderLayout(0, 2));
             mine = ChatStore.USER.equals(e.who);
             boolean error = ChatStore.ERROR.equals(e.who);
-            fill = mine ? MINE : error ? UiKit.ERROR_BACK : THEIRS;
+            fill = mine ? Theme.mineBubble() : error ? Theme.errorBack() : Theme.theirBubble();
             setOpaque(false);
             setBorder(BorderFactory.createEmptyBorder(6, 11, 8, 11));
             head = UiKit.hint(Msg.get(mine ? "chat.you" : error ? "chat.error" : "chat.assistant") + ", " + e.time);
@@ -132,8 +130,7 @@ final class ChatView {
             text.setMargin(new Insets(0, 0, 0, 0));
             text.setBorder(null);
             text.setFont(new Font(Font.DIALOG, Font.PLAIN, 12));
-            if (error) text.setForeground(UiKit.ERROR_TEXT);
-            else text.setForeground(new Color(25, 25, 25));
+            text.setForeground(error ? Theme.errorText() : Theme.text());
             if (mine || error) text.setText(e.text);
             else Markdown.render(e.text, text.getStyledDocument());
             add(head, BorderLayout.NORTH);
@@ -165,7 +162,7 @@ final class ChatView {
         private final Timer timer = new Timer(500, e -> tick());
 
         Waiting() {
-            setForeground(UiKit.HINT);
+            setForeground(Theme.hint());
             setFont(getFont().deriveFont(Font.ITALIC, 12f));
             tick();
             setPreferredSize(new Dimension(320, getPreferredSize().height));

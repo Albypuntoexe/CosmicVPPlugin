@@ -82,6 +82,9 @@ public interface CosmicAnalysisListener {
     /** Come e' finita l'analisi: dopo l'ultima notifica di fine, e di nuovo se un errore arriva dopo. */
     default void onRunEnded(AnalysisState.Outcome outcome) { }
 
+    /** Il riepilogo dell'ultima analisi, dopo tutte le altre notifiche di fine; null = non vale piu' (il progetto e' cambiato). */
+    default void onRunSummary(RunEnd end) { }
+
     default void onScopeChanged(String diagramName, CosmicReport scopedReport, CosmicReport projectTotalReport) {}
 
     /**

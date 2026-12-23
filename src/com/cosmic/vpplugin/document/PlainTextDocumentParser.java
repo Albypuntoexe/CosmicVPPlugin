@@ -1,5 +1,7 @@
 package com.cosmic.vpplugin.document;
 
+import com.cosmic.vpplugin.i18n.Msg;
+
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -24,7 +26,7 @@ public final class PlainTextDocumentParser implements DocumentParser {
     public String extractText(File file) throws IOException {
         String content = new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8).trim();
         if (content.isEmpty()) {
-            throw new IOException("Il file '" + file.getName() + "' e' vuoto.");
+            throw new IOException(Msg.get("file.empty", file.getName()));
         }
         return content;
     }

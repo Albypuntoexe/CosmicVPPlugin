@@ -1,5 +1,7 @@
 package com.cosmic.vpplugin.document;
 
+import com.cosmic.vpplugin.i18n.Msg;
+
 import java.io.File;
 import java.io.IOException;
 import java.util.List;
@@ -34,7 +36,6 @@ public final class DocumentParserFactory {
                 return parser.extractText(file);
             }
         }
-        throw new IOException("Formato file non supportato: '" + file.getName()
-                + "'. Formati accettati: .txt, .json, .docx, .pdf.");
+        throw new IOException(Msg.get("file.format", file.getName()));
     }
 }

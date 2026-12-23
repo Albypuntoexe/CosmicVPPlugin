@@ -1,5 +1,6 @@
 package com.cosmic.vpplugin.persistence;
 
+import com.cosmic.vpplugin.i18n.Msg;
 import com.vp.plugin.model.IProject;
 import com.vp.plugin.model.IProjectProperties;
 
@@ -23,7 +24,11 @@ public final class ProjectData {
     public static final String LOG = "cosmic.log";
     public static final String CHAT = "cosmic.chat";
     public static final String HISTORY = "cosmic.history";
-    public static final String[] ALL = {MODEL, LOG, CHAT, HISTORY};
+    /** L'ultima scelta dell'ambito di misura. */
+    public static final String SCOPE = "cosmic.scope";
+    /** Le voci da rivedere segnate come risolte. */
+    public static final String REVIEW = "cosmic.review";
+    public static final String[] ALL = {MODEL, LOG, CHAT, HISTORY, SCOPE, REVIEW};
 
     private static final String PREFIX = "gz1:";
 
@@ -80,11 +85,11 @@ public final class ProjectData {
 
     /** @throws IllegalArgumentException se il contenuto non e' stato scritto dal plugin o e' rovinato */
     public static String decode(String raw) {
-        if (!raw.startsWith(PREFIX)) throw new IllegalArgumentException("formato dei dati COSMIC non riconosciuto");
+        if (!raw.startsWith(PREFIX)) throw new IllegalArgumentException(Msg.get("log.data.unknown"));
         try (GZIPInputStream gz = new GZIPInputStream(new ByteArrayInputStream(Base64.getDecoder().decode(raw.substring(PREFIX.length()))))) {
             return new String(gz.readAllBytes(), StandardCharsets.UTF_8);
         } catch (IOException e) {
-            throw new IllegalArgumentException("dati COSMIC rovinati: " + e.getMessage(), e);
+            throw new IllegalArgumentException(Msg.get("log.data.broken", e.getMessage()), e);
         }
     }
 }
