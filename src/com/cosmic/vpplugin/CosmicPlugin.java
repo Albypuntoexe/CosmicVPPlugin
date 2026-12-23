@@ -40,6 +40,7 @@ public class CosmicPlugin implements VPPlugin {
             KeyboardFocusManager.getCurrentKeyboardFocusManager().removeKeyEventDispatcher(keyEventDispatcher);
             keyEventDispatcher = null;
         }
+        com.cosmic.vpplugin.ui.CosmicAnalyzerDialogHandler.closeDot();
         CosmicAiService.getInstance().stop();
         TechLog.add("Plugin disattivato.");
         TechLog.close();

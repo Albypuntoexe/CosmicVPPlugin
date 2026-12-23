@@ -426,6 +426,11 @@ public final class UseCaseDiagramGenerator {
         }
     }
 
+    /** Il nome del diagramma pianificato {@code i}, per il log. */
+    public String plannedName(int i) {
+        return i < 0 || i >= pendingPlans.size() ? "" : pendingPlans.get(i).name;
+    }
+
     /** v8.2 (P-8.1.5) - Disegna il diagramma {@code i} pianificato da {@link #planDiagrams} (forme, poi connettori). Solo EDT. */
     public void drawDiagram(int i) {
         if (i < 0 || i >= pendingPlans.size()) return;

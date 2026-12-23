@@ -36,6 +36,18 @@ public final class RetryPolicy {
         }
     }
 
+    /**
+     * Quanto aspettare la prima risposta di una richiesta della misura, in secondi (P-10.1.74: una richiesta persa costava 15 minuti di
+     * silenzio). Viste almeno {@value #KNOWN_ANSWERS} risposte, venti volte la piu' lenta, mai meno di due minuti ne' piu' dell'attesa
+     * scelta nelle impostazioni. Vale solo per il primo tentativo: dal secondo si aspetta quanto dicono le impostazioni.
+     */
+    public static int firstWaitSec(int answersSeen, long slowestMs, int settingSec) {
+        if (answersSeen < KNOWN_ANSWERS) return settingSec;
+        return (int) Math.min(settingSec, Math.max(120, slowestMs * 20 / 1000));
+    }
+
+    private static final int KNOWN_ANSWERS = 20;
+
     /** @param status 0 = nessuna risposta HTTP */
     public static int attempts(int status) {
         return status == 429 ? BUSY_ATTEMPTS : ATTEMPTS;

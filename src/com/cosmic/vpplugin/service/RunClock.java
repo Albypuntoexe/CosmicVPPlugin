@@ -1,0 +1,115 @@
+package com.cosmic.vpplugin.service;
+
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.LongSupplier;
+
+/**
+ * L'orologio di un'analisi: quanto e' passato, quanto manca circa, da quanto si aspetta una risposta dell'LLM.
+ * La stima viene dal lavoro gia' fatto (le frasi misurate, o le chiamate del passo di lettura) e non conta il tempo perso in richieste senza
+ * risposta: un server fermo per un quarto d'ora non fa crescere la stima di ore. Java puro, usabile da piu' thread.
+ */
+public final class RunClock {
+
+    /** Sotto questa soglia un'attesa e' normale e non si mostra. */
+    static final long QUIET_WAIT_MS = 30_000;
+    private static final double MIN_UNITS = 3;
+
+    /** Una lettura dell'orologio. */
+    public static final class Reading {
+        public final long elapsedMs;
+        /** -1 = non si sa ancora. */
+        public final long remainingMs;
+        /** true se la stima vale solo per il passo in corso (lettura del documento), non per tutta l'analisi. */
+        public final boolean stepOnly;
+        /** 0 = nessuna attesa insolita. */
+        public final long waitingMs;
+
+        public Reading(long elapsedMs, long remainingMs, boolean stepOnly, long waitingMs) {
+            this.elapsedMs = elapsedMs;
+            this.remainingMs = remainingMs;
+            this.stepOnly = stepOnly;
+            this.waitingMs = waitingMs;
+        }
+    }
+
+    private final LongSupplier now;
+    private long started = -1, pausedAt = -1, paused;
+    private long workStart, lastDone;
+    private double units, done;
+    private long lost;
+    private boolean stepOnly;
+    private final Map<Thread, Long> requests = new ConcurrentHashMap<>();
+
+    public RunClock() { this(System::currentTimeMillis); }
+
+    RunClock(LongSupplier now) { this.now = now; }
+
+    public synchronized void start() {
+        started = now.getAsLong();
+        pausedAt = -1;
+        paused = 0;
+        requests.clear();
+        beginWork(0, true);
+    }
+
+    /** L'analisi aspetta una scelta dell'utente: il tempo non corre. */
+    public synchronized void pause() { if (pausedAt < 0) pausedAt = now.getAsLong(); }
+
+    public synchronized void resume() {
+        if (pausedAt < 0) return;
+        paused += now.getAsLong() - pausedAt;
+        pausedAt = -1;
+    }
+
+    /** Comincia un lavoro di {@code units} unita'; 0 = durata non prevedibile. */
+    public synchronized void beginWork(double units, boolean stepOnly) {
+        this.units = units;
+        this.stepOnly = stepOnly;
+        done = 0;
+        lost = 0;
+        workStart = now.getAsLong();
+        lastDone = workStart;
+    }
+
+    public synchronized void addWork(double more) { units += more; }
+
+    /** Quante unita' sono finite; non torna mai indietro. */
+    public synchronized void progress(double doneUnits) {
+        if (doneUnits <= done) return;
+        done = Math.min(units, doneUnits);
+        lastDone = now.getAsLong();
+    }
+
+    public void requestSent() { requests.put(Thread.currentThread(), now.getAsLong()); }
+
+    /** @param answered false = nessuna risposta: quel tempo non dice quanto dura il lavoro */
+    public synchronized void requestEnded(boolean answered) {
+        Long sent = requests.remove(Thread.currentThread());
+        if (sent != null && !answered) lost += now.getAsLong() - sent;
+    }
+
+    public synchronized Reading read() {
+        long t = pausedAt >= 0 ? pausedAt : now.getAsLong();
+        long waiting = 0;
+        for (long sent : requests.values()) waiting = Math.max(waiting, t - sent);
+        long remaining = -1;
+        if (units > 0 && done >= Math.min(MIN_UNITS, units / 2)) {
+            double perUnit = Math.max(0, lastDone - workStart - lost) / done;
+            double left = units - done;
+            // fra un passo e l'altro la stima scende con il tempo, ma non sotto il lavoro che manca dopo quello in corso
+            remaining = Math.round(Math.max(perUnit * Math.max(0, left - 1), perUnit * left - (t - lastDone)));
+        }
+        return new Reading(started < 0 ? 0 : t - started - paused, remaining, stepOnly, waiting >= QUIET_WAIT_MS ? waiting : 0);
+    }
+
+    /** "45 s", "3 min 20 s", "1 h 5 min". */
+    public static String text(long ms) {
+        long s = Math.max(0, ms) / 1000;
+        if (s >= 3600) return (s / 3600) + " h " + (s % 3600) / 60 + " min";
+        return s >= 60 ? (s / 60) + " min " + (s % 60) + " s" : s + " s";
+    }
+
+    /** Una stima non ha i secondi: "meno di un minuto" lo dice chi scrive (0), poi minuti interi arrotondati. */
+    public static long minutes(long ms) { return ms < 60_000 ? 0 : Math.round(ms / 60_000.0); }
+}

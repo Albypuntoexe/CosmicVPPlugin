@@ -73,6 +73,12 @@ public interface CosmicAnalysisListener {
 
     void onAnalysisFailed(Throwable error);
 
+    /** Ogni secondo durante un'analisi: tempo passato, tempo che manca, attesa di una risposta. */
+    default void onTime(RunClock.Reading time) { }
+
+    /** L'analisi e' ferma finche' il pannello non si riapre (scelta dell'ambito); false = non lo e' piu'. */
+    default void onPanelNeeded(boolean needed) { }
+
     /** Come e' finita l'analisi: dopo l'ultima notifica di fine, e di nuovo se un errore arriva dopo. */
     default void onRunEnded(AnalysisState.Outcome outcome) { }
 

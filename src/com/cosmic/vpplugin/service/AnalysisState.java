@@ -31,6 +31,9 @@ public final class AnalysisState implements CosmicAnalysisListener {
     private final SimpleDateFormat time = new SimpleDateFormat("HH:mm:ss");
 
     private CosmicAnalysisListener panel;
+    /** Chi mostra solo l'andamento (il pallino): non conta come pannello e non riceve log ne' chat. */
+    private CosmicAnalysisListener watcher;
+    private boolean panelNeeded;
     private boolean running;
     private boolean cancelRequested;
     private boolean incremental;
@@ -62,6 +65,20 @@ public final class AnalysisState implements CosmicAnalysisListener {
     public synchronized void setRunSettings(CosmicSettings.Snapshot settings) { runSettings = settings; }
     public synchronized boolean isCancelRequested() { return cancelRequested; }
     public synchronized CosmicAnalysisListener panel() { return panel; }
+
+    /** Il pallino, o null; riceve subito lo stato vero. */
+    public synchronized void setWatcher(CosmicAnalysisListener w) {
+        watcher = w;
+        if (w == null) return;
+        if (running) {
+            w.onBusyStateChanged(true);
+            if (stepText != null) w.onProgress(done, total, stepText);
+            else if (structStage != null) w.onStructureProgress(structStage, structDone, structTotal, structSeconds, structTotalSeconds);
+            w.onPanelNeeded(panelNeeded);
+        } else {
+            w.onRunEnded(outcome());
+        }
+    }
 
     public synchronized Outcome outcome() {
         if (running) return Outcome.RUNNING;
@@ -96,6 +113,7 @@ public final class AnalysisState implements CosmicAnalysisListener {
             panel.onRunStarted(incrementalRun);
             panel.onBusyStateChanged(true);
         }
+        if (watcher != null) watcher.onBusyStateChanged(true);
         return true;
     }
 
@@ -152,13 +170,28 @@ public final class AnalysisState implements CosmicAnalysisListener {
             if (!said) {
                 onLog(Msg.get("log.state.scopeWaits"));
                 said = true;
+                needPanel(true);
             }
             wait(200);
         }
+        needPanel(false);
         return panel;
     }
 
+    private void needPanel(boolean needed) {
+        if (panelNeeded == needed) return;
+        panelNeeded = needed;
+        final CosmicAnalysisListener w = watcher;      // il chiamante e' il thread di lavoro
+        if (w != null) javax.swing.SwingUtilities.invokeLater(() -> w.onPanelNeeded(needed));
+    }
+
     // ------------------------------------------------------------------ chat
+
+    /** "Nuova chat": la conversazione si cancella; il risultato della validazione resta. */
+    public synchronized void clearChat() {
+        chat.clearConversation();
+        if (panel != null) panel.onChatReplay(chat.entries());
+    }
 
     public synchronized void addChat(String who, String text) {
         ChatStore.Entry e = chat.add(time.format(new Date()), who, text);
@@ -204,6 +237,11 @@ public final class AnalysisState implements CosmicAnalysisListener {
         }
         if (panel != null) panel.onBusyStateChanged(busy);
         if (panel != null && !busy) panel.onRunEnded(outcome());
+        if (watcher != null) {
+            if (busy) watcher.onBusyStateChanged(true);
+            else watcher.onRunEnded(outcome());
+        }
+        if (!busy) panelNeeded = false;
     }
 
     @Override
@@ -212,6 +250,13 @@ public final class AnalysisState implements CosmicAnalysisListener {
         total = totalCount;
         stepText = stepDescription;
         if (panel != null) panel.onProgress(current, totalCount, stepDescription);
+        if (watcher != null) watcher.onProgress(current, totalCount, stepDescription);
+    }
+
+    @Override
+    public synchronized void onTime(RunClock.Reading reading) {
+        if (panel != null) panel.onTime(reading);
+        if (watcher != null) watcher.onTime(reading);
     }
 
     @Override
@@ -222,6 +267,7 @@ public final class AnalysisState implements CosmicAnalysisListener {
         structSeconds = stageSeconds;
         structTotalSeconds = totalSeconds;
         if (panel != null) panel.onStructureProgress(stage, stageDone, stageTotal, stageSeconds, totalSeconds);
+        if (watcher != null) watcher.onStructureProgress(stage, stageDone, stageTotal, stageSeconds, totalSeconds);
     }
 
     @Override
@@ -244,6 +290,7 @@ public final class AnalysisState implements CosmicAnalysisListener {
     @Override
     public synchronized void onAnalysisCompleted(CosmicJsonModel model, CosmicReport report) {
         if (panel != null) panel.onAnalysisCompleted(model, report);
+        if (watcher != null) watcher.onAnalysisCompleted(model, report);
     }
 
     @Override
@@ -253,6 +300,7 @@ public final class AnalysisState implements CosmicAnalysisListener {
         onLog(Msg.get("log.error", failure));
         if (panel != null) panel.onAnalysisFailed(error);
         if (panel != null && !running) panel.onRunEnded(outcome());
+        if (watcher != null && !running) watcher.onRunEnded(outcome());
     }
 
     @Override

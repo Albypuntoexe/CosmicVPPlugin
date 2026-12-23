@@ -7,11 +7,14 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
-/** La conversazione con l'Assistente, validazione compresa (P-10.1.24): la tiene il servizio e si salva nel progetto. */
+/** La conversazione con l'Assistente e l'ultimo esito della validazione: li tiene il servizio e si salvano nel progetto. */
 public final class ChatStore {
 
     public static final String USER = "Tu";
     public static final String ASSISTANT = "Assistente";
+    /** L'esito della validazione: sta nel suo riquadro, non nella conversazione. */
+    public static final String VALIDATION = "Validazione";
+    public static final String ERROR = "Errore";
     static final int MAX_ENTRIES = 200;
 
     public static final class Entry {
@@ -29,6 +32,7 @@ public final class ChatStore {
     private int revision;
 
     public synchronized Entry add(String time, String who, String text) {
+        if (VALIDATION.equals(who)) entries.removeIf(old -> VALIDATION.equals(old.who));       // vale l'ultima
         Entry e = new Entry(time, who, text);
         entries.add(e);
         while (entries.size() > MAX_ENTRIES) entries.remove(0);
@@ -42,6 +46,12 @@ public final class ChatStore {
 
     public synchronized int revision() {
         return revision;
+    }
+
+    /** Toglie la conversazione; l'ultimo esito della validazione resta. */
+    public synchronized void clearConversation() {
+        entries.removeIf(e -> !VALIDATION.equals(e.who));
+        revision++;
     }
 
     public synchronized void clear() {

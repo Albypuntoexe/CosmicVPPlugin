@@ -25,4 +25,9 @@ public final class Msg {
         for (int i = 0; i < args.length; i++) text = text.replace("{" + i + "}", String.valueOf(args[i]));
         return text;
     }
+
+    /** Il testo di una chiave in ogni lingua, con i segnaposto: per riconoscere un messaggio gia' scritto (il log salvato nel progetto). */
+    public static String[] inAllLanguages(String key) {
+        return new String[]{new Messages_it().getString(key), new Messages_en().getString(key)};
+    }
 }

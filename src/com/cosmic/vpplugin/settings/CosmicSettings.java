@@ -280,6 +280,26 @@ public final class CosmicSettings {
         }
     }
 
+    /** Dove l'utente ha lasciato il pannello ridotto; null = mai spostato. Sta in un nodo suo: non e' una voce del modulo ne' dei file esportati. */
+    public static java.awt.Point dotPosition() {
+        if (storedOverride != null) return null;
+        try {
+            String[] xy = node().node("window").get("dot", "").split(",");
+            return xy.length == 2 ? new java.awt.Point(Integer.parseInt(xy[0]), Integer.parseInt(xy[1])) : null;
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    public static void saveDotPosition(java.awt.Point p) {
+        if (storedOverride != null) return;
+        try {
+            node().node("window").put("dot", p.x + "," + p.y);
+        } catch (RuntimeException e) {
+            TechLog.add("Posizione del pannello ridotto non salvata: " + e);
+        }
+    }
+
     /** Le impostazioni come JSON, senza la API key: per condividerle o portarle su un altro computer. */
     public static String exportJson(Map<String, String> values) {
         StringBuilder sb = new StringBuilder("{");

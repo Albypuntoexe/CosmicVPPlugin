@@ -1,12 +1,9 @@
 package com.cosmic.vpplugin.ui;
 
-import com.cosmic.vpplugin.calculator.CosmicCalculator;
-import com.cosmic.vpplugin.calculator.CosmicCalculator.AreaReport;
 import com.cosmic.vpplugin.calculator.CosmicCalculator.CosmicReport;
 import com.cosmic.vpplugin.calculator.CosmicCalculator.UseCaseReport;
+import com.cosmic.vpplugin.i18n.Msg;
 import com.cosmic.vpplugin.model.CosmicJsonModel;
-import com.cosmic.vpplugin.model.CosmicJsonModel.FunctionalProcess;
-import com.cosmic.vpplugin.model.CosmicJsonModel.SubProcess;
 import com.cosmic.vpplugin.model.CosmicJsonModel.UseCase;
 import com.cosmic.vpplugin.service.AnalysisState;
 import com.cosmic.vpplugin.service.ChatStore;
@@ -14,18 +11,17 @@ import com.cosmic.vpplugin.service.CosmicAiService;
 import com.cosmic.vpplugin.service.CosmicAiService.ManualField;
 import com.cosmic.vpplugin.service.CosmicAnalysisListener;
 import com.cosmic.vpplugin.service.MeasurementScope;
-import com.cosmic.vpplugin.i18n.Msg;
+import com.cosmic.vpplugin.service.RunClock;
+import com.cosmic.vpplugin.service.TechLog;
 import com.cosmic.vpplugin.settings.CosmicSettings;
-import com.cosmic.vpplugin.ui.CosmicTreeModelBuilder.NodeData;
 
 import com.vp.plugin.ApplicationManager;
 import com.vp.plugin.view.IDialog;
 import com.vp.plugin.view.IDialogHandler;
 
+import javax.swing.AbstractAction;
 import javax.swing.BorderFactory;
-import javax.swing.DefaultCellEditor;
 import javax.swing.JButton;
-import javax.swing.JComboBox;
 import javax.swing.JFileChooser;
 import javax.swing.JLabel;
 import javax.swing.JOptionPane;
@@ -34,18 +30,10 @@ import javax.swing.JProgressBar;
 import javax.swing.JScrollPane;
 import javax.swing.JSplitPane;
 import javax.swing.JTabbedPane;
-import javax.swing.JTable;
 import javax.swing.JTextArea;
-import javax.swing.JTextField;
-import javax.swing.JTree;
-import javax.swing.SwingUtilities;
+import javax.swing.JTextPane;
+import javax.swing.KeyStroke;
 import javax.swing.filechooser.FileNameExtensionFilter;
-import javax.swing.table.AbstractTableModel;
-import javax.swing.table.DefaultTableCellRenderer;
-import javax.swing.table.TableCellEditor;
-import javax.swing.tree.DefaultMutableTreeNode;
-import javax.swing.tree.DefaultTreeModel;
-import javax.swing.tree.TreePath;
 import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.Component;
@@ -53,40 +41,17 @@ import java.awt.Dimension;
 import java.awt.FlowLayout;
 import java.awt.Font;
 import java.awt.GridLayout;
+import java.awt.event.ActionEvent;
+import java.awt.event.InputEvent;
+import java.awt.event.KeyEvent;
 import java.io.File;
 import java.text.SimpleDateFormat;
-import java.util.ArrayList;
 import java.util.Date;
-import java.util.Enumeration;
-import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
-import java.util.Set;
 
 /**
- * Pannello "COSMIC AI Analyzer" (v3.0).
- *
- * Contratto di threading: il {@link CosmicAiService} invoca TUTTI i metodi di {@link CosmicAnalysisListener}
- * sull'Event Dispatch Thread, quindi qui si toccano direttamente i componenti Swing.
- *
- * Novita' rispetto alla v2:
- * <ul>
- *   <li>progress bar DETERMINATA (use case completati / totali) con descrizione dello step corrente e stima del tempo;</li>
- *   <li>albero "Struttura COSMIC" e CFP totali aggiornati dopo OGNI use case (non a fine analisi);</li>
- *   <li>pulsante "Interrompi": gli use case gia' elaborati restano nel diagramma e nel report;</li>
- *   <li>chat e validazione modello-vs-requisiti realmente collegate al Service.</li>
- * </ul>
- *
- * Novita' v4.0:
- * <ul>
- *   <li>tab "Struttura COSMIC": selezionando uno use case o un functional process compare una tabella i cui
- *       Functional User / Data Movement / Data Group / Object of Interest sono MODIFICABILI; ogni modifica passa da
- *       {@link CosmicAiService#applyManualEdit} che ricalcola subito i CFP e aggiorna gli stereotipi UML, senza LLM;</li>
- *   <li>pulsante "Rimisura Progetto da VP": rilegge nome e Specification di ogni use case dal canvas e rilancia la
- *       pipeline; l'albero viene aggiornato use case per use case (upsert) conservando espansione e selezione;</li>
- *   <li>tab "Impostazioni": {@link SettingsPanel} sopra {@link CosmicSettings} (Preferences).</li>
- * </ul>
+ * Il pannello "COSMIC AI Analyzer": analisi con il log, struttura della misura, assistente, impostazioni. Il servizio chiama tutti i metodi di
+ * {@link CosmicAnalysisListener} sull'Event Dispatch Thread. Ridotto, il pannello si chiude e resta {@link MiniDot}.
  */
 public final class CosmicAnalyzerDialogHandler implements IDialogHandler, CosmicAnalysisListener {
 
@@ -100,18 +65,17 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
         ApplicationManager.instance().getViewManager().showDialog(new CosmicAnalyzerDialogHandler());
     }
 
-    private static final int MAX_LOG_CHARS = 200_000;
-
     private IDialog dialog;
     private File pendingRequirementsFile;
     private boolean busy;
     private boolean chatBusy;
+    private boolean released;
     /** v6.0 - true se nella run corrente e' arrivato almeno un onProgress (la barra mostra "n / totale"). */
     private boolean progressReported;
     /** Come e' finita l'ultima analisi vista da questo pannello; null mentre lavora. */
     private AnalysisState.Outcome ended;
 
-    private final JTextArea logArea = new JTextArea();
+    private final LogView log = new LogView();
     private final JButton chooseFileButton = new JButton("Seleziona documento (.docx / .pdf / .txt)...");
     private final JButton analyzeButton = new JButton("Analizza (invia all'LLM)");
     private final JButton cancelButton = new JButton("Interrompi");
@@ -123,19 +87,10 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
 
     private final JProgressBar progressBar = new JProgressBar();
     private final JLabel progressLabel = new JLabel(" ");
+    /** Tempo passato, stima di quello che manca, attesa di una risposta: una riga sua, che un testo lungo non taglia. */
+    private final JLabel timeLabel = new JLabel(" ");
 
-    private final DefaultMutableTreeNode treeRoot = new DefaultMutableTreeNode("Nessuna analisi eseguita");
-    private final DefaultTreeModel treeModel = new DefaultTreeModel(treeRoot);
-    private final JTree cosmicTree = new JTree(treeModel);
     private String treeProjectName = "";
-
-    // --- v4.0: editing manuale dei data movement
-    private static final String[] DM_CHOICES = {"(nessuno)", "Entry", "Exit", "Read", "Write"};
-    private final SubProcessTableModel editTableModel = new SubProcessTableModel();
-    private final JTable editTable = new JTable(editTableModel);
-    private final JLabel editTitleLabel = new JLabel("Seleziona uno use case o un functional process per correggere i suoi data movement.");
-    private final JLabel editStatusLabel = new JLabel(" ");
-    private final Map<String, UseCase> ucById = new LinkedHashMap<>();
     private boolean incrementalRun;
 
     // --- v4.0: rimisura da VP (stesso comando, due punti di accesso)
@@ -146,9 +101,22 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
     private final SettingsPanel settingsPanel = new SettingsPanel(this::onRemoveDataClicked,
             () -> ApplicationManager.instance().getViewManager().getRootFrame());
 
-    private final JTextArea chatArea = new JTextArea();
-    private final JTextField chatInput = new JTextField();
+    private final StructurePanel structure = new StructurePanel(new StructurePanel.Actions() {
+        @Override
+        public boolean edit(String ucId, String fpId, int step, ManualField field, String value) {
+            return CosmicAiService.getInstance().applyManualEdit(ucId, fpId, step, field, value);
+        }
+
+        @Override
+        public boolean showInVp(String ucId) { return CosmicAiService.getInstance().showInVp(ucId); }
+    }, remeasureButton2);
+
+    private final ChatView chat = new ChatView();
+    private boolean chatEmpty = true;
+    private final JTextArea chatInput = new JTextArea(3, 20);
     private final JButton chatSendButton = new JButton("Invia");
+    private final JButton newChatButton = new JButton(Msg.get("chat.new"));
+    private final JTextPane validation = UiKit.readOnlyText();
     private final JButton validateButton = new JButton("Valida Modello vs Requisiti");
 
     // ------------------------------------------------------------------ IDialogHandler
@@ -157,10 +125,59 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
     public Component getComponent() {
         JTabbedPane tabs = new JTabbedPane();
         tabs.addTab("Analisi Use Case", buildAnalyzerTab());
-        tabs.addTab("Struttura COSMIC", buildTreeTab());
+        tabs.addTab("Struttura COSMIC", structure.component());
         tabs.addTab("Assistente", buildChatTab());
         tabs.addTab(Msg.get("ui.tab.settings"), settingsPanel.component());
-        return tabs;
+        JPanel root = new JPanel(new BorderLayout());
+        root.add(tabs, BorderLayout.CENTER);
+        root.add(buildStrip(), BorderLayout.SOUTH);
+        return root;
+    }
+
+    /** Sotto tutte le schede: il totale, il diagramma aperto e "Riduci". */
+    private Component buildStrip() {
+        JPanel labels = new JPanel(new GridLayout(2, 1));
+        cfpLabel.setFont(cfpLabel.getFont().deriveFont(Font.BOLD, 13f));
+        scopeLabel.setFont(scopeLabel.getFont().deriveFont(Font.PLAIN, 12f));
+        scopeLabel.setForeground(new Color(70, 70, 70));
+        labels.add(cfpLabel);
+        labels.add(scopeLabel);
+        JButton reduce = new JButton(Msg.get("dot.reduce"));
+        reduce.setToolTipText(Msg.get("dot.reduce.tip"));
+        reduce.addActionListener(e -> reduce());
+        JPanel east = new JPanel(new FlowLayout(FlowLayout.RIGHT, 0, 4));
+        east.add(reduce);
+        JPanel strip = new JPanel(new BorderLayout(8, 0));
+        strip.setBorder(BorderFactory.createEmptyBorder(4, 12, 6, 12));
+        strip.add(labels, BorderLayout.CENTER);
+        strip.add(east, BorderLayout.EAST);
+        return strip;
+    }
+
+    /** Chiude il pannello e lascia il pallino; se il pallino non si puo' mostrare il pannello resta aperto. */
+    private void reduce() {
+        structure.commitEdit();
+        try {
+            MiniDot.show(ApplicationManager.instance().getViewManager().getRootFrame(), CosmicAnalyzerDialogHandler::openOrNotify);
+        } catch (RuntimeException e) {
+            TechLog.error("Pannello non ridotto", e);
+            MiniDot.close();
+            onLog(Msg.get("dot.failed"));
+            return;
+        }
+        release();
+        dialog.close();
+    }
+
+    /** Il plugin si spegne: il pallino non resta sullo schermo. */
+    public static void closeDot() { MiniDot.close(); }
+
+    /** Una volta sola: dopo {@code dialog.close()} VP puo' chiamare anche {@link #canClosed()}, quando magari un pannello nuovo e' gia' aperto. */
+    private void release() {
+        if (released) return;
+        released = true;
+        OPEN = false;
+        CosmicAiService.getInstance().detach(this);
     }
 
     @Override
@@ -169,20 +186,21 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
         dialog.setTitle("COSMIC AI Analyzer");
         dialog.setModal(false);
         dialog.setResizable(true);
-        dialog.setSize(900, 700);
+        dialog.setSize(1020, 740);
         OPEN = true;
     }
 
     @Override
     public void shown() {
+        MiniDot.close();
         settingsPanel.load();
         CosmicAiService.getInstance().attach(this);   // stato, log, chat e modello veri, in qualunque momento
     }
 
     @Override
     public boolean canClosed() {
-        OPEN = false;
-        CosmicAiService.getInstance().detach(this);   // la X durante un'analisi non la ferma (vale come "Riduci")
+        structure.commitEdit();
+        release();                       // la X durante un'analisi non la ferma
         return true;
     }
 
@@ -223,7 +241,10 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
 
         JPanel progressPanel = new JPanel(new BorderLayout(0, 2));
         progressPanel.add(progressBar, BorderLayout.NORTH);
-        progressPanel.add(progressLabel, BorderLayout.SOUTH);
+        progressPanel.add(progressLabel, BorderLayout.CENTER);
+        progressPanel.add(timeLabel, BorderLayout.SOUTH);
+        timeLabel.setFont(progressLabel.getFont());
+        timeLabel.setForeground(progressLabel.getForeground());
 
         JPanel actionsRow = new JPanel(new BorderLayout(6, 4));
         actionsRow.add(buttons, BorderLayout.NORTH);
@@ -231,69 +252,10 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
         north.add(actionsRow, BorderLayout.SOUTH);
         root.add(north, BorderLayout.NORTH);
 
-        logArea.setEditable(false);
-        logArea.setLineWrap(true);
-        logArea.setWrapStyleWord(true);
-        logArea.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 11));
-        root.add(new JScrollPane(logArea), BorderLayout.CENTER);
-
-        JPanel south = new JPanel(new GridLayout(2, 1));
-        cfpLabel.setFont(cfpLabel.getFont().deriveFont(Font.BOLD, 13f));
-        scopeLabel.setFont(scopeLabel.getFont().deriveFont(Font.PLAIN, 12f));
-        scopeLabel.setForeground(new Color(70, 70, 70));
-        south.add(cfpLabel);
-        south.add(scopeLabel);
-        root.add(south, BorderLayout.SOUTH);
-        return root;
-    }
-
-    private Component buildTreeTab() {
-        JPanel root = new JPanel(new BorderLayout(8, 8));
-        root.setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
-
-        JPanel toolbar = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
+        root.add(log.component(), BorderLayout.CENTER);
         remeasureButton2.setToolTipText(remeasureButton.getToolTipText());
         remeasureButton2.addActionListener(e -> onRemeasureClicked());
-        toolbar.add(remeasureButton2);
-        JLabel hint = new JLabel("Seleziona un nodo: la tabella sotto permette di correggere i data movement (CFP ricalcolati subito).");
-        hint.setForeground(new Color(90, 90, 90));
-        toolbar.add(hint);
-        root.add(toolbar, BorderLayout.NORTH);
-
-        cosmicTree.setRootVisible(true);
-        cosmicTree.setShowsRootHandles(true);
-        cosmicTree.addTreeSelectionListener(e -> showEditorForSelection());
-
-        JPanel editor = new JPanel(new BorderLayout(4, 4));
-        editTitleLabel.setFont(editTitleLabel.getFont().deriveFont(Font.BOLD, 12f));
-        editor.add(editTitleLabel, BorderLayout.NORTH);
-        configureEditTable();
-        editor.add(new JScrollPane(editTable), BorderLayout.CENTER);
-        editStatusLabel.setFont(editStatusLabel.getFont().deriveFont(Font.PLAIN, 11f));
-        editStatusLabel.setForeground(new Color(70, 70, 70));
-        editor.add(editStatusLabel, BorderLayout.SOUTH);
-
-        JSplitPane split = new JSplitPane(JSplitPane.VERTICAL_SPLIT, new JScrollPane(cosmicTree), editor);
-        split.setResizeWeight(0.55);
-        split.setContinuousLayout(true);
-        root.add(split, BorderLayout.CENTER);
         return root;
-    }
-
-    private void configureEditTable() {
-        editTable.setRowHeight(22);
-        editTable.setFillsViewportHeight(true);
-        editTable.setSurrendersFocusOnKeystroke(true);
-        // v6.4 - una cella modificata senza premere Invio (si passa a un altro controllo) viene CONFERMATA, non persa
-        editTable.putClientProperty("terminateEditOnFocusLost", Boolean.TRUE);
-        editTable.getTableHeader().setReorderingAllowed(false);
-        int[] widths = {90, 30, 330, 120, 110, 130, 130, 40, 100};
-        for (int i = 0; i < widths.length; i++) {
-            editTable.getColumnModel().getColumn(i).setPreferredWidth(widths[i]);
-        }
-        editTable.setDefaultRenderer(Object.class, new SubProcessRenderer());
-        JComboBox<String> dmCombo = new JComboBox<>(DM_CHOICES);
-        editTable.getColumnModel().getColumn(SubProcessTableModel.COL_DM).setCellEditor(new DefaultCellEditor(dmCombo));
     }
 
     private void onRemoveDataClicked() {
@@ -305,28 +267,54 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
         }
     }
 
+    /** A sinistra la conversazione, a destra il confronto fra modello e documento, che non e' un messaggio. */
     private Component buildChatTab() {
-        JPanel root = new JPanel(new BorderLayout(8, 8));
-        root.setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
-        chatArea.setEditable(false);
-        chatArea.setLineWrap(true);
-        chatArea.setWrapStyleWord(true);
-        root.add(new JScrollPane(chatArea), BorderLayout.CENTER);
-
-        JPanel south = new JPanel(new BorderLayout(6, 6));
-        JPanel validateRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
-        validateButton.addActionListener(e -> onValidateClicked());
-        validateRow.add(validateButton);
-        south.add(validateRow, BorderLayout.NORTH);
-
-        JPanel inputRow = new JPanel(new BorderLayout(6, 0));
-        chatInput.addActionListener(e -> onSendChatClicked());
+        newChatButton.addActionListener(e -> onNewChatClicked());
         chatSendButton.addActionListener(e -> onSendChatClicked());
-        inputRow.add(chatInput, BorderLayout.CENTER);
+        validateButton.addActionListener(e -> onValidateClicked());
+
+        chatInput.setLineWrap(true);
+        chatInput.setWrapStyleWord(true);
+        chatInput.setFont(new Font(Font.DIALOG, Font.PLAIN, 12));
+        chatInput.getInputMap().put(KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, InputEvent.CTRL_DOWN_MASK), "send");
+        chatInput.getActionMap().put("send", new AbstractAction() {
+            private static final long serialVersionUID = 1L;
+            @Override public void actionPerformed(ActionEvent e) { onSendChatClicked(); }
+        });
+        JPanel inputRow = new JPanel(new BorderLayout(6, 2));
+        inputRow.add(new JScrollPane(chatInput), BorderLayout.CENTER);
         inputRow.add(chatSendButton, BorderLayout.EAST);
-        south.add(inputRow, BorderLayout.SOUTH);
-        root.add(south, BorderLayout.SOUTH);
-        return root;
+        inputRow.add(UiKit.hint(Msg.get("chat.send.hint")), BorderLayout.SOUTH);
+
+        validation.setFont(new Font(Font.DIALOG, Font.PLAIN, 12));
+        showValidation(null);
+        JSplitPane split = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT,
+                titled(Msg.get("chat.title"), newChatButton, chat.component(), inputRow),
+                titled(Msg.get("valid.title"), validateButton, new JScrollPane(validation), null));
+        split.setResizeWeight(0.55);
+        split.setContinuousLayout(true);
+        split.setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
+        return split;
+    }
+
+    private static Component titled(String title, JButton button, Component body, Component below) {
+        JLabel label = new JLabel(title);
+        label.setFont(label.getFont().deriveFont(Font.BOLD, 12f));
+        JPanel head = new JPanel(new BorderLayout(6, 0));
+        head.add(label, BorderLayout.CENTER);
+        head.add(button, BorderLayout.EAST);
+        JPanel p = new JPanel(new BorderLayout(6, 6));
+        p.add(head, BorderLayout.NORTH);
+        p.add(body, BorderLayout.CENTER);
+        if (below != null) p.add(below, BorderLayout.SOUTH);
+        p.setMinimumSize(new Dimension(220, 100));
+        p.setPreferredSize(new Dimension(420, 300));
+        return p;
+    }
+
+    private void showValidation(ChatStore.Entry e) {
+        validation.setText(e == null ? Msg.get("valid.empty") : "[" + e.time + "]\n" + e.text);
+        validation.setCaretPosition(0);
     }
 
     // ------------------------------------------------------------------ azioni utente
@@ -347,32 +335,9 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
         }
     }
 
-    /** v6.4 - true mentre {@link #commitPendingTableEdit()} sta confermando la cella (il commit rimbalza sulla UI: niente rientri). */
-    private boolean committingEdit;
-
-    /**
-     * v6.4 - Conferma (non annulla) la cella della tabella di correzione ancora in editing: senza Invio il valore digitato andava
-     * perso quando si esportava il CSV, si rimisurava o si cambiava selezione nell'albero.
-     *
-     * @return true se non c'era nulla da confermare o la conferma e' riuscita
-     */
-    boolean commitPendingTableEdit() {
-        if (committingEdit || !editTable.isEditing()) return true;
-        committingEdit = true;
-        try {
-            TableCellEditor editor = editTable.getCellEditor();
-            if (editor == null) return true;
-            if (editor.stopCellEditing()) return true;
-            editor.cancelCellEditing();                 // valore non valido per l'editor: l'unica scelta e' scartarlo
-            return false;
-        } finally {
-            committingEdit = false;
-        }
-    }
-
     /** v4.0 - "Rimisura Progetto da VP": chiede conferma e la modalita', poi delega al Service. */
     private void onRemeasureClicked() {
-        commitPendingTableEdit();                       // v6.4: la modifica in corso entra nel modello PRIMA di rimisurare
+        structure.commitEdit();                         // v6.4: la modifica in corso entra nel modello PRIMA di rimisurare
         if (busy) return;
         Object[] options = {"Solo nuovi/modificati", "Tutti gli use case", "Annulla"};
         String msg = "Verranno letti dal canvas di Visual Paradigm il NOME e il testo del campo Specification di ogni use case,\n"
@@ -394,7 +359,7 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
     }
 
     private void onExportCsvClicked() {
-        commitPendingTableEdit();                       // v6.4: l'export deve contenere anche la cella appena digitata
+        structure.commitEdit();                         // v6.4: l'export deve contenere anche la cella appena digitata
         JFileChooser chooser = ApplicationManager.instance().getViewManager().createJFileChooser();
         chooser.setDialogTitle(Msg.get("ui.export.title"));
         CosmicSettings.Snapshot cfg = CosmicSettings.load();
@@ -431,7 +396,14 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
         CosmicAiService.getInstance().sendChatMessage(text);
     }
 
+    private void onNewChatClicked() {
+        int choice = JOptionPane.showConfirmDialog(ApplicationManager.instance().getViewManager().getRootFrame(),
+                Msg.get("chat.new.text"), Msg.get("chat.new"), JOptionPane.OK_CANCEL_OPTION, JOptionPane.QUESTION_MESSAGE);
+        if (choice == JOptionPane.OK_OPTION) CosmicAiService.getInstance().clearChat();
+    }
+
     private void onValidateClicked() {
+        structure.commitEdit();
         CosmicAiService.getInstance().validateModelAgainstRequirements();
     }
 
@@ -458,14 +430,26 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
 
     @Override
     public void onChat(ChatStore.Entry e) {
-        chatArea.append("[" + e.time + "] " + e.who + ":\n" + e.text + "\n\n");
-        chatArea.setCaretPosition(chatArea.getDocument().getLength());
+        if (ChatStore.VALIDATION.equals(e.who)) {
+            showValidation(e);
+        } else {
+            chatEmpty = false;
+            chat.add(e);
+        }
+        updateButtons();
     }
 
     @Override
     public void onChatReplay(List<ChatStore.Entry> entries) {
-        chatArea.setText("");
-        for (ChatStore.Entry e : entries) onChat(e);
+        chat.show(entries);
+        chatEmpty = true;
+        ChatStore.Entry last = null;
+        for (ChatStore.Entry e : entries) {
+            if (ChatStore.VALIDATION.equals(e.who)) last = e;
+            else chatEmpty = false;
+        }
+        showValidation(last);
+        updateButtons();
     }
 
     @Override
@@ -477,20 +461,13 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
     // ------------------------------------------------------------------ CosmicAnalysisListener (tutti sull'EDT)
 
     @Override
-    public void onLog(String message) {
-        logArea.append(message + "\n");
-        int len = logArea.getDocument().getLength();
-        if (len > MAX_LOG_CHARS) {                       // il log di 67 use case non deve crescere senza limite
-            try { logArea.getDocument().remove(0, len - MAX_LOG_CHARS / 2); } catch (Exception ignored) { }
-        }
-        logArea.setCaretPosition(logArea.getDocument().getLength());
-    }
+    public void onLog(String message) { log.add(message); }
 
     @Override
-    public void onLogReplay(List<String> lines) {
-        logArea.setText("");
-        for (String l : lines) onLog(l);
-    }
+    public void onLogReplay(List<String> lines) { log.show(lines); }
+
+    @Override
+    public void onTime(RunClock.Reading time) { if (busy) timeLabel.setText(TimeText.line(time)); }
 
     @Override
     public void onRunStarted(boolean incremental) {
@@ -511,7 +488,7 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
             } else {
                 // nuova analisi del documento: azzera albero, tabella, totale e barra
                 treeProjectName = pendingRequirementsFile == null ? "" : stripExtension(pendingRequirementsFile.getName());
-                clearTree(CosmicTreeModelBuilder.rootLabel(treeProjectName, 0));
+                structure.clear();
                 cfpLabel.setText("TOTALE PROGETTO: 0 CFP (analisi in corso...)");
                 progressBar.setString("Preparazione...");
                 progressLabel.setText(Msg.get("ui.reading.start"));
@@ -533,20 +510,7 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
         progressBar.setMaximum(1);
         progressBar.setValue(0);
         progressBar.setString(Msg.get(failed ? "ui.end.failed" : "ui.end.interrupted"));
-        if (treeRoot.getChildCount() == 0) {
-            clearTree("Nessuna analisi eseguita");
-            cfpLabel.setText(" ");
-        }
-    }
-
-    private void clearTree(String rootLabel) {
-        treeRoot.removeAllChildren();
-        treeRoot.setUserObject(rootLabel);
-        treeModel.reload();
-        ucById.clear();
-        editTableModel.setRows(new ArrayList<>(), false);
-        editTitleLabel.setText("Seleziona uno use case o un functional process per correggere i suoi data movement.");
-        editStatusLabel.setText(" ");
+        if (structure.isEmpty()) cfpLabel.setText(" ");
     }
 
     private void setBusy(boolean isBusy) {
@@ -555,7 +519,8 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
         cancelButton.setEnabled(isBusy);
         updateButtons();
         if (isBusy) exportCsvButton.setEnabled(false);
-        editTableModel.setEditable(!isBusy);        // niente correzioni manuali mentre la pipeline scrive sul modello
+        timeLabel.setText(" ");
+        structure.setEditable(!isBusy);             // niente correzioni manuali mentre la pipeline scrive sul modello
     }
 
     /** L'analisi e l'Assistente si escludono: leggono e cambiano lo stesso modello. */
@@ -567,6 +532,8 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
         chooseFileButton.setEnabled(!busy);
         chatSendButton.setEnabled(free);
         validateButton.setEnabled(free);
+        newChatButton.setEnabled(!chatBusy && !chatEmpty);
+        chat.setWaiting(chatBusy && chat.endsWithQuestion());
         String why = busy ? Msg.get("ui.assistant.busy") : null;
         chatSendButton.setToolTipText(why);
         validateButton.setToolTipText(why);
@@ -609,72 +576,21 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
         progressLabel.setText(stepDescription);
     }
 
-    /**
-     * Rendering incrementale: UPSERT del nodo dello use case (sostituisce quello esistente, mantenendo posizione ed
-     * espansione, oppure ne aggiunge uno) e aggiorna il totale, senza ricostruire l'intero albero.
-     */
+    /** Uno use case misurato: entra nella tabella e nel totale. */
     @Override
     public void onUseCaseProcessed(UseCase useCase, UseCaseReport useCaseReport, CosmicReport projectReport,
                                    int processed, int total) {
-        ucById.put(useCase.id, useCase);
-        DefaultMutableTreeNode node = CosmicTreeModelBuilder.buildUseCaseNode(useCase, useCaseReport);
-        // v5.0: lo use case vive dentro il nodo della sua area funzionale (creato al primo use case dell'area)
-        AreaReport areaReport = projectReport.findArea(useCase.areaId);
-        DefaultMutableTreeNode areaNode = CosmicTreeModelBuilder.findAreaNode(treeRoot, useCase.areaId);
-        if (areaNode == null && areaReport != null) {
-            areaNode = CosmicTreeModelBuilder.buildAreaNode(areaReport);
-            treeModel.insertNodeInto(areaNode, treeRoot, treeRoot.getChildCount());
-        }
-        DefaultMutableTreeNode parent = areaNode != null ? areaNode : treeRoot;
-        DefaultMutableTreeNode old = CosmicTreeModelBuilder.findUseCaseNode(treeRoot, useCase.id);
-        if (old == null) {
-            treeModel.insertNodeInto(node, parent, parent.getChildCount());
-        } else {
-            Set<String> expanded = expandedKeys();
-            Object selected = selectedKey();
-            DefaultMutableTreeNode oldParent = (DefaultMutableTreeNode) old.getParent();
-            int index = oldParent.getIndex(old);
-            treeModel.removeNodeFromParent(old);
-            treeModel.insertNodeInto(node, oldParent, index);
-            restoreTreeState(expanded, selected, false);
-        }
-        if (areaNode != null && areaReport != null) {                    // totale CFP dell'area aggiornato
-            areaNode.setUserObject(((DefaultMutableTreeNode) CosmicTreeModelBuilder.buildAreaNode(areaReport)).getUserObject());
-            treeModel.nodeChanged(areaNode);
-        }
-        treeRoot.setUserObject(CosmicTreeModelBuilder.rootLabel(projectReport.projectName, projectReport.totalCfp));
-        treeModel.nodeChanged(treeRoot);
-        if (treeRoot.getChildCount() == 1) cosmicTree.expandRow(0);
+        structure.update(useCase, projectReport);
         cfpLabel.setText("TOTALE PROGETTO \"" + projectReport.projectName + "\": " + projectReport.totalCfp
                 + " CFP  (" + processed + "/" + total + " use case)");
         exportCsvButton.setEnabled(false);
     }
 
-    /**
-     * Fine analisi (anche parziale/interrotta), ripristino dal .vpp, correzione manuale e sincronizzazioni con VP:
-     * ricostruisce l'albero conservando nodi espansi e selezione, e rinfresca la tabella di editing.
-     */
+    /** Fine analisi (anche parziale), ripristino dal .vpp, correzione a mano, sincronizzazione con VP. */
     @Override
     public void onAnalysisCompleted(CosmicJsonModel model, CosmicReport report) {
         cfpLabel.setText("TOTALE PROGETTO \"" + report.projectName + "\": " + report.totalCfp + " CFP");
-        Set<String> expanded = expandedKeys();
-        Object selected = selectedKey();
-        boolean firstBuild = treeRoot.getChildCount() == 0 || !(treeRoot.getUserObject() instanceof NodeData);
-
-        ucById.clear();
-        for (UseCase uc : model.allUseCases()) ucById.put(uc.id, uc);
-
-        DefaultMutableTreeNode newRoot = CosmicTreeModelBuilder.buildTree(model, report);
-        treeRoot.removeAllChildren();
-        treeRoot.setUserObject(newRoot.getUserObject());
-        while (newRoot.getChildCount() > 0) {
-            treeRoot.add((DefaultMutableTreeNode) newRoot.getChildAt(0));
-        }
-        treeModel.reload();
-        restoreTreeState(expanded, selected, firstBuild);   // al primo disegno un solo livello aperto: 67 UC espansi sarebbero illeggibili
-        // la tabella viene ricostruita dopo che l'eventuale cell editor in corso ha terminato il commit
-        SwingUtilities.invokeLater(this::showEditorForSelection);
-
+        structure.show(model.allUseCases(), report);
         if (!busy) {
             exportCsvButton.setEnabled(model.hasUseCases());
             finishProgressBar();
@@ -708,7 +624,7 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
      */
     @Override
     public void onModelCleared() {
-        clearTree("Nessuna analisi eseguita");
+        structure.clear();
         treeProjectName = "";
         cfpLabel.setText(" ");
         scopeLabel.setText(" ");                       // v6.0: restava il "Diagramma attivo ... CFP" del progetto precedente
@@ -740,218 +656,6 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
         } else {
             scopeLabel.setText("Diagramma attivo \"" + diagramName + "\": " + scopedReport.totalCfp
                     + " CFP (Totale: " + projectTotalReport.totalCfp + " CFP)");
-        }
-    }
-
-    // ------------------------------------------------------------------ stato dell'albero e tabella di editing
-
-    /** Chiave stabile di un nodo (sopravvive alla ricostruzione dell'albero): kind|ucId|fpId. */
-    private static String keyOf(DefaultMutableTreeNode n) {
-        NodeData d = CosmicTreeModelBuilder.dataOf(n);
-        if (d == null) return n.isRoot() ? "ROOT" : null;
-        if (d.kind == NodeData.Kind.ROOT) return "ROOT";
-        if (d.kind == NodeData.Kind.AREA) return "AREA|" + d.areaId;
-        if (d.kind == NodeData.Kind.USE_CASE) return "UC|" + d.ucId;
-        if (d.kind == NodeData.Kind.FUNCTIONAL_PROCESS) return "FP|" + d.ucId + "|" + d.fpId;
-        return null;   // sotto-processi e righe informative: non servono come chiave di ripristino
-    }
-
-    private Set<String> expandedKeys() {
-        Set<String> keys = new HashSet<>();
-        Enumeration<TreePath> paths = cosmicTree.getExpandedDescendants(new TreePath(treeRoot));
-        while (paths != null && paths.hasMoreElements()) {
-            Object last = paths.nextElement().getLastPathComponent();
-            if (last instanceof DefaultMutableTreeNode) {
-                String k = keyOf((DefaultMutableTreeNode) last);
-                if (k != null) keys.add(k);
-            }
-        }
-        return keys;
-    }
-
-    /** Chiave del nodo selezionato (se e' un sotto-processo/info, quella del suo FP o use case padre). */
-    private Object selectedKey() {
-        TreePath sel = cosmicTree.getSelectionPath();
-        if (sel == null) return null;
-        for (Object o = sel.getLastPathComponent(); o instanceof DefaultMutableTreeNode; o = ((DefaultMutableTreeNode) o).getParent()) {
-            String k = keyOf((DefaultMutableTreeNode) o);
-            if (k != null) return k;
-        }
-        return null;
-    }
-
-    private void restoreTreeState(Set<String> expanded, Object selectedKey, boolean defaultExpandRoot) {
-        if (defaultExpandRoot && expanded.isEmpty()) {
-            cosmicTree.expandRow(0);
-        } else {
-            expanded.add("ROOT");
-            expandMatching(treeRoot, expanded);
-        }
-        if (selectedKey != null) {
-            DefaultMutableTreeNode target = findByKey(treeRoot, selectedKey.toString());
-            if (target != null) {
-                TreePath path = new TreePath(target.getPath());
-                cosmicTree.setSelectionPath(path);
-            }
-        }
-    }
-
-    private void expandMatching(DefaultMutableTreeNode node, Set<String> keys) {
-        String k = keyOf(node);
-        if (k != null && keys.contains(k) && !node.isLeaf()) {
-            cosmicTree.expandPath(new TreePath(node.getPath()));
-        }
-        for (Enumeration<?> e = node.children(); e.hasMoreElements(); ) {
-            expandMatching((DefaultMutableTreeNode) e.nextElement(), keys);
-        }
-    }
-
-    private DefaultMutableTreeNode findByKey(DefaultMutableTreeNode node, String key) {
-        if (key.equals(keyOf(node))) return node;
-        for (Enumeration<?> e = node.children(); e.hasMoreElements(); ) {
-            DefaultMutableTreeNode hit = findByKey((DefaultMutableTreeNode) e.nextElement(), key);
-            if (hit != null) return hit;
-        }
-        return null;
-    }
-
-    /** Riempie la tabella con i sotto-processi dello use case / FP selezionato nell'albero. */
-    private void showEditorForSelection() {
-        if (editTable.isEditing()) {
-            if (committingEdit) editTable.getCellEditor().cancelCellEditing();   // rientro durante il commit: come prima
-            else commitPendingTableEdit();                                       // v6.4: prima si annullava e la modifica andava persa
-        }
-        TreePath sel = cosmicTree.getSelectionPath();
-        NodeData d = sel == null ? null : CosmicTreeModelBuilder.dataOf(sel.getLastPathComponent());
-        UseCase uc = (d == null || d.ucId == null) ? null : ucById.get(d.ucId);
-        if (uc == null) {
-            editTableModel.setRows(new ArrayList<>(), false);
-            editTitleLabel.setText("Seleziona uno use case o un functional process per correggere i suoi data movement.");
-            return;
-        }
-        List<Row> rows = new ArrayList<>();
-        CosmicCalculator calculator = new CosmicCalculator();
-        for (FunctionalProcess fp : uc.functionalProcesses) {
-            if (d.fpId != null && !d.fpId.equals(fp.fpId)) continue;
-            int[] cfp = calculator.cfpPerSubProcess(fp);
-            for (int i = 0; i < fp.subProcesses.size(); i++) {
-                rows.add(new Row(uc, fp, fp.subProcesses.get(i), i < cfp.length ? cfp[i] : 0));
-            }
-        }
-        editTableModel.setRows(rows, !busy);
-        editTitleLabel.setText("[" + uc.id + "] " + uc.name + (d.fpId == null ? "" : " - " + d.fpId)
-                + "  (" + rows.size() + " sotto-processi; celle modificabili: Functional User, Data Movement, Data Group, Object of Interest)");
-    }
-
-    /** Riga della tabella di editing: riferimenti agli oggetti VIVI del modello + CFP calcolato per quel sotto-processo. */
-    private static final class Row {
-        final UseCase uc;
-        final FunctionalProcess fp;
-        final SubProcess sp;
-        final int cfp;
-
-        Row(UseCase uc, FunctionalProcess fp, SubProcess sp, int cfp) {
-            this.uc = uc;
-            this.fp = fp;
-            this.sp = sp;
-            this.cfp = cfp;
-        }
-    }
-
-    private static String dmToLabel(String type) {
-        if (type == null) return DM_CHOICES[0];
-        switch (type) {
-            case "E": return "Entry";
-            case "X": return "Exit";
-            case "R": return "Read";
-            case "W": return "Write";
-            default:  return type;
-        }
-    }
-
-    private final class SubProcessTableModel extends AbstractTableModel {
-        static final int COL_FP = 0, COL_STEP = 1, COL_DESC = 2, COL_USER = 3, COL_DM = 4, COL_DG = 5, COL_OOI = 6, COL_CFP = 7, COL_STATE = 8;
-        private final String[] names = {"FP", "#", "Frase", "Functional User", "Data Movement", "Data Group", "Object of Interest", "CFP", "Stato"};
-        private List<Row> rows = new ArrayList<>();
-        private boolean editable;
-
-        void setRows(List<Row> newRows, boolean editable) {
-            this.rows = newRows;
-            this.editable = editable;
-            fireTableDataChanged();
-        }
-
-        void setEditable(boolean editable) {
-            if (this.editable != editable) {
-                this.editable = editable && !rows.isEmpty();
-                fireTableDataChanged();
-            }
-        }
-
-        Row rowAt(int i) { return rows.get(i); }
-
-        @Override public int getRowCount() { return rows.size(); }
-        @Override public int getColumnCount() { return names.length; }
-        @Override public String getColumnName(int c) { return names[c]; }
-
-        @Override
-        public boolean isCellEditable(int r, int c) {
-            return editable && (c == COL_USER || c == COL_DM || c == COL_DG || c == COL_OOI);
-        }
-
-        @Override
-        public Object getValueAt(int r, int c) {
-            Row row = rows.get(r);
-            switch (c) {
-                case COL_FP:    return row.fp.fpId;
-                case COL_STEP:  return row.sp.step;
-                case COL_DESC:  return row.sp.description;
-                case COL_USER:  return row.sp.functionalUser == null ? "" : row.sp.functionalUser;
-                case COL_DM:    return dmToLabel(row.sp.dataMovementType);
-                case COL_DG:    return row.sp.dataGroup == null ? "" : row.sp.dataGroup;
-                case COL_OOI:   return row.sp.objectOfInterest == null ? "" : row.sp.objectOfInterest;
-                case COL_CFP:   return row.cfp;
-                case COL_STATE: return row.sp.unmeasured ? "NON MISURATA" : (row.sp.manuallyEdited ? "modificata" : "");
-                default:        return "";
-            }
-        }
-
-        /** Delega al Service: ricalcolo CFP, stereotipi su VP, salvataggio nel .vpp e ripubblicazione avvengono li'. */
-        @Override
-        public void setValueAt(Object value, int r, int c) {
-            if (!editable || r < 0 || r >= rows.size()) return;
-            Row row = rows.get(r);
-            ManualField field;
-            switch (c) {
-                case COL_USER: field = ManualField.FUNCTIONAL_USER; break;
-                case COL_DM:   field = ManualField.DATA_MOVEMENT; break;
-                case COL_DG:   field = ManualField.DATA_GROUP; break;
-                case COL_OOI:  field = ManualField.OBJECT_OF_INTEREST; break;
-                default: return;
-            }
-            String text = value == null ? "" : value.toString();
-            if (field == ManualField.DATA_MOVEMENT && text.equals(DM_CHOICES[0])) text = "No data movement";
-            boolean applied = CosmicAiService.getInstance().applyManualEdit(row.uc.id, row.fp.fpId, row.sp.step, field, text);
-            editStatusLabel.setText(applied
-                    ? "Modifica applicata a [" + row.uc.id + "] passo " + row.sp.step + ": CFP ricalcolati."
-                    : "Nessuna modifica applicata (valore invariato o non valido, oppure analisi in corso).");
-        }
-    }
-
-    /** Evidenzia le righe non misurate (arancio) e quelle corrette a mano (azzurro). */
-    private final class SubProcessRenderer extends DefaultTableCellRenderer {
-        @Override
-        public Component getTableCellRendererComponent(JTable table, Object value, boolean isSelected, boolean hasFocus,
-                                                       int row, int column) {
-            Component c = super.getTableCellRendererComponent(table, value, isSelected, hasFocus, row, column);
-            if (!isSelected && row < editTableModel.getRowCount()) {
-                SubProcess sp = editTableModel.rowAt(row).sp;
-                if (sp.unmeasured) c.setBackground(new Color(255, 232, 190));
-                else if (sp.manuallyEdited) c.setBackground(new Color(222, 236, 255));
-                else c.setBackground(table.getBackground());
-            }
-            setToolTipText(column == SubProcessTableModel.COL_DESC && value != null ? value.toString() : null);
-            return c;
         }
     }
 
