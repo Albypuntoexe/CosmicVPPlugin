@@ -411,13 +411,8 @@ public final class UseCaseDiagramGenerator {
             if (r.kind != LinkKind.EXTEND) continue;
             UseCase ext = s.useCases.get(r.downstream);
             UseCase base = s.useCases.get(r.upstream);
-            if (ext == null || base == null || !ext.fragment) continue;
-            List<String> includers = new ArrayList<>();
-            for (DiagramPlanner.Rel i : s.relations) {
-                if (i.kind == LinkKind.INCLUDE && i.downstream.equals(ext.id) && s.useCases.containsKey(i.upstream)) {
-                    includers.add(s.useCases.get(i.upstream).name);
-                }
-            }
+            List<String> includers = DiagramPlanner.conflictingIncluders(s, r);
+            if (base == null || includers.isEmpty()) continue;
             out.add("[" + ext.id + "] " + ext.name + ": incluso da " + includers + " ed estensione di " + base.name);
         }
         if (!out.isEmpty()) {
@@ -1819,6 +1814,7 @@ public final class UseCaseDiagramGenerator {
                 c = diagramManager.createConnector(diagram, rel, from, to, null);
             } else if (c != null && points != null) {
                 passedPoints.put(c, points);              // v9.3 (P-9.2.5): per la sistemazione finale
+                if (USE_PINS) pinNow(c, points);
             }
             return c;
         } catch (RuntimeException e) {
@@ -2376,7 +2372,7 @@ public final class UseCaseDiagramGenerator {
 
     private void pinAll() {
         int pinned = 0, reverted = 0, failed = 0;
-        List<String> revertedSamples = new ArrayList<>();
+        List<String> revertedSamples = new ArrayList<>(), uncovered = new ArrayList<>();
         for (Map.Entry<String, Map<Link, IDiagramElement>> d : planConnectors.entrySet()) {
             Plan plan = drawnPlans.get(d.getKey());
             if (plan == null || plan.kind == DiagramPlanner.Kind.OVERVIEW) continue;
@@ -2386,29 +2382,17 @@ public final class UseCaseDiagramGenerator {
                 if (want == null || want.length < 2 || !(c instanceof com.vp.plugin.diagram.IConnectorUIModel)) continue;
                 com.vp.plugin.diagram.IConnectorUIModel cm = (com.vp.plugin.diagram.IConnectorUIModel) c;
                 try {
-                    java.awt.geom.Point2D rf = pinRatio(cm.getFromShape(), want[0]);
-                    java.awt.geom.Point2D rt = pinRatio(cm.getToShape(), want[want.length - 1]);
-                    if (rf == null || rt == null) {
+                    int dev = pinEnds(cm, want);
+                    if (dev < 0) {
                         failed++;
-                        continue;
-                    }
-                    cm.setFromPinType(com.vp.plugin.diagram.IConnectorUIModel.PINTYPE_RATIO);
-                    cm.setFromPinRatio(rf);
-                    cm.setToPinType(com.vp.plugin.diagram.IConnectorUIModel.PINTYPE_RATIO);
-                    cm.setToPinRatio(rt);
-                    Point[] got = cm.getPoints();
-                    int dev = got == null || got.length < 2 ? Integer.MAX_VALUE
-                            : Math.max(endDeviation(got[0], want[0]), endDeviation(got[got.length - 1], want[want.length - 1]));
-                    if (dev > PIN_TOLERANCE) {
-                        cm.setFromPinType(com.vp.plugin.diagram.IConnectorUIModel.PINTYPE_NONE);
-                        cm.setToPinType(com.vp.plugin.diagram.IConnectorUIModel.PINTYPE_NONE);
-                        cm.clearPoints();
-                        for (Point p : want) cm.addPoint(new Point(p));
+                    } else if (dev > PIN_TOLERANCE) {
                         reverted++;
                         if (revertedSamples.size() < 5) revertedSamples.add(d.getKey() + ": " + e.getKey() + " (" + (dev == Integer.MAX_VALUE ? "nessun punto" : dev + " px") + ")");
                     } else {
                         pinned++;
                     }
+                    String outside = coverPoints(cm, want);
+                    if (outside != null) uncovered.add(d.getKey() + ": " + e.getKey() + " " + outside);
                 } catch (RuntimeException ex) {
                     failed++;
                 }
@@ -2417,8 +2401,76 @@ public final class UseCaseDiagramGenerator {
         logSink.accept("Pin degli estremi (P-7.5.3): " + pinned + " connettori con pin di tipo ratio, " + reverted + " riportati a pin \"nessuno\" perche' "
                 + "VP spostava un estremo di oltre " + PIN_TOLERANCE + " px dal piano" + (revertedSamples.isEmpty() ? "" : " " + revertedSamples) + ", "
                 + failed + " non impostati.");
+        logSink.accept("Area dei connettori (P-7.5.3): " + (uncovered.isEmpty() ? "contiene tutti i punti." : uncovered.size() + " connettori con punti fuori: " + uncovered + "."));
         logPinDiagnostics("dopo i pin");
     }
+
+    /**
+     * v10.1.8 (P-7.5.3) - I pin si mettono appena il connettore esiste. VP disegna un connettore solo dentro il rettangolo dei punti che aveva
+     * quando lo ha calcolato, allargato di circa 50 px: se gli estremi li sposta dopo ({@link #pinAll}, sistemazione finale), il pezzo che esce
+     * dal rettangolo non si vede. Era la causa dei connettori staccati e della punta mancante in Book a room, gli stessi quattro in tutti i
+     * run dalla v9.4 alla v10.1.6 (misura sugli screenshot, out/s9/tool/ritaglio.py).
+     */
+    private void pinNow(IDiagramElement c, Point[] want) {
+        if (!(c instanceof com.vp.plugin.diagram.IConnectorUIModel)) return;
+        try {
+            pinEnds((com.vp.plugin.diagram.IConnectorUIModel) c, want);
+        } catch (RuntimeException ignored) { /* ci riprova pinAll */ }
+    }
+
+    /**
+     * Pin di tipo ratio sui due estremi del piano. Restituisce di quanti px VP se ne scosta; oltre {@link #PIN_TOLERANCE} i pin sono stati
+     * tolti e i punti rimessi, -1 se manca una forma.
+     */
+    private static int pinEnds(com.vp.plugin.diagram.IConnectorUIModel cm, Point[] want) {
+        java.awt.geom.Point2D rf = pinRatio(cm.getFromShape(), want[0]);
+        java.awt.geom.Point2D rt = pinRatio(cm.getToShape(), want[want.length - 1]);
+        if (rf == null || rt == null) return -1;
+        cm.setFromPinType(com.vp.plugin.diagram.IConnectorUIModel.PINTYPE_RATIO);
+        cm.setFromPinRatio(rf);
+        cm.setToPinType(com.vp.plugin.diagram.IConnectorUIModel.PINTYPE_RATIO);
+        cm.setToPinRatio(rt);
+        Point[] got = cm.getPoints();
+        int dev = got == null || got.length < 2 ? Integer.MAX_VALUE
+                : Math.max(endDeviation(got[0], want[0]), endDeviation(got[got.length - 1], want[want.length - 1]));
+        if (dev > PIN_TOLERANCE) {
+            cm.setFromPinType(com.vp.plugin.diagram.IConnectorUIModel.PINTYPE_NONE);
+            cm.setToPinType(com.vp.plugin.diagram.IConnectorUIModel.PINTYPE_NONE);
+            setPoints(cm, want);
+        }
+        return dev;
+    }
+
+    private static void setPoints(com.vp.plugin.diagram.IConnectorUIModel cm, Point[] want) {
+        cm.clearPoints();
+        for (Point p : want) cm.addPoint(new Point(p));
+    }
+
+    /**
+     * Se il rettangolo che VP tiene per il connettore non contiene i suoi punti, lo si allarga e si rimettono i punti se VP li ha mossi.
+     * Restituisce che cosa ha trovato, per il log, o null se il rettangolo andava bene.
+     */
+    private static String coverPoints(com.vp.plugin.diagram.IConnectorUIModel cm, Point[] want) {
+        java.awt.Rectangle now = new java.awt.Rectangle(cm.getX(), cm.getY(), cm.getWidth(), cm.getHeight());
+        java.awt.Rectangle need = boundsOf(want);
+        java.awt.Rectangle slack = new java.awt.Rectangle(now);
+        slack.grow(2, 2);
+        if (slack.contains(need)) return null;
+        java.awt.Rectangle all = now.isEmpty() ? need : now.union(need);
+        cm.setBounds(all.x, all.y, all.width, all.height);
+        if (pointsDeviation(cm.getPoints(), want) > PIN_TOLERANCE) setPoints(cm, want);
+        return "area " + text(now) + ", serviva " + text(need) + ", ora " + text(new java.awt.Rectangle(cm.getX(), cm.getY(), cm.getWidth(), cm.getHeight()))
+                + ", scarto dei punti " + pointsDeviation(cm.getPoints(), want) + " px";
+    }
+
+    /** Il rettangolo dei punti, largo e alto almeno 1 px anche per una linea orizzontale o verticale. */
+    static java.awt.Rectangle boundsOf(Point[] points) {
+        java.awt.Rectangle r = new java.awt.Rectangle(points[0].x, points[0].y, 1, 1);
+        for (Point p : points) r = r.union(new java.awt.Rectangle(p.x, p.y, 1, 1));
+        return r;
+    }
+
+    private static String text(java.awt.Rectangle r) { return "(" + r.x + ", " + r.y + ", " + r.width + "x" + r.height + ")"; }
 
     /** Posizione relativa di un punto nella forma (0..1 dall'angolo in alto a sinistra), limitata alla forma; null se la forma non c'e'. */
     static java.awt.geom.Point2D pinRatio(IShapeUIModel shape, Point p) {

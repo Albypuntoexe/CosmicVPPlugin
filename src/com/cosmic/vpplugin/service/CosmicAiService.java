@@ -149,6 +149,7 @@ public final class CosmicAiService {
     private static final int PROJECT_WATCHER_INTERVAL_MS = 1500;
     private static final int DIAGRAM_SCOPE_WATCHER_INTERVAL_MS = 800;
     private static final int CHAT_HISTORY_MESSAGES = 16;
+    private static final int CHAT_ATTEMPTS = 3;
     /** Dopo l'ultima modifica al modello si aspetta questo tempo prima di scriverlo nel progetto (accorpa i salvataggi). */
     private static final int PERSIST_DEBOUNCE_MS = 1500;
 
@@ -187,6 +188,11 @@ public final class CosmicAiService {
     private boolean historyDirty;
     private final ScopeMemory scopeMemory = new ScopeMemory();
     private boolean scopeDirty;
+    /** La lettura del documento in corso, o quella interrotta, del progetto aperto; si svuota quando la struttura entra nel progetto. */
+    private volatile ReadingMemory reading = new ReadingMemory();
+    /** Quella dell'analisi in corso: se si cambia progetto a meta', le sue risposte non finiscono nell'altro. */
+    private volatile ReadingMemory runReading = reading;
+    private boolean readingDirty;
     private boolean privacyNoted;
 
     /** > 0 mentre il plugin stesso crea/modifica elementi VP: i listener di sync ignorano i propri eventi. */
@@ -235,7 +241,7 @@ public final class CosmicAiService {
 
     private CosmicAiService() {
         // P-10.1.39: vale anche per le modifiche a mano fatte prima della prima analisi dopo un riavvio di VP
-        VisualFeedbackApplier.setShowCfpLabels(CosmicSettings.load().is(CosmicSettings.CFP_LABELS));
+        applyDiagramSettings(CosmicSettings.load());
         modelChangeListener.setOnModelAdded(this::handleModelElementAdded);
         modelChangeListener.setOnModelRemoved(this::handleModelElementRemoved);
         modelChangeListener.setOnElementPropertyChanged(this::handleElementPropertyChanged);
@@ -466,6 +472,7 @@ public final class CosmicAiService {
         }
         if (!beginRun(false, "log.start", file.getName(), file.getName())) return;
         lastCommand = () -> analyzeDocument(file);
+        resumingReading = false;
         final String projectName = stripExtension(file.getName());
         submitRun(() -> {
             String text;
@@ -481,9 +488,32 @@ public final class CosmicAiService {
             if (version.isEmpty() || !previous.get(RunRecord.DOCUMENT_HASH).equals(RunRecord.hash(text))) {
                 version = Msg.get("scope.version.default", new java.text.SimpleDateFormat("yyyy-MM-dd").format(new java.util.Date(file.lastModified())));
             }
+            if (runReading.holds(text)) version = runReading.version();
             run.info.put(RunRecord.SOFTWARE_VERSION, version);
             runPipeline(text, projectName, state);
         });
+    }
+
+    /** true mentre si riprende una lettura: l'ambito gia' scelto non si richiede. */
+    private volatile boolean resumingReading;
+
+    /** Continua la lettura interrotta, anche dopo aver riaperto il progetto: il testo e le risposte gia' avute sono nel progetto. */
+    public void resumeReading() {
+        if (!reading.isOpen() || !beginRun(false, "log.startReading", reading.document(), reading.document())) return;
+        lastCommand = this::resumeReading;
+        resumingReading = true;
+        final String text = reading.text(), document = reading.document();
+        run.info.put(RunRecord.SOFTWARE_VERSION, reading.version());
+        submitRun(() -> runPipeline(text, stripExtension(document), state));
+    }
+
+    /** Chi chiude il riquadro della lettura interrotta non la vuole piu': non si ripropone a ogni apertura. */
+    public void forgetReading() {
+        if (state.isRunning()) return;
+        reading.clear();
+        readingDirty = true;
+        state.setRunEnd(null);
+        markDataDirty();
     }
 
     /**
@@ -515,10 +545,11 @@ public final class CosmicAiService {
         if (!state.tryBegin(incremental, title)) return false;
         keepCorrections();
         remeasuring = null;
+        runReading = reading;
         state.setRunSettings(settings);
         MeasureConfig.set(MeasureConfig.forSetting(settings.get(CosmicSettings.MEASURE_MODE)));
         ensureExecutors();
-        VisualFeedbackApplier.setShowCfpLabels(settings.is(CosmicSettings.CFP_LABELS));
+        applyDiagramSettings(settings);
         callLog.clear();
         TechLog.add("======== " + title);
         TechLog.add("Server " + settings.endpointUrl + ", modello " + settings.modelName + ", API key " + (settings.hasApiKey() ? "presente" : "assente")
@@ -564,7 +595,7 @@ public final class CosmicAiService {
             state.onBusyStateChanged(false);
             restoreModelOnUi(state);
             persistAfterRun();
-            state.setRunEnd(cancelled ? RunEnd.cancelled() : RunEnd.failed(ex, state.failure()));
+            state.setRunEnd((cancelled ? RunEnd.cancelled() : RunEnd.failed(ex, state.failure())).withReading(remeasuring == null && reading.isOpen()));
         });
     }
 
@@ -623,6 +654,8 @@ public final class CosmicAiService {
     private void runPipeline(String text, String projectName, CosmicAnalysisListener ui) throws Exception {
         run.info.put(RunRecord.DOCUMENT_HASH, RunRecord.hash(text));
         checkHealth(ui);                    // server spento o modello non pronto: non si inizia nulla
+        runReading.start(run.get(RunRecord.DOCUMENT), text, cfg().modelName, run.get(RunRecord.SOFTWARE_VERSION));
+        readingDirty = true;
 
         // --- v10.0 (fase 2 del refactoring): la struttura del documento la legge l'LLM (LlmStructureReader), il codice la verifica sul testo ---
         final Set<Integer> chosen = new HashSet<>();
@@ -633,9 +666,11 @@ public final class CosmicAiService {
             if (scope == null) throw new AnalysisCancelled();
             chosen.addAll(scope.positions);
             run.info.put(RunRecord.SOFTWARE_VERSION, scope.softwareVersion);
+            runReading.scopeChosen(scope.softwareVersion);
         });
         DocumentStructure chunking = read.chunking;
         final List<UseCaseChunk> chunks = chunking.chunks;
+        final boolean timed = runReading.reused() == 0;      // i tempi di una lettura ripresa non dicono quanto dura una lettura
         if (chunks.isEmpty()) throw new RunEnd.DocumentProblem(Msg.get("log.noUseCases"));
         Set<String> outOfScope = new LinkedHashSet<>();
         if (listedCount[0] == chunks.size()) {
@@ -704,6 +739,7 @@ public final class CosmicAiService {
                 drawingMs[0] += ms;
                 TechLog.add("Disegno di '" + diagramName(i) + "': " + ms + " ms");
                 if (i == diagramCount[0] - 1) postLog(ui, Msg.get("log.drawn", diagramCount[0], RunClock.text(drawingMs[0])));
+                Thread.sleep(REPAINT_PAUSE_MS);
             }
             @Override public void completeDrawing() throws Exception { onEdtAndWait(CosmicAiService.this::completeSessionDrawing); }
             @Override public void commit(UseCaseChunk chunk, UseCaseMeasurer.Outcome o, int processed, int tot) throws Exception {
@@ -711,7 +747,7 @@ public final class CosmicAiService {
             }
             @Override public void log(String message) { postLog(ui, message); }
         });
-        if (result.sessionStarted && !result.aborted && measureStart[0] > 0) {
+        if (timed && result.sessionStarted && !result.aborted && measureStart[0] > 0) {
             int measured = 0;
             for (double w : weights) if (w > 0) measured++;
             Pace.remember(cfg(), Math.round((read.seconds - read.pass1Seconds) * 1000), total,
@@ -754,12 +790,15 @@ public final class CosmicAiService {
             for (int attempt = 1; ; attempt++) {
                 if (state.isRunning()) checkCancelled();
                 if (modelGone != null) throw new PipelineDriver.StopRun(modelGone);
+                StructureLlm.Reply known = runReading.get(system, user, schema, maxTokens, tag);
+                if (known != null) return known;
                 boolean answered = false;
                 clock.requestSent();
                 try {
                     StructureLlm.Reply reply = client.call(system, user, schema, maxTokens, tag);
                     answered = true;
                     callLog.add(reply.raw);
+                    runReading.put(system, user, schema, maxTokens, tag, reply);
                     TechLog.add("LLM, struttura " + tag + ": " + reply.finishReason + ", " + reply.completionTokens + " token, " + reply.seconds + " s");
                     return reply;
                 } catch (LmStudioStructureClient.TransportException e) {
@@ -839,7 +878,7 @@ public final class CosmicAiService {
      */
     private MeasurementScope askMeasurementScope(CosmicAnalysisListener ui, List<LlmStructureReader.ListedUseCase> listed) throws Exception {
         MeasurementScope proposed = new MeasurementScope(scopeMemory.propose(run.get(RunRecord.DOCUMENT_HASH), listed), run.get(RunRecord.SOFTWARE_VERSION));
-        if (ui == null) return proposed;
+        if (ui == null || resumingReading && runReading.isScopeChosen()) return proposed;
         clock.pause();
         if (state.panel() == null) {
             SwingUtilities.invokeLater(() -> ApplicationManager.instance().getViewManager().showMessage(
@@ -886,7 +925,7 @@ public final class CosmicAiService {
             else ui.onAnalysisFailed(new IOException(sentence(reason) + " " + Msg.get("health.noChange")));
             restoreModelOnUi(ui);
             persistAfterRun();
-            state.setRunEnd(cancelled ? RunEnd.cancelled() : RunEnd.failed(null, state.failure()));
+            state.setRunEnd((cancelled ? RunEnd.cancelled() : RunEnd.failed(null, state.failure())).withReading(reading.isOpen()));
         } catch (Exception e) {
             ui.onBusyStateChanged(false);
             ui.onAnalysisFailed(e);
@@ -995,16 +1034,16 @@ public final class CosmicAiService {
         return t.isEmpty() ? original : t;
     }
 
-    public static final String PLUGIN_VERSION = "10.1.7";
+    public static final String PLUGIN_VERSION = "10.1.8";
     /** Le novita' di questa versione, per chi usa il plugin: compaiono in Impostazioni, "Informazioni". */
-    public static final String BUILD_FEATURES = "La misura si rivede nel pannello: si correggono, si aggiungono e si tolgono movimenti, si segnano i processi rivisti, "
-            + "e il report dice che cosa è cambiato rispetto alla proposta dell'LLM. L'elenco \"Da rivedere\" segnala anche i punti da controllare sulle regole COSMIC. "
-            + "Una misura interrotta si riprende da dove era arrivata, e si può rimisurare un solo use case. Il Riepilogo confronta la misura con una precedente "
-            + "e dà la dimensione della modifica. Interfaccia rinnovata, in italiano e in inglese.";
-    public static final String BUILD_FEATURES_EN = "The measurement is reviewed in the panel: you correct, add and remove movements and mark the processes you have reviewed, "
-            + "and the report says what changed from the LLM's proposal. The \"To review\" list also reports points to check against the COSMIC rules. "
-            + "An interrupted measurement resumes from where it stopped, and a single use case can be remeasured. The Summary compares the measurement with an earlier one "
-            + "and gives the size of the change. Renewed interface, in Italian and English.";
+    public static final String BUILD_FEATURES = "Diagrammi degli use case più leggibili: linee attaccate alle forme, etichette libere, le estensioni con la stessa condizione "
+            + "raccolte su una linea sola, ovali più bassi. Una nota segnala dove il documento si contraddice (si spegne dalle Impostazioni). "
+            + "Una lettura del documento interrotta si riprende da dove era arrivata, anche dopo aver riaperto il progetto. "
+            + "\"Mostra nel documento\" presenta il testo con titoli, elenchi e tabelle. L'Assistente risponde più liberamente.";
+    public static final String BUILD_FEATURES_EN = "More readable use case diagrams: lines attached to the shapes, clear labels, extensions with the same condition "
+            + "gathered on a single line, flatter ovals. A note points out where the document contradicts itself (it can be turned off in the Settings). "
+            + "An interrupted reading of the document resumes from where it stopped, even after reopening the project. "
+            + "\"Show in the document\" presents the text with headings, lists and tables. The Assistant answers more freely.";
 
     /** v6.2 - "Spazi" esotici che l'LLM copia dal .docx: NBSP, U+202F (stretto), spazi larghi, ideografico. */
     private static final java.util.regex.Pattern EXOTIC_SPACES = java.util.regex.Pattern.compile(
@@ -1077,6 +1116,8 @@ public final class CosmicAiService {
         modelIdentity = ProjectIdentity.of(project);
         lastChunks = new ArrayList<>(chunks);
         lastStructure = pendingStructure;
+        reading.clear();
+        readingDirty = true;
         knownUseCaseIds = new HashSet<>();
         for (UseCaseChunk c : chunks) knownUseCaseIds.add(c.id);
         lastReport = new CosmicCalculator().compute(model);
@@ -1121,6 +1162,14 @@ public final class CosmicAiService {
         if (plans > 0) ui.onLog(Msg.get("log.diagrams", plans));
         return plans;
     }
+
+    private static void applyDiagramSettings(CosmicSettings.Snapshot settings) {
+        VisualFeedbackApplier.setShowCfpLabels(settings.is(CosmicSettings.CFP_LABELS));
+        com.cosmic.vpplugin.generator.DiagramPlanner.setShowConflictNotes(settings.is(CosmicSettings.CONFLICT_NOTES));
+    }
+
+    /** Fra un diagramma e l'altro VP ha il tempo di ridisegnare la finestra e rispondere ai clic (P-9.4.1). */
+    private static final long REPAINT_PAUSE_MS = 60;
 
     /** EDT. v8.2 - Disegna UN diagramma pianificato da {@link #beginSession} (un task EDT per diagramma: fra due diagrammi VP ridisegna). */
     private void drawSessionDiagram(int i) {
@@ -1587,7 +1636,7 @@ public final class CosmicAiService {
                 String error = null;
                 try {
                     checkHealth(state);
-                    reply = AssistantPrompt.withoutNotes(extractAssistantContent(callLlmMessages(messages, null, null, cfg().timeoutSec), false));
+                    reply = AssistantPrompt.withoutNotes(chatReply(messages));
                 } catch (Exception e) {
                     error = String.valueOf(e.getMessage());
                 }
@@ -1604,6 +1653,17 @@ public final class CosmicAiService {
                 });
             });
         });
+    }
+
+    /** Un modello che ragiona a volte si ferma prima di rispondere: la stessa domanda, rifatta, di solito riesce (P-10.1.95). */
+    private String chatReply(List<String[]> messages) throws IOException, InterruptedException {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                return extractAssistantContent(callLlmMessages(messages, null, null, cfg().timeoutSec), false);
+            } catch (EmptyReply e) {
+                if (attempt == CHAT_ATTEMPTS) throw e;
+            }
+        }
     }
 
     private ProjectIdentity currentIdentity() {
@@ -1966,6 +2026,10 @@ public final class CosmicAiService {
                     ProjectData.write(store, ProjectData.SCOPE, scopeMemory.text());
                     scopeDirty = false;
                 }
+                if (readingDirty && !state.isRunning()) {
+                    ProjectData.write(store, ProjectData.READING, reading.toJson());
+                    readingDirty = false;
+                }
                 if (resolvedDirty) {
                     ProjectData.write(store, ProjectData.REVIEW, String.join("\n", resolved));
                     resolvedDirty = false;
@@ -2042,6 +2106,7 @@ public final class CosmicAiService {
             suppressSync.decrementAndGet();
         }
         clearModelState();
+        reading.clear();
         dataIdentity = ProjectIdentity.of(active);
         state.onLog(Msg.get("log.dataRemoved"));
         return true;
@@ -2064,6 +2129,9 @@ public final class CosmicAiService {
             history.clear();
             history.addAll(RunRecord.fromJson(ProjectData.read(store, ProjectData.HISTORY)));
             scopeMemory.restore(ProjectData.read(store, ProjectData.SCOPE));
+            reading.restore(ProjectData.read(store, ProjectData.READING));
+            readingDirty = false;
+            if (reading.isOpen()) state.setRunEnd(RunEnd.cancelled().withReading(true));
             String done = ProjectData.read(store, ProjectData.REVIEW);
             resolved.clear();
             if (done != null) resolved.addAll(Arrays.asList(done.split("\n")));
@@ -2088,6 +2156,8 @@ public final class CosmicAiService {
         compareChosen = false;
         scopeMemory.restore(null);
         scopeDirty = false;
+        reading = new ReadingMemory();
+        readingDirty = false;
         resolved.clear();
         resolvedDirty = false;
         privacyNoted = false;
@@ -2642,8 +2712,8 @@ public final class CosmicAiService {
     public enum Shown {
         /** Il diagramma con lo use case e' aperto. */
         DIAGRAM,
-        /** Lo use case e' selezionato nel Model Explorer, ma nessun diagramma si e' aperto. */
-        EXPLORER,
+        /** Lo use case c'e', ma nessun diagramma lo disegna. */
+        UNDRAWN,
         /** Il progetto aperto non e' quello della misura, o lo use case non c'e' piu'. */
         MISSING,
         /** Lo use case c'e', ma VP non lo ha mostrato. */
@@ -2651,8 +2721,8 @@ public final class CosmicAiService {
     }
 
     /**
-     * Doppio clic nella Struttura COSMIC: apre il diagramma in cui lo use case e' disegnato (la sua vista principale) e lo seleziona nel
-     * Model Explorer. I due passi sono indipendenti: se VP ne rifiuta uno, l'altro si fa lo stesso (P-10.1.78). Solo EDT.
+     * Doppio clic nella Struttura COSMIC: apre il diagramma in cui lo use case e' disegnato (la sua vista principale). La selezione nel Model
+     * Explorer non c'e' piu': {@code ViewManager.selectInModelExplorer} falliva sempre, con il pannello ridotto a linguetta (P-10.1.78). Solo EDT.
      */
     public Shown showInVp(String ucId) {
         IProject project = ApplicationManager.instance().getProjectManager().getProject();
@@ -2663,25 +2733,17 @@ public final class CosmicAiService {
         Object element = VpModelLookup.elementById(project, elementId);
         if (!(element instanceof IModelElement)) return Shown.MISSING;
         IModelElement useCase = (IModelElement) element;
-        boolean opened = false, selected = false;
         try {
             com.vp.plugin.diagram.IDiagramElement view = useCase.getMasterView();
             com.vp.plugin.diagram.IDiagramElement[] views = useCase.getDiagramElements();
             if (view == null && views != null && views.length > 0) view = views[0];
-            if (view != null) {
-                ApplicationManager.instance().getDiagramManager().openDiagramElement(view);
-                opened = true;
-            }
+            if (view == null) return Shown.UNDRAWN;
+            ApplicationManager.instance().getDiagramManager().openDiagramElement(view);
+            return Shown.DIAGRAM;
         } catch (RuntimeException e) {
             TechLog.error("Diagramma di " + ucId + " non aperto", e);
+            return Shown.FAILED;
         }
-        try {
-            ApplicationManager.instance().getViewManager().selectInModelExplorer(useCase);
-            selected = true;
-        } catch (RuntimeException e) {
-            TechLog.error(ucId + " non selezionato nel Model Explorer", e);
-        }
-        return opened ? Shown.DIAGRAM : selected ? Shown.EXPLORER : Shown.FAILED;
     }
 
     // ======================================================================
@@ -3306,7 +3368,7 @@ public final class CosmicAiService {
      */
     public static volatile java.util.function.BiConsumer<String, String> exchangeObserver;
 
-    /** @param measure parametri della misura ({@link MeasureConfig}); null = richiesta di sempre (chat) */
+    /** @param measure parametri della misura ({@link MeasureConfig}); null = la chat, con i valori predefiniti del server */
     private String callLlmMessages(List<String[]> messages, MeasureConfig measure, String jsonSchema, int waitSec)
             throws IOException, InterruptedException {
         // Durante un'analisi vale la fotografia presa all'avvio; fuori (chat) le impostazioni salvate adesso.
@@ -3352,15 +3414,13 @@ public final class CosmicAiService {
 
     private String buildChatCompletionRequestJson(String model, List<String[]> messages, MeasureConfig measure, String jsonSchema,
                                                   ServerDialect dialect) {
-        boolean temperature = dialect.accepts(ServerDialect.Field.TEMPERATURE);
         StringBuilder sb = new StringBuilder();
         if (measure == null) {
-            sb.append("{\"model\":\"").append(escapeJson(model)).append(temperature ? "\",\"temperature\":0" : "\"")
-              .append(",\"stream\":false,\"messages\":[");
+            sb.append("{\"model\":\"").append(escapeJson(model)).append("\",\"stream\":false,\"messages\":[");
         } else {
             // v10.1 (fase 3) - parametri della misura (MeasureConfig); i campi non impostati non si inviano
             sb.append("{\"model\":\"").append(escapeJson(model)).append('"');
-            if (temperature) sb.append(",\"temperature\":").append(measure.temperature);
+            if (dialect.accepts(ServerDialect.Field.TEMPERATURE)) sb.append(",\"temperature\":").append(measure.temperature);
             if (measure.topP != null) sb.append(",\"top_p\":").append(measure.topP);
             if (measure.reasoningEffort != null && dialect.accepts(ServerDialect.Field.REASONING)) sb.append(",\"reasoning_effort\":\"").append(escapeJson(measure.reasoningEffort)).append('"');
             if (measure.jsonSchema && jsonSchema != null) {
@@ -3408,9 +3468,15 @@ public final class CosmicAiService {
             StringBuilder diag = new StringBuilder();
             if (completion != null) diag.append(", token generati=").append(completion);
             if (reasoning != null) diag.append(", ragionamento=").append(String.valueOf(reasoning).length()).append(" caratteri");
-            throw new IOException(Msg.get("llm.empty", finish + diag.toString()));
+            throw new EmptyReply(Msg.get("length".equals(finish) ? "llm.empty.context" : "llm.empty", finish + diag.toString()));
         }
         return text;
+    }
+
+    /** L'LLM ha risposto, ma senza testo. */
+    private static final class EmptyReply extends IOException {
+        private static final long serialVersionUID = 1L;
+        EmptyReply(String message) { super(message); }
     }
 
     /** Alcune build di LM Studio lasciano nel testo i marcatori "harmony" di gpt-oss o i blocchi di ragionamento. */
@@ -3459,7 +3525,7 @@ public final class CosmicAiService {
     /** Dopo "Salva" nel pannello: cio' che vale subito se non c'e' un'analisi in corso. @return true se ce n'e' una */
     public boolean settingsSaved() {
         if (state.isRunning()) return true;
-        VisualFeedbackApplier.setShowCfpLabels(CosmicSettings.load().is(CosmicSettings.CFP_LABELS));
+        applyDiagramSettings(CosmicSettings.load());
         applyLanguage();
         return false;
     }

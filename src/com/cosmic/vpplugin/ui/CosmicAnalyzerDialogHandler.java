@@ -243,7 +243,9 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
             case DOCUMENT: onChooseFileClicked(); break;
             case RETRY: if (!busy) CosmicAiService.getInstance().retry(); break;
             case RESUME: if (!busy) CosmicAiService.getInstance().resume(); break;
+            case RESUME_READING: if (!busy) CosmicAiService.getInstance().resumeReading(); break;
             default:
+                if (runEnd != null && runEnd.reading && !busy) CosmicAiService.getInstance().forgetReading();
                 runEnd = null;
                 endCard.hide();
         }
@@ -760,7 +762,6 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
         cancelButton.setEnabled(isBusy);
         updateButtons();
         timeLabel.setText(" ");
-        structure.setEditable(!isBusy);             // niente correzioni manuali mentre la pipeline scrive sul modello
     }
 
     /** L'analisi e l'Assistente si escludono: leggono e cambiano lo stesso modello. */
@@ -775,6 +776,8 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
         newChatButton.setEnabled(!chatBusy && !chatEmpty);
         recentButton.setEnabled(!busy);
         exportCsvButton.setEnabled(!busy && hasModel);
+        // non mentre la pipeline scrive sul modello; anche un pannello appena riaperto passa di qui (P-10.1.92)
+        structure.setEditable(!busy);
         showLogCard();
         updateGuide();
         showBar();
@@ -889,6 +892,7 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
     public void onAnalysisCompleted(CosmicJsonModel model, CosmicReport report) {
         shownReport = report;
         hasModel = model.hasUseCases();
+        if (hasModel && treeProjectName.isEmpty()) treeProjectName = model.projectName;      // progetto riaperto: il nome del report
         structure.show(model.allUseCases(), report);
         refreshReview();
         summary.show(model.allUseCases(), report, ReviewList.open(toReview));

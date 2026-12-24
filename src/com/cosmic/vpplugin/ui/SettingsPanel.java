@@ -124,6 +124,7 @@ final class SettingsPanel {
         Group g = new Group("set.group.diagrams");
         g.check("set.draw", CosmicSettings.DRAW_DIAGRAMS);
         g.check("set.cfpLabels", CosmicSettings.CFP_LABELS);
+        g.check("set.conflictNotes", CosmicSettings.CONFLICT_NOTES);
         return g.panel;
     }
 

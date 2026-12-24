@@ -52,6 +52,7 @@ public final class CosmicSettings {
     public static final String ORGANIZATION = "report.organization";
     public static final String DRAW_DIAGRAMS = "diagrams.generate";
     public static final String CFP_LABELS = "diagrams.cfpLabels";
+    public static final String CONFLICT_NOTES = "diagrams.conflictNotes";
     public static final String EXPORT_DIR = "export.folder";
     public static final String EXPORT_OPEN = "export.openAfter";
     /** "auto" (la lingua del sistema), "it" o "en": interfaccia, log e report. */
@@ -75,6 +76,7 @@ public final class CosmicSettings {
         d.put(ORGANIZATION, "");
         d.put(DRAW_DIAGRAMS, "true");
         d.put(CFP_LABELS, "true");
+        d.put(CONFLICT_NOTES, "true");
         d.put(EXPORT_DIR, "");
         d.put(EXPORT_OPEN, "false");
         d.put(LANGUAGE, "auto");
@@ -209,7 +211,7 @@ public final class CosmicSettings {
         return out;
     }
 
-    private static final List<String> BOOLEANS = Arrays.asList(DRAW_DIAGRAMS, CFP_LABELS, EXPORT_OPEN);
+    private static final List<String> BOOLEANS = Arrays.asList(DRAW_DIAGRAMS, CFP_LABELS, CONFLICT_NOTES, EXPORT_OPEN);
 
     private static String check(String key, String raw) {
         String t = raw == null ? "" : raw.trim();

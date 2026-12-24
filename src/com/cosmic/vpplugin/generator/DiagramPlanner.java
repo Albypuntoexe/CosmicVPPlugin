@@ -88,6 +88,13 @@ public final class DiagramPlanner {
     static final int NOTE_GAP = 14;
     static final int LABEL_W = 80;
     static final int LABEL_H = 16;
+    /**
+     * Dove VP scrive davvero {@code <<Include>>}/{@code <<Extend>>}: il centro sta 20 px a destra e 20 px sotto il punto medio del connettore,
+     * misurato su otto etichette di quattro diagrammi (run v10.1.6). Il testo e' largo 60 px e alto 12, qui con 2 px di margine (P-10.1.18).
+     */
+    static final int LABEL_DX = 20;
+    static final int LABEL_DY = 20;
+    static final int LABEL_TEXT_W = 64;
 
     // ------------------------------------------------------------------ piano
 
@@ -177,6 +184,8 @@ public final class DiagramPlanner {
          */
         int[] upperChars;
         List<String> compartmentLines;
+        /** Altezza, rispetto a {@link #axis}, da cui parte la parentesi di questo ovale; null = la solita ({@link #setBracketWaypoints}). */
+        Integer stub;
 
         UcBox(String ucId, boolean auxiliary) {
             this.ucId = ucId;
@@ -204,6 +213,11 @@ public final class DiagramPlanner {
         public final String to;
         /** Solo per EXTEND: condizione (es. "actor Operator"), null se non c'e'. */
         public String condition;
+        /** P-9.1.7 - Testo dell'incoerenza del documento che riguarda questa estensione, null se non ce n'e'. */
+        public String conflict;
+
+        /** Una nota sulla freccia: la condizione, l'incoerenza del documento, o tutte e due. */
+        boolean hasNote() { return condition != null || conflict != null; }
         /** Solo per EXTEND: nome dell'extension point del base usato da questa estensione (nome dell'estensione). */
         public String extensionPoint;
         /**
@@ -211,6 +225,8 @@ public final class DiagramPlanner {
          * dritto. Calcolati da {@link #routeAssociations}, passati a VP come punti del connettore.
          */
         public final List<int[]> waypoints = new ArrayList<>();
+        /** P-10.1.18 - Di quanto un collegamento dritto fra due use case scorre in verticale, parallelo a se stesso, per lasciare libera un'etichetta. */
+        int lane;
 
         Link(LinkKind kind, String from, String to) {
             this.kind = kind;
@@ -251,6 +267,7 @@ public final class DiagramPlanner {
         for (ActorBox b : p.actors) sb.append("|A").append(b.key).append('/').append(b.name).append(b);
         for (Link l : p.links) {
             sb.append("|L").append(l).append('/').append(l.extensionPoint);
+            if (l.lane != 0) sb.append('^').append(l.lane);
             for (int[] w : l.waypoints) sb.append('(').append(w[0]).append(',').append(w[1]).append(')');
         }
         for (NoteBox n : p.notes) sb.append("|N").append(n.text).append(n);
@@ -385,6 +402,8 @@ public final class DiagramPlanner {
          * riserva sopra (o sotto) il loro ovale lo spazio di una nota, come per le estensioni fuori dalla colonna.
          */
         final Set<String> roomForBracketNote = new HashSet<>();
+        /** Spazio in piu' fra gli use case propri e quelli di altre aree, quando le note non trovano posto ({@link #roomiest}). */
+        int extraGap;
         /** ucId base -&gt; etichette dei suoi extension point (nomi delle estensioni). */
         final Map<String, List<String>> extensionPoints = new HashMap<>();
 
@@ -587,14 +606,28 @@ public final class DiagramPlanner {
     static final int COMPARTMENT_BOTTOM = 13;
     static final int COMPARTMENT_TOP = 6;
     /** Rapporto massimo larghezza/altezza di un ovale con il compartimento: oltre, l'ovale diventa una striscia. */
-    static final double MAX_OVAL_ASPECT = 3.2;
+    static final double MAX_OVAL_ASPECT = 4.0;
     /**
-     * Distanza minima della linea del compartimento sotto il centro dell'ovale (px). Le parentesi e i collegamenti orizzontali verso le
-     * viste di destra arrivano e partono entro 14 px dal centro ({@link #setBracketWaypoints}); con la fascia di
-     * {@link #SEPARATOR_TOLERANCE} px la linea non deve salire oltre 30 px sotto il centro, altrimenti quei connettori sembrano continuarla
-     * (lo stesso difetto di P-9.0.14, visto sul piano della v9.2 con gli ovali piu' bassi).
+     * Distanza minima fra la linea del compartimento e l'altezza a cui parte la maggior parte dei collegamenti verso destra ({@link #axis}).
+     * Le parentesi arrivano entro 14 px da li' ({@link #setBracketWaypoints}): piu' vicini, sembrerebbero continuare la linea (P-9.0.14).
      */
-    static final int SEPARATOR_MIN_BELOW_CENTRE = 30;
+    static final int SEPARATOR_BELOW_AXIS = 30;
+    /** Rapporto minimo larghezza/altezza di un ovale con il compartimento: sotto, l'ovale sembra un cerchio o sta in piedi (P-9.2.3). */
+    static final double MIN_OVAL_ASPECT = 1.4;
+    /** Fin dove, in frazioni dell'altezza sopra il centro, puo' salire una parentesi: piu' su partirebbe dalla cima dell'ovale. */
+    static final double AXIS_TOP = 0.36;
+
+    /**
+     * P-9.2.3 - L'altezza, rispetto al centro, a cui un ovale si collega verso destra: il centro, oppure piu' su se gli extension point sono
+     * tanti e la loro linea sale fin li'. Prima la linea doveva stare sempre sotto il centro, e con sette extension point l'ovale diventava alto
+     * quanto largo (View customer details 360x300, View reservation details 250x330).
+     */
+    static double axis(Box b) {
+        if (!(b instanceof UcBox) || ((UcBox) b).compartmentLines == null) return 0;
+        return axis(((UcBox) b).compartmentLines.size(), b.h);
+    }
+
+    private static double axis(int compartmentLines, int h) { return Math.min(0, separatorOffset(compartmentLines, h) - SEPARATOR_BELOW_AXIS); }
 
     /** Lunghezza in caratteri delle righe sopra la linea del compartimento: stereotipi, nome (a capo a 24 caratteri), tagged value. */
     static int[] upperLineChars(UseCase uc, boolean master) {
@@ -651,19 +684,17 @@ public final class DiagramPlanner {
      * v9.2 (P-9.1.17) - Dimensioni di un ovale con il compartimento "extension points". Fino alla v9.1 l'ovale circoscriveva il rettangolo del
      * testo centrato (assi x sqrt(2)) con gli extension point a capo a 30 caratteri, ma VP non li manda a capo e scrive il compartimento a
      * filo del fondo: al run v9.1 le righe "nome: step N" uscivano dall'ovale in sette diagrammi. Ora ogni riga, nella posizione in cui VP la
-     * scrive, deve stare nella corda dell'ellisse a quell'altezza. Fra le dimensioni ammesse si sceglie l'area minima, con tre vincoli: la
-     * linea del compartimento sta almeno {@link #SEPARATOR_MIN_BELOW_CENTRE} px sotto il centro, cosi' i connettori orizzontali, che
-     * arrivano vicino al centro, e l'arco alto a cui mirano le associazioni ({@link #attachPoint}) restano sopra di essa; le righe del nome ci
-     * stanno sopra; il rapporto larghezza/altezza non supera {@link #MAX_OVAL_ASPECT}. null se nessuna dimensione fino a 900 px soddisfa i vincoli (il chiamante torna alla regola del rettangolo).
+     * scrive, deve stare nella corda dell'ellisse a quell'altezza. Fra le dimensioni ammesse si sceglie l'area minima, con tre vincoli: sopra la
+     * linea del compartimento c'e' posto per i collegamenti verso destra ({@link #axis}) e per le righe del nome; il rapporto
+     * larghezza/altezza sta fra {@link #MIN_OVAL_ASPECT} e {@link #MAX_OVAL_ASPECT}. null se nessuna dimensione fino a 900 px soddisfa i vincoli (il chiamante torna alla regola del rettangolo).
      */
     static int[] compartmentSize(int[] upperChars, List<String> compartment) {
         int[] best = null;
         double bestArea = Double.MAX_VALUE;
         for (int h = 70; h <= 900; h += 10) {
             double sep = separatorOffset(compartment.size(), h);
-            // la linea non sale oltre la fascia della v9.0, cosi' l'arco alto (-0,32) resta sopra di essa; le righe sopra la linea ci stanno
-            if (sep < SEPARATOR_MIN_BELOW_CENTRE || upperChars.length * LINE_H + 4 > sep + h / 2.0) continue;
-            double need = 170;
+            if (axis(compartment.size(), h) - 14 < -AXIS_TOP * h || upperChars.length * LINE_H + 4 > sep + h / 2.0) continue;
+            double need = Math.max(170, MIN_OVAL_ASPECT * h);
             for (double[] line : compartmentTextLines(upperChars, compartment, h)) need = Math.max(need, widthForLine(line[0], line[1], h));
             if (Double.isInfinite(need)) continue;
             int w = round10((int) Math.ceil(need));
@@ -750,8 +781,10 @@ public final class DiagramPlanner {
         int noteSpace;
         /** La nota va sotto l'ovale (deciso nel layout: dal lato opposto a quello dei figli). */
         boolean noteBelow;
-        /** Larghezza della nota di condizione sotto l'ovale (0 = nessuna nota). */
-        int noteW;
+        /** Larghezza e altezza della nota di condizione (0 = nessuna nota). */
+        int noteW, noteH;
+        /** La condizione della sua estensione ({@link #conditionKey}), "" se non ne ha. */
+        String condition = "";
         final List<Node> succ = new ArrayList<>();
         /** Nodi ausiliari "a monte" (es. il base, di un altro package, di cui questo nodo e' un'estensione). */
         final List<Node> auxPreds = new ArrayList<>();
@@ -798,7 +831,31 @@ public final class DiagramPlanner {
         fitSubject(plan);
         finish(plan);
         if (s.roomForBracketNote.addAll(crampedBracketNotes(plan))) return planArea(model, s, area);
-        return plan;
+        return roomiest(plan, s, () -> planArea(model, s, area));
+    }
+
+    /** Quanto si allarga al massimo un diagramma per far posto alle note (px). */
+    private static final int MAX_EXTRA_GAP = 600;
+
+    /** Un piano con dei difetti si rifa' con piu' spazio a destra, a passi, finche' non ne ha: resta il primo dei migliori. */
+    private static Plan roomiest(Plan plan, Structure s, java.util.function.Supplier<Plan> again) {
+        if (s.extraGap > 0) return plan;                         // e' uno dei tentativi
+        Plan best = plan;
+        int defects = check(plan).total();
+        try {
+            for (int gap = 150; gap <= MAX_EXTRA_GAP && defects > 0; gap += 150) {
+                s.extraGap = gap;
+                Plan p = again.get();
+                int d = check(p).total();
+                if (d < defects) {
+                    best = p;
+                    defects = d;
+                }
+            }
+        } finally {
+            s.extraGap = 0;
+        }
+        return best;
     }
 
     /**
@@ -846,7 +903,7 @@ public final class DiagramPlanner {
         fitSubject(plan);
         finish(plan);
         if (s.roomForBracketNote.addAll(crampedBracketNotes(plan))) return planSubsystem(model, s, sub);
-        return plan;
+        return roomiest(plan, s, () -> planSubsystem(model, s, sub));
     }
 
     /** v9.0 - Package diagram d'insieme: vedi {@link PackageDiagramPlanner}. */
@@ -895,8 +952,11 @@ public final class DiagramPlanner {
             if (rel.kind == LinkKind.EXTEND) {
                 link.condition = extendCondition(s.useCases.get(rel.downstream), s.useCases.get(rel.upstream), s);
                 link.extensionPoint = extensionPointLabel(s.useCases.get(rel.downstream).name);
-                if (link.condition != null && down.own()) {
-                    down.noteSpace = NOTE_GAP + NOTE_H;
+                link.conflict = conflictText(s, rel);
+                down.condition = conditionKey(link);
+                if (link.condition != null && down.own()) {          // per la sola nota di incoerenza basta il posto che c'e' (P-9.1.7)
+                    down.noteH = noteHeight(noteText(link));
+                    down.noteSpace = NOTE_GAP + down.noteH;
                     down.noteW = noteWidth(noteText(link));
                 }
             }
@@ -915,19 +975,53 @@ public final class DiagramPlanner {
      * disegno di Reservation management del documento: non e' una condizione sullo stato del base.</p>
      */
     static String extendCondition(UseCase extension, UseCase base, Structure s) {
-        return extension == null ? null : stateCondition(extension.entryCondition);
+        boolean loginKnown = base != null && base.entryCondition != null && LOGGED_IN.matcher(base.entryCondition).find();
+        return extension == null ? null : stateCondition(extension.entryCondition, s == null ? Collections.emptySet() : s.useCases.keySet(), loginKnown);
     }
 
-    /** v8.3 - Clausole di stato di una Entry Condition (separate da "AND", maiuscolo come nel documento), senza riferimenti a use case. */
-    static String stateCondition(String entryCondition) {
-        if (entryCondition == null || entryCondition.isBlank() || entryCondition.contains(" OR ")) return null;
+    static String stateCondition(String entryCondition, Collection<String> ids) { return stateCondition(entryCondition, ids, false); }
+
+    /**
+     * v8.3 - Clausole di stato di una Entry Condition (separate da "AND", maiuscolo come nel documento), senza riferimenti a use case.
+     * <p>v10.1.8 - Un'alternativa ("OR") non si puo' accorciare: senza una delle sue parti direbbe un'altra cosa, e tolta del tutto renderebbe
+     * l'extend incondizionato [OMG 18.2.2.4, p. 647]. Cade solo se ogni parte cita uno use case, altrimenti resta intera.</p>
+     *
+     * @param ids gli id degli use case del documento: "TCT: US2.001" cita uno use case quanto "UC-PRE-07" (P-10.0.5, K01720 e K01726). Una
+     *            clausola che ne cita uno perde solo la frase, o la parte prima o dopo "and", che lo cita
+     * @param loginKnown il caso base chiede gia' che l'attore sia collegato: ripeterlo sull'estensione non aggiunge niente
+     */
+    static String stateCondition(String entryCondition, Collection<String> ids, boolean loginKnown) {
+        if (entryCondition == null || entryCondition.isBlank()) return null;
+        java.util.function.Predicate<String> cites = t -> UC_REFERENCE.matcher(t).find() || ids.stream().anyMatch(id -> citesId(t, id));
+        java.util.function.Predicate<String> said = t -> cites.test(t) || loginKnown && LOGGED_IN.matcher(t).find();
+        String text = entryCondition.replaceAll("[\\s\\u00a0]+", " ").trim();
         List<String> kept = new ArrayList<>();
-        for (String clause : entryCondition.replaceAll("[\\s\\u00a0]+", " ").trim().split("\\s+AND\\s+")) {
-            String c = clause.trim().replaceAll("[\\s.;]+$", "");
-            if (c.isEmpty() || UC_REFERENCE.matcher(c).find() || LOGGED_IN.matcher(c).find()) continue;
-            kept.add(c);
+        if (text.contains(" OR ")) {
+            if (!Arrays.stream(text.split("\\s+(?:AND|OR)\\s+")).allMatch(said)) keepState(text, kept);
+            return kept.isEmpty() ? null : kept.get(0);
+        }
+        for (String clause : text.split("\\s+AND\\s+")) {
+            if (!said.test(clause)) {
+                keepState(clause, kept);
+                continue;
+            }
+            for (String sentence : clause.split("(?<=[.;])\\s+(?=\\p{Lu})")) {
+                if (!said.test(sentence)) keepState(sentence, kept);
+                else for (String part : sentence.split(",?\\s+and\\s+")) if (!Arrays.stream(part.split(",?\\s+or\\s+")).allMatch(said)) keepState(part, kept);
+            }
         }
         return kept.isEmpty() ? null : String.join(" and ", kept);
+    }
+
+    private static void keepState(String clause, List<String> kept) {
+        String c = clause.trim().replaceAll("[\\s.;]+$", "");
+        if (!c.isEmpty()) kept.add(c);
+    }
+
+    /** L'id scritto nel testo, da solo: "US2.001" non e' dentro "US2.0011". Un id senza cifre potrebbe essere una parola qualunque. */
+    private static boolean citesId(String text, String id) {
+        if (id == null || !id.matches(".*\\d.*")) return false;
+        return java.util.regex.Pattern.compile("(?i)(?<![\\p{L}\\p{N}])" + java.util.regex.Pattern.quote(id.trim()) + "(?![\\p{L}\\p{N}]|\\.\\d)").matcher(text).find();
     }
 
     private static final java.util.regex.Pattern UC_REFERENCE = java.util.regex.Pattern.compile("(?i)\\bUC\\s*[-_]?\\s*[A-Za-z]+");
@@ -1029,7 +1123,16 @@ public final class DiagramPlanner {
         // (allargando di 0 l'ancora di Remove food from meal torna ad attraversare UC-RIS-01.5).
         int[] noteW = new int[maxCol + 1];
         for (Node n : ownNodes) noteW[n.col] = Math.max(noteW[n.col], n.noteW);
-        Map<Link, Integer> brackets = bracketLevels(plan, pinned, nodes);
+        Set<Link> wide = new HashSet<>();
+        Map<Link, Integer> brackets = bracketChannels(plan, pinned, nodes, wide);
+        // un'etichetta tagliata dal canale di un'altra parentesi: quel canale si allontana (l'insieme cresce soltanto)
+        for (boolean grew = true; grew; ) {
+            grew = false;
+            for (Node n : nodes.values()) n.box.y = (int) Math.round(n.y);
+            setBracketWaypoints(plan, brackets, colW[0]);
+            for (Link l : brackets.keySet()) for (Link o : linesOnLabel(plan, l)) if (brackets.containsKey(o)) grew |= wide.add(l);
+            if (grew) brackets = bracketChannels(plan, pinned, nodes, wide);
+        }
         int bracketRoom = bracketRoom(plan, brackets);
         int x = 0;
         int[] colX = new int[maxCol + 1];
@@ -1041,7 +1144,6 @@ public final class DiagramPlanner {
         }
         for (Node n : ownNodes) n.box.x = colX[n.col];
         for (Node n : nodes.values()) n.box.y = (int) Math.round(n.y);
-        if (maxCol == 0) x += bracketRoom;
         setBracketWaypoints(plan, brackets, colW[0]);
         separateBracketLabels(plan, nodes.values(), brackets, colW[0]);
         int ownRight = x;
@@ -1062,7 +1164,7 @@ public final class DiagramPlanner {
                 r.y = n.noteBelow ? n.box.bottom() : n.box.y - n.noteSpace;
                 if (n.box instanceof UcBox) ((UcBox) n.box).noteBelow = n.noteBelow;
                 r.w = right - r.x;
-                r.h = NOTE_GAP + NOTE_H;
+                r.h = NOTE_GAP + n.noteH;
                 ownContent.add(r);
             }
         }
@@ -1072,7 +1174,7 @@ public final class DiagramPlanner {
         // stare a destra dell'ovale, oltre ownRight)
         int ownExtent = ownContent.isEmpty() ? ownRight : Math.max(ownRight, union(ownContent).right());
         // v9.0 - gli use case di altre aree: una colonna a destra, raggruppati per area (gruppi distanziati), senza la forma del loro package
-        int otherX = ownExtent + GROUP_GAP;
+        int otherX = ownExtent + GROUP_GAP + s.extraGap;
         // v9.2 - un collegamento dritto da un ovale della colonna 0 a uno di destra ha l'etichetta a meta': deve cadere oltre le etichette
         // delle parentesi anche se parte da un ovale piu' stretto della colonna (bracketRoom conta dal bordo dell'ovale piu' largo). Con gli
         // ovali del compartimento piu' larghi, in Customers management l'include di Insert a new customer (240 px, colonna larga 410) finiva
@@ -1091,6 +1193,7 @@ public final class DiagramPlanner {
             prevBottom = maxBottom(g);
         }
         for (Node n : nodes.values()) n.box.y = (int) Math.round(n.y);
+        separateLanes(plan, brackets, colW[0]);
         // ---- subject (System): tutti gli use case, lo spazio delle note e delle parentesi ----
         List<Box> all = new ArrayList<>(ownContent);
         for (UcBox u : plan.useCases) all.add(u);
@@ -1143,6 +1246,11 @@ public final class DiagramPlanner {
         return false;
     }
 
+    private static boolean usedBy(Node aux, List<Node> kids) {
+        for (Node k : kids) if (k.succ.contains(aux) || k.auxPreds.contains(aux)) return true;
+        return false;
+    }
+
     /** Colloca il sotto-albero di {@code n}: foglie una sotto l'altra, il padre centrato sui figli (o sulla fascia dei suoi ausiliari). */
     private static void placeSubtree(Node n, Cursor cur) {
         n.placed = true;
@@ -1185,6 +1293,9 @@ public final class DiagramPlanner {
             }
         }
         for (int i = 0; i < upper; i++) placeSubtree(ownKids.get(i), cur);
+        // P-10.1.18 - l'ausiliario che serve anche a un figlio sta dalla parte di quel figlio, cosi' la sua linea non attraversa le altre
+        final List<Node> above = ownKids.subList(0, upper), below = ownKids.subList(upper, ownKids.size());
+        auxKids.sort(Comparator.comparingInt(x -> (usedBy(x, below) ? 1 : 0) - (usedBy(x, above) ? 1 : 0)));
         double bandTop = Double.NaN;
         double bandBottom = Double.NaN;
         if (n.above() > 0 && !auxKids.isEmpty()) cur.y += n.above();   // la nota sta sopra la fascia degli ausiliari
@@ -1199,14 +1310,13 @@ public final class DiagramPlanner {
         if (!auxKids.isEmpty()) {
             centre = (bandTop + bandBottom) / 2.0;
         } else if (n.noteSpace > 0) {
-            Node first = ownKids.get(0);                    // allineato al primo figlio: le linee vanno solo a destra / in basso
-            centre = first.y + first.box.h / 2.0;
+            centre = centreY(ownKids.get(0));               // allineato al primo figlio: le linee vanno solo a destra / in basso
         } else {
             Node first = ownKids.get(0);
             Node last = ownKids.get(ownKids.size() - 1);
-            centre = (first.y + first.box.h / 2.0 + last.y + last.box.h / 2.0) / 2.0;
+            centre = (centreY(first) + centreY(last)) / 2.0;
         }
-        n.y = centre - n.box.h / 2.0;
+        n.y = centre - n.box.h / 2.0 - axis(n.box);
         double minTop = cur.colBottom.containsKey(n.col) ? cur.colBottom.get(n.col) + GAP_Y : Double.NEGATIVE_INFINITY;
         if (n.y - n.above() < minTop) {
             double d = minTop - (n.y - n.above());
@@ -1257,7 +1367,9 @@ public final class DiagramPlanner {
             }
             if (lower == null) return;
             double cut = lower.y - lower.above();
-            for (Node k : nodes) if (!Double.isNaN(k.y) && k.y - k.above() >= cut - 0.5) k.y += need;
+            // lo spazio della nota sopra l'ovale basso puo' arrivare piu' su di quello alto: si taglia allora all'ovale, o scenderebbero tutti e due
+            boolean both = upper.y - upper.above() >= cut - 0.5;
+            for (Node k : nodes) if (!Double.isNaN(k.y) && (both ? k.y >= lower.y - 0.5 : k.y - k.above() >= cut - 0.5)) k.y += need;
         }
     }
 
@@ -1641,15 +1753,50 @@ public final class DiagramPlanner {
      * Constraint, quindi fra graffe, in linguaggio naturale [OMG 7.6.4, p. 36].
      */
     public static String noteText(Link link) {
+        if (link.condition == null) return link.conflict == null ? "" : link.conflict;
         String text = "condition: {" + link.condition + "}";
         if (link.extensionPoint != null && !link.extensionPoint.isBlank()) text += "\nextension point: " + link.extensionPoint;
-        return text;
+        return link.conflict == null ? text : text + "\n" + link.conflict;
     }
+
+    private static volatile boolean showConflictNotes = true;
+
+    /** Impostazione "Segnala nei diagrammi le incoerenze del documento". */
+    public static void setShowConflictNotes(boolean show) { showConflictNotes = show; }
+
+    /**
+     * P-9.1.7 - Il documento dichiara lo stesso use case parte di un altro (incluso, eseguito dentro di lui) ed estensione di un terzo: le due
+     * relazioni si disegnano come sono scritte e una nota sulla freccia «extend» lo dice a chi legge. Un Comment non cambia il modello
+     * [OMG 7.2.4, p. 22]; che sia un'incoerenza e' una scelta di progetto (SPECIFICA U6).
+     */
+    private static String conflictText(Structure s, Rel extend) {
+        List<String> includers = showConflictNotes ? conflictingIncluders(s, extend) : Collections.emptyList();
+        return includers.isEmpty() ? null : com.cosmic.vpplugin.i18n.Msg.get("diagram.conflict", s.useCases.get(extend.downstream).name, String.join(", ", includers));
+    }
+
+    /** I nomi degli use case che includono il frammento che qui estende; vuoto se non e' un frammento. */
+    static List<String> conflictingIncluders(Structure s, Rel extend) {
+        List<String> out = new ArrayList<>();
+        UseCase ext = s.useCases.get(extend.downstream);
+        if (extend.kind != LinkKind.EXTEND || ext == null || !ext.fragment) return out;
+        for (Rel r : s.relations) if (r.kind == LinkKind.INCLUDE && r.downstream.equals(ext.id) && s.useCases.containsKey(r.upstream)) out.add(s.useCases.get(r.upstream).name);
+        return out;
+    }
+
+    /** Oltre questa lunghezza una riga della nota va a capo (caratteri): la condizione piu' lunga di Albergate ne ha 62. */
+    static final int NOTE_LINE = 66;
 
     static int noteWidth(String text) {
         int longest = 0;
-        for (String line : text.split("\n")) longest = Math.max(longest, line.length());
+        for (String line : text.split("\n")) for (String row : wrap(line, NOTE_LINE)) longest = Math.max(longest, row.length());
         return round10(Math.max(120, longest * 6 + 24));
+    }
+
+    /** VP manda a capo da solo il testo nella larghezza della nota, 16 px per riga. */
+    static int noteHeight(String text) {
+        int rows = 0;
+        for (String line : text.split("\n")) rows += wrap(line, NOTE_LINE).size();
+        return Math.max(NOTE_H, round10(14 + 16 * rows));
     }
 
     /**
@@ -1673,13 +1820,13 @@ public final class DiagramPlanner {
     private static void addNotes(Plan plan) {
         addBracketNotes(plan);
         for (Link l : plan.links) {
-            if (l.kind != LinkKind.EXTEND || l.condition == null || isBracket(plan, l)) continue;
+            if (l.kind != LinkKind.EXTEND || !l.hasNote() || isBracket(plan, l)) continue;
             UcBox ext = plan.useCase(l.from.substring(3));
             if (ext == null || ext.auxiliary) continue;
             NoteBox nb = new NoteBox(noteText(l), l);
             nb.w = noteWidth(nb.text);
-            nb.h = NOTE_H;
-            nb.y = ext.noteBelow ? ext.bottom() + NOTE_GAP : ext.y - NOTE_GAP - NOTE_H;
+            nb.h = noteHeight(nb.text);
+            nb.y = ext.noteBelow ? ext.bottom() + NOTE_GAP : ext.y - NOTE_GAP - nb.h;
             int[][] cands = noteCandidates(ext, nb.w);
             Box holder = plan.system;
             plan.notes.add(nb);
@@ -1687,7 +1834,7 @@ public final class DiagramPlanner {
             // al PUNTO MEDIO del connettore, dove VP aggancia l'ancora (run v8.0): li' l'ancora e' corta
             int reservedY = nb.y;
             List<int[]> pos = new ArrayList<>();
-            int[] ys = {reservedY, ext.noteBelow ? ext.y - NOTE_GAP - NOTE_H : ext.bottom() + NOTE_GAP};
+            int[] ys = {reservedY, ext.noteBelow ? ext.y - NOTE_GAP - nb.h : ext.bottom() + NOTE_GAP};
             for (int yi = 0; yi < ys.length; yi++) {
                 for (int[] c : cands) pos.add(new int[]{c[0], ys[yi], yi == 0 ? 0 : 1});
                 pos.add(new int[]{ext.x - nb.w - 10, ys[yi], 1});
@@ -1729,12 +1876,51 @@ public final class DiagramPlanner {
      * Si applica solo se il controllo di qualita' ({@link #check}) non peggiora; altrimenti il piano resta com'era. Regola generale: nessun
      * vuoto oltre il margine del package, mai a costo di un difetto.
      */
-    /** v8.1 (P-7.5.3) - Rettangolo dell'etichetta {@code <<include>>}/{@code <<extend>>} di un collegamento (a meta' del connettore), o null. */
+    /** Rettangolo dell'etichetta {@code <<include>>}/{@code <<extend>>} di un collegamento, dove la scrive VP ({@link #LABEL_DX}), o null. */
     static int[] labelRect(Plan plan, Link l) {
         if (l.kind != LinkKind.INCLUDE && l.kind != LinkKind.EXTEND) return null;
         double[] m = anchorPoint(plan, l);
         if (m == null) return null;
-        return new int[]{(int) Math.round(m[0] - LABEL_W / 2.0), (int) Math.round(m[1] - LABEL_H / 2.0), LABEL_W, LABEL_H};
+        return new int[]{(int) Math.round(m[0]) + LABEL_DX - LABEL_TEXT_W / 2, (int) Math.round(m[1]) + LABEL_DY - LABEL_H / 2, LABEL_TEXT_W, LABEL_H};
+    }
+
+    /**
+     * P-10.1.18 - I collegamenti la cui linea passa sull'etichetta di {@code l}: a chi legge l'etichetta sembra la loro. Una linea che li'
+     * corre insieme a quella di {@code l} (tronco comune, stesso arrivo) non conta.
+     */
+    static List<Link> linesOnLabel(Plan plan, Link l) {
+        List<Link> out = new ArrayList<>();
+        int[] r = labelRect(plan, l);
+        if (r == null) return out;
+        List<double[]> own = path(plan, l);
+        for (Link o : plan.links) {
+            boolean sameTrunk = isBracket(plan, l) && isBracket(plan, o) && o.kind == l.kind && hubOf(o).equals(hubOf(l)) && conditionKey(o).equals(conditionKey(l));
+            List<double[]> pts = o == l || sameTrunk ? null : path(plan, o);
+            if (pts == null) continue;
+            boolean hit = false;
+            for (int i = 0; i + 1 < pts.size() && !hit; i++) {
+                double[] p = pts.get(i), q = pts.get(i + 1);
+                int steps = (int) Math.max(1, Math.hypot(q[0] - p[0], q[1] - p[1]) / 2);
+                for (int k = 0; k <= steps && !hit; k++) {
+                    double x = p[0] + (q[0] - p[0]) * k / steps, y = p[1] + (q[1] - p[1]) * k / steps;
+                    hit = x > r[0] && x < r[0] + r[2] && y > r[1] && y < r[1] + r[3] && distance(own, x, y) > 3;
+                }
+            }
+            if (hit) out.add(o);
+        }
+        return out;
+    }
+
+    /** Distanza di un punto da una spezzata. */
+    static double distance(List<double[]> pts, double x, double y) {
+        double best = Double.MAX_VALUE;
+        for (int i = 0; i + 1 < pts.size(); i++) {
+            double[] p = pts.get(i), q = pts.get(i + 1);
+            double dx = q[0] - p[0], dy = q[1] - p[1], len = dx * dx + dy * dy;
+            double t = len == 0 ? 0 : Math.max(0, Math.min(1, ((x - p[0]) * dx + (y - p[1]) * dy) / len));
+            best = Math.min(best, Math.hypot(x - p[0] - t * dx, y - p[1] - t * dy));
+        }
+        return best;
     }
 
     /** v8.1 - true se la nota copre l'etichetta di un connettore. */
@@ -1841,6 +2027,8 @@ public final class DiagramPlanner {
     static final int BRACKET_GAP = 40;
     /** Distanza fra due parentesi annidate (px). */
     static final int BRACKET_STEP = 28;
+    /** Dal tronco di una parentesi alla sua nota: ci sta l'etichetta, che VP scrive da 12 px prima a 52 px dopo il tronco. */
+    static final int NOTE_FROM_TRUNK = 52;
 
     /**
      * v8.4 - Un use case di un altro package usato da piu' nodi della colonna 0 sta all'altezza media di chi lo usa, non nella fascia del
@@ -1894,7 +2082,8 @@ public final class DiagramPlanner {
         for (Node m : n.succ) if (pinned.contains(m) && !seen.contains(m)) kids.add(m);
         Map<Node, Integer> size = new HashMap<>();
         for (Node k : kids) size.put(k, pinnedSubtreeSize(k, pinned, new HashSet<Node>(seen)));
-        kids.sort(Comparator.comparingInt(size::get));
+        // P-9.1.18 - a pari dimensione le estensioni con la stessa condizione stanno vicine, dopo quelle senza: ogni condizione ha il suo tronco
+        kids.sort(Comparator.<Node>comparingInt(size::get).thenComparing(k -> k.condition));
         for (Node m : kids) visitPinned(m, pinned, seen, out);
     }
 
@@ -1907,10 +2096,12 @@ public final class DiagramPlanner {
 
     /**
      * Le relazioni fra due nodi della colonna 0 si disegnano come parentesi a destra della colonna (bordo destro dell'uno, canale verticale,
-     * bordo destro dell'altro): un segmento dritto fra due ovali della stessa colonna passerebbe sopra quelli in mezzo. Livello = distanza
+     * bordo destro dell'altro): un segmento dritto fra due ovali della stessa colonna passerebbe sopra quelli in mezzo. Il valore e' la distanza
      * del canale dalla colonna: le parentesi piu' corte stanno piu' vicine, quelle che le racchiudono (o condividono un estremo) piu' lontane.
+     *
+     * @param wide le parentesi la cui etichetta sarebbe tagliata dal canale successivo
      */
-    private static Map<Link, Integer> bracketLevels(Plan plan, Set<Node> pinned, Map<String, Node> nodes) {
+    private static Map<Link, Integer> bracketChannels(Plan plan, Set<Node> pinned, Map<String, Node> nodes, Set<Link> wide) {
         Map<Link, Integer> out = new LinkedHashMap<>();
         if (pinned.isEmpty()) return out;
         List<Link> list = new ArrayList<>();
@@ -1920,41 +2111,57 @@ public final class DiagramPlanner {
             Node b = nodes.get(l.to);
             if (a != null && b != null && a != b && pinned.contains(a) && pinned.contains(b)) list.add(l);
         }
-        // le parentesi verso lo stesso use case (le estensioni di un base, gli inclusi di un includente) condividono UN canale: un tronco
-        // con una derivazione per ciascuna, e la nota di ognuna a destra del tronco, all'altezza del suo punto medio
-        Map<Node, List<Link>> groups = new LinkedHashMap<>();
-        for (Link l : list) {
-            Node hub = l.kind == LinkKind.INCLUDE ? nodes.get(l.from) : nodes.get(l.to);
-            groups.computeIfAbsent(hub, k -> new ArrayList<>()).add(l);
-        }
-        List<double[]> spans = new ArrayList<>();
-        List<Node> hubs = new ArrayList<>(groups.keySet());
-        for (Node hub : hubs) {
-            double lo = centreY(hub), hi = centreY(hub);
-            for (Link l : groups.get(hub)) {
-                lo = Math.min(lo, Math.min(centreY(nodes.get(l.from)), centreY(nodes.get(l.to))));
-                hi = Math.max(hi, Math.max(centreY(nodes.get(l.from)), centreY(nodes.get(l.to))));
+        // le parentesi verso lo stesso use case (gli inclusi di un includente, le estensioni di un base con la stessa condizione) condividono UN
+        // canale: un tronco con una derivazione per ciascuna. Condizioni diverse, tronchi diversi: la nota sul tronco vale per tutte le
+        // estensioni che ci passano (P-9.1.18)
+        Map<String, List<Link>> groups = new LinkedHashMap<>();
+        for (Link l : list) groups.computeIfAbsent(hubOf(l) + "|" + l.kind + "|" + conditionKey(l), k -> new ArrayList<>()).add(l);
+        List<List<Link>> all = new ArrayList<>(groups.values());
+        Map<List<Link>, double[]> spans = new java.util.IdentityHashMap<>();
+        for (List<Link> g : all) {
+            double lo = Double.MAX_VALUE, hi = -Double.MAX_VALUE;
+            for (Link l : g) {
+                for (Node n : new Node[]{nodes.get(l.from), nodes.get(l.to)}) {
+                    lo = Math.min(lo, centreY(n));
+                    hi = Math.max(hi, centreY(n));
+                }
             }
-            spans.add(new double[]{lo, hi});
+            spans.put(g, new double[]{lo, hi});
         }
-        Integer[] idx = new Integer[hubs.size()];
-        for (int i = 0; i < idx.length; i++) idx[i] = i;
-        Arrays.sort(idx, Comparator.comparingDouble(i -> spans.get(i)[1] - spans.get(i)[0]));
-        Map<Integer, Integer> levelOf = new HashMap<>();
-        for (int i : idx) {
-            int level = 0;
-            for (Map.Entry<Integer, Integer> e : levelOf.entrySet()) {
-                double[] a = spans.get(i), b = spans.get(e.getKey());
-                if (a[0] <= b[1] && b[0] <= a[1]) level = Math.max(level, e.getValue() + 1);
+        all.sort(Comparator.comparingDouble(g -> spans.get(g)[1] - spans.get(g)[0]));
+        for (int i = 0; i < all.size(); i++) {
+            int offset = BRACKET_GAP;
+            double[] a = spans.get(all.get(i));
+            for (int j = 0; j < i; j++) {
+                double[] b = spans.get(all.get(j));
+                if (a[0] <= b[1] && b[0] <= a[1]) offset = Math.max(offset, out.get(all.get(j).get(0)) + channelWidth(all.get(j), wide));
             }
-            levelOf.put(i, level);
-            for (Link l : groups.get(hubs.get(i))) out.put(l, level);
+            for (Link l : all.get(i)) out.put(l, offset);
         }
         return out;
     }
 
+    /** Lo use case comune di un gruppo di parentesi: il base di un'estensione, chi include. */
+    private static String hubOf(Link l) { return l.kind == LinkKind.INCLUDE ? l.from : l.to; }
+
+    /** Quanto spazio serve a destra di un tronco prima del prossimo: le note delle condizioni, oppure l'etichetta se il prossimo la taglierebbe. */
+    private static int channelWidth(List<Link> group, Set<Link> wide) {
+        int w = BRACKET_STEP;
+        for (Link l : group) {
+            if (l.hasNote()) w = Math.max(w, NOTE_FROM_TRUNK + noteWidth(noteText(l)) + 20);
+            else if (wide.contains(l)) w = Math.max(w, NOTE_FROM_TRUNK + 14);
+        }
+        return w;
+    }
+
+    /** La condizione di un'estensione ridotta all'essenziale, per confrontarla con le altre: "Order status" e "The order status" sono la stessa. */
+    static String conditionKey(Link l) {
+        return l.condition == null ? "" : l.condition.toLowerCase(java.util.Locale.ROOT).replaceAll("\\b(the|a|an)\\b|[^\\p{L}\\p{N}]+", " ").trim().replaceAll("\\s+", " ");
+    }
+
+    /** L'altezza a cui il nodo si collega verso destra. */
     private static double centreY(Node n) {
-        return n.y + n.box.h / 2.0;
+        return n.y + n.box.h / 2.0 + axis(n.box);
     }
 
     /**
@@ -1966,9 +2173,7 @@ public final class DiagramPlanner {
      */
     private static int labelClearX(Plan plan, Map<String, Node> nodes, Map<Link, Integer> brackets, int column0Width, int col) {
         if (brackets.isEmpty()) return 0;
-        int maxLevel = 0;
-        for (int lv : brackets.values()) maxLevel = Math.max(maxLevel, lv);
-        int trunk = column0Width + BRACKET_GAP + maxLevel * BRACKET_STEP;
+        int trunk = column0Width + Collections.max(brackets.values());
         int out = 0;
         for (Link l : plan.links) {
             if (l.kind == LinkKind.ASSOCIATION || brackets.containsKey(l)) continue;
@@ -1990,15 +2195,13 @@ public final class DiagramPlanner {
     /** Spazio orizzontale fra la colonna 0 e la colonna 1: canali delle parentesi, etichette e note di condizione accanto. */
     private static int bracketRoom(Plan plan, Map<Link, Integer> brackets) {
         if (brackets.isEmpty()) return 0;
-        int maxLevel = 0;
-        int note = LABEL_W / 2 + 20;
+        int channels = Collections.max(brackets.values());
+        int room = channels + NOTE_FROM_TRUNK + 8;
         for (Map.Entry<Link, Integer> e : brackets.entrySet()) {
-            maxLevel = Math.max(maxLevel, e.getValue());
-            if (e.getKey().condition != null) note = Math.max(note, noteWidth(noteText(e.getKey())) + 40);
+            if (e.getKey().hasNote()) room = Math.max(room, e.getValue() + NOTE_FROM_TRUNK + noteWidth(noteText(e.getKey())) + 20);
         }
-        int channels = BRACKET_GAP + maxLevel * BRACKET_STEP;
         // un collegamento orizzontale dalla colonna 0 alla colonna 1 ha l'etichetta a meta': deve cadere oltre le etichette del tronco
-        return Math.max(channels + note, 2 * (channels + LABEL_W / 2 + 10));
+        return Math.max(room, 2 * (channels + LABEL_W / 2 + 10));
     }
 
     /**
@@ -2011,15 +2214,16 @@ public final class DiagramPlanner {
         for (Link l : plan.links) if (!brackets.containsKey(l) && l.kind != LinkKind.ASSOCIATION) hubs.add(l.from);
         for (Map.Entry<Link, Integer> e : brackets.entrySet()) {
             Link l = e.getKey();
-            String hubRef = l.kind == LinkKind.INCLUDE ? l.from : l.to;
+            String hubRef = hubOf(l);
             String otherRef = hubRef.equals(l.from) ? l.to : l.from;
             Box hub = plan.boxOf(hubRef);
             Box other = plan.boxOf(otherRef);
             int dHub = (int) Math.min(hub.h / 6.0, 14);
             int dOther = hubs.contains(otherRef) ? -(int) Math.min(other.h / 6.0, 14) : 0;
-            int xc = column0Width + BRACKET_GAP + e.getValue() * BRACKET_STEP;
-            int[] atOther = {xc, (int) Math.round(other.cy()) + dOther};
-            int[] atHub = {xc, (int) Math.round(hub.cy()) + dHub};
+            if (other instanceof UcBox && ((UcBox) other).stub != null) dOther = ((UcBox) other).stub;
+            int xc = column0Width + e.getValue();
+            int[] atOther = {xc, (int) Math.round(other.cy() + axis(other)) + dOther};
+            int[] atHub = {xc, (int) Math.round(hub.cy() + axis(hub)) + dHub};
             l.waypoints.clear();
             if (hubRef.equals(l.to)) {
                 l.waypoints.add(atOther);
@@ -2077,6 +2281,74 @@ public final class DiagramPlanner {
         }
     }
 
+    /** Distanza minima fra due collegamenti diversi che toccano lo stesso ovale (px): piu' vicini, non si capisce quale arriva e quale parte. */
+    static final int ENDS_APART = 10;
+
+    /**
+     * P-10.1.18 - Un ovale con una parentesi e un collegamento dritto. Una parentesi corta ha l'etichetta sul suo primo tratto, e VP la scrive
+     * 20 px piu' sotto: addosso al collegamento dritto (Customers management, Insert a new customer: "Extend" sulla linea dell'include). E un
+     * collegamento dritto in pendenza puo' toccare l'ovale accanto alla parentesi (Hotel stay, Calculate total bill). Si cercano le altezze
+     * di partenza, le piu' vicine alle solite, che liberano le etichette e separano gli estremi.
+     */
+    private static void separateLanes(Plan plan, Map<Link, Integer> brackets, int column0Width) {
+        for (UcBox oval : plan.useCases) {
+            String ref = "uc:" + oval.ucId;
+            List<Link> straight = new ArrayList<>();
+            boolean bracket = false;
+            for (Link l : plan.links) {
+                if (l.kind == LinkKind.ASSOCIATION || !l.from.equals(ref) && !l.to.equals(ref)) continue;
+                if (brackets.containsKey(l)) bracket = true;
+                else straight.add(l);
+            }
+            if (!bracket || straight.isEmpty()) continue;
+            double fit = Math.min(1, oval.h / 80.0), best = laneCost(plan, oval);
+            int[] pick = null;
+            for (int stub = -14; stub >= -30 && best > 0; stub -= 4) {
+                for (int lane = -16; lane <= 16; lane += 4) {
+                    setLanes(plan, brackets, column0Width, oval, straight, (int) Math.round(stub * fit), (int) Math.round(lane * fit));
+                    double cost = laneCost(plan, oval) + (Math.abs(lane) - stub) / 100.0;
+                    if (cost < best) {
+                        best = cost;
+                        pick = new int[]{(int) Math.round(stub * fit), (int) Math.round(lane * fit)};
+                    }
+                }
+            }
+            setLanes(plan, brackets, column0Width, oval, straight, pick == null ? null : pick[0], pick == null ? 0 : pick[1]);
+        }
+    }
+
+    private static void setLanes(Plan plan, Map<Link, Integer> brackets, int column0Width, UcBox oval, List<Link> straight, Integer stub, int lane) {
+        oval.stub = stub;
+        for (Link o : straight) o.lane = lane;
+        setBracketWaypoints(plan, brackets, column0Width);
+    }
+
+    private static double laneCost(Plan plan, UcBox oval) {
+        double cost = 100 * labelsOnLines(plan);
+        List<Link> mine = new ArrayList<>();
+        for (Link l : plan.links) if (l.kind != LinkKind.ASSOCIATION && (l.from.equals("uc:" + oval.ucId) || l.to.equals("uc:" + oval.ucId))) mine.add(l);
+        for (int i = 0; i < mine.size(); i++) {
+            for (int j = i + 1; j < mine.size(); j++) {
+                Link a = mine.get(i), b = mine.get(j);
+                if (isBracket(plan, a) && isBracket(plan, b) && hubOf(a).equals(hubOf(b))) continue;         // arrivano insieme
+                double[] p = endOn(plan, a, oval), q = endOn(plan, b, oval);
+                cost += Math.max(0, ENDS_APART - Math.hypot(p[0] - q[0], p[1] - q[1]));
+            }
+        }
+        return cost;
+    }
+
+    private static double[] endOn(Plan plan, Link l, UcBox oval) {
+        List<double[]> pts = path(plan, l);
+        return pts.get(l.from.equals("uc:" + oval.ucId) ? 0 : pts.size() - 1);
+    }
+
+    private static int labelsOnLines(Plan plan) {
+        int n = 0;
+        for (Link l : plan.links) n += linesOnLabel(plan, l).size();
+        return n;
+    }
+
     /** v8.4 - Un collegamento fra due use case disegnato come parentesi (ha punti intermedi e non e' un'associazione). */
     static boolean isBracket(Plan plan, Link l) {
         return l.kind != LinkKind.ASSOCIATION && !l.waypoints.isEmpty();
@@ -2089,25 +2361,18 @@ public final class DiagramPlanner {
      */
     private static void addBracketNotes(Plan plan) {
         List<Link> list = new ArrayList<>();
-        for (Link l : plan.links) if (l.kind == LinkKind.EXTEND && l.condition != null && isBracket(plan, l)) list.add(l);
+        for (Link l : plan.links) if (l.kind == LinkKind.EXTEND && l.hasNote() && isBracket(plan, l)) list.add(l);
         list.sort(Comparator.comparingDouble(l -> anchorPoint(plan, l)[1]));
         List<NoteBox> placed = new ArrayList<>();
         for (Link l : list) {
             double[] m = anchorPoint(plan, l);
             NoteBox nb = new NoteBox(noteText(l), l);
             nb.w = noteWidth(nb.text);
-            nb.h = NOTE_H;
-            int maxChannel = Integer.MIN_VALUE;
-            for (Link o : plan.links) {
-                if (!isBracket(plan, o)) continue;
-                double top = Math.min(o.waypoints.get(0)[1], o.waypoints.get(o.waypoints.size() - 1)[1]);
-                double bottom = Math.max(o.waypoints.get(0)[1], o.waypoints.get(o.waypoints.size() - 1)[1]);
-                if (m[1] + NOTE_H >= top && m[1] - NOTE_H <= bottom) maxChannel = Math.max(maxChannel, o.waypoints.get(0)[0]);
-            }
-            nb.x = Math.max((int) Math.round(m[0]), maxChannel) + LABEL_W / 2 + 12;
-            int base = (int) Math.round(m[1] - NOTE_H / 2.0);
+            nb.h = noteHeight(nb.text);
+            nb.x = Math.max((int) Math.round(m[0]), l.waypoints.get(0)[0]) + NOTE_FROM_TRUNK;
+            int base = (int) Math.round(m[1] - nb.h / 2.0);
             for (NoteBox other : placed) {
-                if (nb.x < other.right() && other.x < nb.right() && base < other.bottom() + 6 && other.y < base + NOTE_H + 6) base = other.bottom() + 6;
+                if (nb.x < other.right() && other.x < nb.right() && base < other.bottom() + 6 && other.y < base + nb.h + 6) base = other.bottom() + 6;
             }
             // prima altezza (dal punto medio, poi sotto e sopra a passi di mezza nota) che nessun'altra linea attraversa e che non copre altre
             // note o forme; altrimenti la prima
@@ -2226,29 +2491,46 @@ public final class DiagramPlanner {
         List<double[]> pts = new ArrayList<>();
         if (l.kind == LinkKind.ASSOCIATION) {                    // v9.0 (P-9.0.14): estremo sull'arco alto dell'ovale con compartimento
             if (l.waypoints.isEmpty()) {
-                double[] end = attachPoint(b, new double[]{a.cx(), a.cy()});
-                pts.add(border(a, end[0] - a.cx(), end[1] - a.cy()));
-                pts.add(end);
+                pts.add(hand(a));
+                pts.add(attachPoint(b, hand(a)));
                 return pts;
             }
-            int[] first = l.waypoints.get(0);
             int[] last = l.waypoints.get(l.waypoints.size() - 1);
-            pts.add(border(a, first[0] - a.cx(), first[1] - a.cy()));
+            pts.add(hand(a));
             for (int[] w : l.waypoints) pts.add(new double[]{w[0], w[1]});
             pts.add(attachPoint(b, new double[]{last[0], last[1]}));
             return pts;
         }
         if (l.waypoints.isEmpty()) {
-            pts.add(border(a, b.cx() - a.cx(), b.cy() - a.cy()));
-            pts.add(border(b, a.cx() - b.cx(), a.cy() - b.cy()));
+            double[] p = {a.cx(), a.cy() + axis(a) + l.lane}, q = {b.cx(), b.cy() + axis(b) + l.lane};
+            pts.add(exit(a, p, q));
+            pts.add(exit(b, q, p));
             return pts;
         }
         int[] first = l.waypoints.get(0);
         int[] last = l.waypoints.get(l.waypoints.size() - 1);
-        pts.add(border(a, first[0] - a.cx(), first[1] - a.cy()));
+        pts.add(exit(a, new double[]{a.cx(), first[1]}, new double[]{first[0], first[1]}));          // i tratti di una parentesi sono orizzontali
         for (int[] w : l.waypoints) pts.add(new double[]{w[0], w[1]});
-        pts.add(border(b, last[0] - b.cx(), last[1] - b.cy()));
+        pts.add(exit(b, new double[]{b.cx(), last[1]}, new double[]{last[0], last[1]}));
         return pts;
+    }
+
+    /**
+     * La mano destra dell'omino di VP (bordo destro, al 40% dell'altezza): da qui partono tutte le associazioni. Dal bordo verso il centro
+     * dell'ovale, quelle ripide verso il basso passavano sul nome dell'attore (Menu management, run v10.1.6).
+     */
+    static double[] hand(Box actor) { return new double[]{actor.right(), actor.y + 0.4 * actor.h}; }
+
+    /** Dove la semiretta che parte da {@code p}, dentro la forma, verso {@code q} ne attraversa il bordo. */
+    static double[] exit(Box b, double[] p, double[] q) {
+        double dx = q[0] - p[0], dy = q[1] - p[1];
+        if (!(b instanceof UcBox)) return border(b, dx, dy);
+        double a = b.w / 2.0, c = b.h / 2.0;
+        double ox = (p[0] - b.cx()) / a, oy = (p[1] - b.cy()) / c, ux = dx / a, uy = dy / c;
+        double A = ux * ux + uy * uy, B = ox * ux + oy * uy, C = ox * ox + oy * oy - 1;
+        if (A == 0 || C >= 0) return border(b, dx, dy);
+        double t = (-B + Math.sqrt(B * B - A * C)) / A;
+        return new double[]{p[0] + dx * t, p[1] + dy * t};
     }
 
     /**
@@ -2343,17 +2625,17 @@ public final class DiagramPlanner {
      * bastava piu' e gli attori finivano lontanissimi dal System senza che le linee smettessero di attraversare gli ovali (run v8.3).</p>
      */
     static void routeAssociations(Plan plan) {
-        List<int[]> usedBends = new ArrayList<>();
+        List<Link> blocked = new ArrayList<>(), drawn = new ArrayList<>();
         for (Link l : plan.links) {
             if (l.kind != LinkKind.ASSOCIATION) continue;
             l.waypoints.clear();
             List<double[]> straight = path(plan, l);
-            if (straight == null || !routeBlocked(plan, l, straight.get(0), straight.get(1))) continue;
-            List<int[]> route = findRoute(plan, l, usedBends);
-            if (route != null) {
-                l.waypoints.addAll(route);
-                usedBends.addAll(route);
-            }
+            if (straight != null) (routeBlocked(plan, l, straight.get(0), straight.get(1)) ? blocked : drawn).add(l);
+        }
+        for (Link l : blocked) {
+            List<int[]> route = findRoute(plan, l, drawn);
+            if (route != null) l.waypoints.addAll(route);
+            drawn.add(l);
         }
     }
 
@@ -2362,13 +2644,17 @@ public final class DiagramPlanner {
      * dell'Hotel Manager e del Waiter piegavano nello stesso punto e da li' non si capiva piu' quale attore andasse a quale use case.
      */
     static final int SHARED_BEND = 10;
-    /** v9.1 (P-9.1.5) - Costo, in px di lunghezza, di una piega gia' usata da un'altra associazione: si preferisce una piega propria. */
-    static final double SHARED_BEND_COST = 60;
+    /** v9.1 (P-9.1.5) - Costo, in px di lunghezza, di una piega gia' usata da un'altra associazione: meno di un giro intorno a un ovale (P-10.0.5). */
+    static final double SHARED_BEND_COST = 250;
     /** v9.1 (P-9.1.5) - Passo con cui un angolo candidato si allontana dall'ostacolo, per offrire pieghe distinte a linee diverse (px). */
     static final int BEND_STEP = 16;
 
-    private static boolean nearUsedBend(double[] c, List<int[]> used) {
-        for (int[] u : used) if (Math.abs(u[0] - c[0]) < SHARED_BEND && Math.abs(u[1] - c[1]) < SHARED_BEND) return true;
+    /** Una piega che cade sulla linea di un'altra associazione, o su una sua piega: da li' non si capisce piu' quale linea prosegue. */
+    private static boolean bendOnLine(Plan plan, double[] bend, List<Link> others) {
+        for (Link o : others) {
+            List<double[]> pts = path(plan, o);
+            if (pts != null && distance(pts, bend[0], bend[1]) < SHARED_BEND) return true;
+        }
         return false;
     }
 
@@ -2495,12 +2781,12 @@ public final class DiagramPlanner {
      * {@link #ROUTE_CORNER}) di ovali e ostacoli rettangolari, con i punti dentro il System. I segmenti si controllano per intero, dagli
      * estremi ai bordi delle forme: il primo e l'ultimo sono tagliati dal bordo della forma come in {@link #path}.
      */
-    private static List<int[]> findRoute(Plan plan, Link l, List<int[]> usedBends) {
+    private static List<int[]> findRoute(Plan plan, Link l, List<Link> drawn) {
         Box from = plan.boxOf(l.from);
         Box to = plan.boxOf(l.to);
         List<double[]> nodes = new ArrayList<>();
         nodes.add(new double[]{from.cx(), from.cy()});
-        nodes.add(attachPoint(to, new double[]{from.cx(), from.cy()}));   // v9.0 (P-9.0.14)
+        nodes.add(attachPoint(to, hand(from)));   // v9.0 (P-9.0.14)
         List<Box> corners = new ArrayList<>();
         for (UcBox u : plan.useCases) if (u != to) corners.add(u);
         corners.addAll(routeRectObstacles(plan, from, to));
@@ -2509,12 +2795,14 @@ public final class DiagramPlanner {
             int g = ROUTE_CORNER + (b instanceof UcBox ? ROUTE_CLEARANCE : RECT_CLEARANCE);
             double[][] base = {{b.x - g, b.y - g}, {b.right() + g, b.y - g}, {b.x - g, b.bottom() + g}, {b.right() + g, b.bottom() + g},
                     {b.cx(), b.y - g}, {b.cx(), b.bottom() + g}};
-            // v9.1 (P-9.1.5) - ogni angolo anche allontanato dall'ostacolo di uno e due passi: linee diverse possono piegare in punti diversi
+            // v9.1 (P-9.1.5) - ogni angolo anche allontanato dall'ostacolo di uno e due passi: linee diverse possono piegare in punti diversi.
+            // Accanto al bordo del subject in diagonale non c'e' posto: li' la piega si sposta in verticale o verso l'ostacolo (P-10.0.5)
             List<double[]> cands = new ArrayList<>();
             for (double[] c : base) {
                 double sx = Math.signum(c[0] - b.cx());
                 double sy = Math.signum(c[1] - b.cy());
                 for (int k = 0; k <= 2; k++) cands.add(new double[]{c[0] + sx * k * BEND_STEP, c[1] + sy * k * BEND_STEP});
+                for (int dy : new int[]{-24, -12, 0, 12, 24}) for (int dx : new int[]{0, 24}) cands.add(new double[]{c[0] - sx * dx, c[1] + dy});
             }
             for (double[] c : cands) {
                 if (c[0] <= sys.x + 4 || c[0] >= sys.right() - 4 || c[1] <= sys.y + SYS_HEADER || c[1] >= sys.bottom() - 4) continue;
@@ -2523,6 +2811,8 @@ public final class DiagramPlanner {
             }
         }
         int n = nodes.size();
+        boolean[] onLine = new boolean[n];
+        for (int i = 2; i < n; i++) onLine[i] = bendOnLine(plan, nodes.get(i), drawn);
         double[] dist = new double[n];
         int[] prev = new int[n];
         boolean[] done = new boolean[n];
@@ -2538,12 +2828,14 @@ public final class DiagramPlanner {
             for (int v = 1; v < n; v++) {
                 if (done[v] || v == u) continue;
                 double w = Math.hypot(nodes.get(v)[0] - nodes.get(u)[0], nodes.get(v)[1] - nodes.get(u)[1]) + (v == 1 ? 0 : ROUTE_BEND_COST)
-                        + (v != 1 && nearUsedBend(nodes.get(v), usedBends) ? SHARED_BEND_COST : 0);
+                        + (onLine[v] ? SHARED_BEND_COST : 0);
                 if (dist[u] + w >= dist[v]) continue;
-                double[] p = u == 0 ? border(from, nodes.get(v)[0] - from.cx(), nodes.get(v)[1] - from.cy()) : nodes.get(u);
+                double[] p = u == 0 ? hand(from) : nodes.get(u);
                 double[] q = v == 1 ? attachPoint(to, nodes.get(u)) : nodes.get(v);
                 if (u == 0 && v == 1) continue;                         // il segmento dritto e' gia' bloccato
                 if (routeBlocked(plan, l, p, q)) continue;
+                for (Link o : drawn) for (int[] bend : o.waypoints) if (distance(Arrays.asList(p, q), bend[0], bend[1]) < SHARED_BEND) w += SHARED_BEND_COST;
+                if (dist[u] + w >= dist[v]) continue;
                 dist[v] = dist[u] + w;
                 prev[v] = u;
             }
@@ -2647,15 +2939,17 @@ public final class DiagramPlanner {
          * separa il compartimento "extension points": su VP sembrano attraversare l'ovale.
          */
         public int separatorTouches;
-        /** v9.1 (P-9.1.5) - Coppie di associazioni diverse che piegano nello stesso punto (entro {@link #SHARED_BEND} px). */
+        /** v9.1 (P-9.1.5) - Associazioni che piegano sulla linea di un'altra (entro {@link #SHARED_BEND} px). */
         public int sharedBends;
         /** v9.2 (P-9.1.17) - Righe di testo che escono da un ovale con il compartimento, nella disposizione di VP ({@link #textOutsideOval}). */
         public int textOutsideOval;
+        /** P-10.1.18 - Etichette {@code <<include>>}/{@code <<extend>>} attraversate dalla linea di un altro collegamento. */
+        public int labelOnLine;
         public final List<String> details = new ArrayList<>();
 
         public int total() {
             return ovalOverlaps + lineThroughOval + labelOnOval + labelOverlaps + outsideContainer + marginalOverlaps + anchorThroughShape
-                    + packageOverlaps + oversizedPackages + separatorTouches + sharedBends + textOutsideOval;
+                    + packageOverlaps + oversizedPackages + separatorTouches + sharedBends + textOutsideOval + labelOnLine;
         }
 
         @Override
@@ -2665,7 +2959,7 @@ public final class DiagramPlanner {
                     + ", sovrapposizioni marginali=" + marginalOverlaps + ", ancore su forme=" + anchorThroughShape
                     + ", package sovrapposti=" + packageOverlaps + ", package sovradimensionati=" + oversizedPackages
                     + ", associazioni sulla linea degli extension point=" + separatorTouches + ", pieghe condivise=" + sharedBends
-                    + ", testo fuori dall'ovale=" + textOutsideOval;
+                    + ", testo fuori dall'ovale=" + textOutsideOval + ", etichette sulla linea di un altro=" + labelOnLine;
         }
     }
 
@@ -2716,15 +3010,15 @@ public final class DiagramPlanner {
                 q.details.add(plan.name + ": la nota '" + nb.text.replace("\n", " / ") + "' fuori dal subject");
             }
         }
-        List<Link> routed = new ArrayList<>();
-        for (Link l : plan.links) if (l.kind == LinkKind.ASSOCIATION && !l.waypoints.isEmpty()) routed.add(l);
-        for (int i = 0; i < routed.size(); i++) {
-            for (int j = i + 1; j < routed.size(); j++) {
+        List<Link> associations = new ArrayList<>();
+        for (Link l : plan.links) if (l.kind == LinkKind.ASSOCIATION) associations.add(l);
+        for (Link l : associations) {
+            for (Link o : associations) {
                 boolean shared = false;
-                for (int[] p : routed.get(i).waypoints) if (nearUsedBend(new double[]{p[0], p[1]}, routed.get(j).waypoints)) shared = true;
+                if (o != l) for (int[] p : l.waypoints) shared |= bendOnLine(plan, new double[]{p[0], p[1]}, Collections.singletonList(o));
                 if (shared) {
                     q.sharedBends++;
-                    q.details.add(plan.name + ": " + routed.get(i) + " e " + routed.get(j) + " piegano nello stesso punto");
+                    q.details.add(plan.name + ": " + l + " piega sulla linea di " + o);
                 }
             }
         }
@@ -2784,10 +3078,11 @@ public final class DiagramPlanner {
                         q.details.add(plan.name + ": l'ancora della nota '" + nb.text.replace("\n", " / ") + "' attraversa " + hit);
                     }
                 }
-                double[] mid = midpointOf(pts);
-                int lx = (int) Math.round(mid[0] - LABEL_W / 2.0);
-                int ly = (int) Math.round(mid[1] - LABEL_H / 2.0);
-                int[] lab = {lx, ly, LABEL_W, LABEL_H};
+                int[] lab = labelRect(plan, l);
+                for (Link o : linesOnLabel(plan, l)) {
+                    q.labelOnLine++;
+                    q.details.add(plan.name + ": l'etichetta di " + l + " sta sulla linea di " + o);
+                }
                 for (UcBox u : ovals) {
                     if (rectHitsEllipse(lab, u)) {
                         q.labelOnOval++;

@@ -12,8 +12,8 @@ import com.cosmic.vpplugin.model.CosmicJsonModel.UseCase;
 import java.util.Locale;
 
 /**
- * Le istruzioni che l'Assistente riceve prima della domanda: chi e', di che cosa parla, che cosa sa fare il plugin, i dati del progetto. Le
- * funzioni del plugin sono elencate perche' altrimenti il modello ne inventa (P-10.1.80). Java puro.
+ * Che cosa l'Assistente sa prima della domanda: che plugin e', che cosa c'e' nelle schede, i dati del progetto. Niente regole di tono ne'
+ * divieti: con quelli il modello rifiutava i saluti o non rispondeva affatto (P-10.1.95). Java puro.
  */
 public final class AssistantPrompt {
 
@@ -66,7 +66,7 @@ public final class AssistantPrompt {
 
     /** gpt-oss a volte scrive in testa alla risposta, in inglese e attaccata al resto, la nota che fa a se stesso (P-10.1.86). */
     private static final java.util.regex.Pattern NOTE = java.util.regex.Pattern.compile(
-            "^(?:We|User|Need|I) (?:must|should|need|can|could|will|have|is|asks?|asking|to|says?)\\b[^\\n]{0,300}?[.!?:](?=[\\p{Lu}\\p{So}*])");
+            "^(?:(?:We|User|The user) \\w+|I (?:must|should|need|can|could|will|have)|Need|Explain|Provide|Answer|Respond|Reply|Give)\\b[^\\n]{0,300}?[.!?:](?=[\\p{Lu}\\p{So}*])");
 
     static String withoutNotes(String reply) {
         java.util.regex.Matcher m = NOTE.matcher(reply == null ? "" : reply);

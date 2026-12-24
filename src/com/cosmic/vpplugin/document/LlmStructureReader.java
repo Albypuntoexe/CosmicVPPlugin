@@ -1588,7 +1588,7 @@ public final class LlmStructureReader {
                     flag("PROVA_NON_TROVATA", label(u), "extension point verso '" + eid + " " + ename + "' senza prova nel testo: escluso.");
                     continue;
                 }
-                String pointText = clean(pm.text);
+                String pointText = clean(stepBefore(a.substring(u.segStart, pm.start)) + pm.text);
                 if (!u.declaredExtensionPoints.contains(pointText)) u.declaredExtensionPoints.add(pointText);
                 RawRef epRef = new RawRef(u, "ext-point", eid, ename, pointText, em != null ? em.text : pm.text);
                 epRef.secondAsk = Boolean.TRUE.equals(m.get("second_ask"));
@@ -2457,6 +2457,15 @@ public final class LlmStructureReader {
     private static String stripMarks(String s) {
         return s == null ? "" : s.replaceFirst("^\\s*#{1,6}\\s+", "").trim();
     }
+
+    /** P-10.1.73 - "Step No. 3 - " scritto sulla stessa riga subito prima della voce, che l'LLM a volte riporta senza; "" se non c'e'. */
+    static String stepBefore(String before) {
+        java.util.regex.Matcher m = STEP_BEFORE.matcher(before);
+        return m.find() ? m.group(1) : "";
+    }
+
+    private static final Pattern STEP_BEFORE = Pattern.compile(
+            "(?i)(?<![\\p{L}\\p{N}])(step[^\\S\\n]*(?:no\\.?|n\\.?|nr\\.?|number|#)?[^\\S\\n]*\\d+[a-z]?(?:\\.\\w+)*[^\\S\\n]*[-\u2013\u2014:.][^\\S\\n]*)\\z");
 
     private static String clean(String s) {
         return s == null ? null : s.replace('\u00A0', ' ').replaceAll("\\s+", " ").trim().replaceAll("[.:]+$", "").trim();

@@ -22,7 +22,7 @@ import java.util.function.Consumer;
 /** Il riquadro sopra il log quando un'analisi finisce: che cosa e' successo, che cosa fare, i pulsanti che ci portano. */
 final class EndCard {
 
-    enum Go { REVIEW, SUMMARY, EXPORT, RESUME, RETRY, SETTINGS, DOCUMENT, CLOSE }
+    enum Go { REVIEW, SUMMARY, EXPORT, RESUME, RESUME_READING, RETRY, SETTINGS, DOCUMENT, CLOSE }
 
     private final Consumer<Go> go;
     private final JPanel root = new JPanel(new BorderLayout(8, 4));
@@ -85,8 +85,9 @@ final class EndCard {
     }
 
     static String text(RunEnd end, int toReview) {
-        if (end.outcome == Outcome.FAILED) return end.reason;
-        if (!end.hasMeasure()) return Msg.get("health.noChange");
+        String kept = end.reading ? Msg.get("end.reading") : "";
+        if (end.outcome == Outcome.FAILED) return (end.reason + " " + kept).trim();
+        if (!end.hasMeasure()) return end.reading ? kept : Msg.get("health.noChange");
         List<String> parts = new ArrayList<>();
         if (!end.reason.isEmpty()) parts.add(Character.toUpperCase(end.reason.charAt(0)) + end.reason.substring(1) + (end.reason.endsWith(".") ? "" : "."));
         parts.add(Msg.get("end.numbers", end.processes, end.useCases));
@@ -101,7 +102,8 @@ final class EndCard {
         if (end.fix == RunEnd.Fix.SETTINGS) out.add(Go.SETTINGS);
         if (end.fix == RunEnd.Fix.DOCUMENT) out.add(Go.DOCUMENT);
         if (!end.hasMeasure()) {
-            if (canRetry && end.fix != RunEnd.Fix.DOCUMENT) out.add(Go.RETRY);
+            if (end.reading) out.add(Go.RESUME_READING);
+            else if (canRetry && end.fix != RunEnd.Fix.DOCUMENT) out.add(Go.RETRY);
             return out;
         }
         if (end.missing > 0) out.add(Go.RESUME);

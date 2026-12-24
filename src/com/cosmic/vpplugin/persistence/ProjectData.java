@@ -28,7 +28,9 @@ public final class ProjectData {
     public static final String SCOPE = "cosmic.scope";
     /** Le voci da rivedere segnate come risolte. */
     public static final String REVIEW = "cosmic.review";
-    public static final String[] ALL = {MODEL, LOG, CHAT, HISTORY, SCOPE, REVIEW};
+    /** Una lettura del documento interrotta: le risposte gia' avute. */
+    public static final String READING = "cosmic.reading";
+    public static final String[] ALL = {MODEL, LOG, CHAT, HISTORY, SCOPE, REVIEW, READING};
 
     private static final String PREFIX = "gz1:";
 

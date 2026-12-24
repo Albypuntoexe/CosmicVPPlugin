@@ -24,8 +24,10 @@ public final class RunEnd {
     /** Use case nell'ambito rimasti senza misura. */
     public final int missing;
     public final long millis;
+    /** Si era fermata durante la lettura del documento: la parte gia' letta si puo' riprendere. */
+    public final boolean reading;
 
-    private RunEnd(AnalysisState.Outcome outcome, String reason, Fix fix, int cfp, int processes, int useCases, int missing, long millis) {
+    private RunEnd(AnalysisState.Outcome outcome, String reason, Fix fix, int cfp, int processes, int useCases, int missing, long millis, boolean reading) {
         this.outcome = outcome;
         this.reason = reason == null ? "" : reason;
         this.fix = fix;
@@ -34,15 +36,19 @@ public final class RunEnd {
         this.useCases = useCases;
         this.missing = missing;
         this.millis = millis;
+        this.reading = reading;
     }
+
+    /** @param open c'e' una lettura a meta' */
+    RunEnd withReading(boolean open) { return new RunEnd(outcome, reason, fix, cfp, processes, useCases, missing, millis, open); }
 
     /** L'analisi non ha misurato niente: resta la misura di prima. */
     static RunEnd failed(Throwable error, String reason) {
-        return new RunEnd(AnalysisState.Outcome.FAILED, reason, fixOf(error), 0, 0, 0, 0, 0);
+        return new RunEnd(AnalysisState.Outcome.FAILED, reason, fixOf(error), 0, 0, 0, 0, 0, false);
     }
 
     static RunEnd cancelled() {
-        return new RunEnd(AnalysisState.Outcome.INTERRUPTED, "", Fix.NONE, 0, 0, 0, 0, 0);
+        return new RunEnd(AnalysisState.Outcome.INTERRUPTED, "", Fix.NONE, 0, 0, 0, 0, 0, false);
     }
 
     /** @param interrupted il motivo, se non e' arrivata in fondo; null = finita */
@@ -54,7 +60,7 @@ public final class RunEnd {
             if (u.measurable && !u.composite && u.totalCfp == 0) missing++;
         }
         return new RunEnd(interrupted == null ? AnalysisState.Outcome.COMPLETED : AnalysisState.Outcome.INTERRUPTED, byUser ? "" : interrupted,
-                interrupted == null || byUser ? Fix.NONE : Fix.SETTINGS, report.totalCfp, processes, all, missing, millis);
+                interrupted == null || byUser ? Fix.NONE : Fix.SETTINGS, report.totalCfp, processes, all, missing, millis, false);
     }
 
     /** Un progetto riaperto la cui misura si era interrotta: si puo' riprendere. */
