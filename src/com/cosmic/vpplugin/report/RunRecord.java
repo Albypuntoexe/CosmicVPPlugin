@@ -1,5 +1,6 @@
 package com.cosmic.vpplugin.report;
 
+import com.cosmic.vpplugin.calculator.CosmicCalculator;
 import com.cosmic.vpplugin.document.LmStudioStructureClient;
 import com.cosmic.vpplugin.json.MiniJsonParser;
 import com.cosmic.vpplugin.model.CosmicJsonModel;
@@ -16,12 +17,12 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Una misura eseguita: le informazioni su come e' stata fatta e i movimenti di ogni processo, senza il testo del documento (solo tipo,
- * gruppo di dati e oggetto). Nel progetto restano le ultime {@link #KEPT}, per confrontare una misura con le precedenti.
+ * Una misura eseguita: le informazioni su come e' stata fatta e i movimenti contati di ogni processo, senza il testo del documento (solo
+ * tipo, gruppo di dati, oggetto e un'impronta della frase). Nel progetto restano le ultime {@link #KEPT}, per confrontare una misura con le precedenti.
  */
 public final class RunRecord {
 
-    public static final int KEPT = 5;
+    public static final int KEPT = 10;
 
     // chiavi di info
     public static final String DATE = "date";
@@ -42,27 +43,49 @@ public final class RunRecord {
     public static final String CALLS = "calls";
     public static final String TOKENS_IN = "tokensIn";
     public static final String TOKENS_OUT = "tokensOut";
+    /** Quanti processi ha rivisto chi misura. */
+    public static final String REVIEWED = "reviewed";
+    /** Gli use case rimisurati da soli dopo questa misura. */
+    public static final String REMEASURED = "remeasured";
 
     public final Map<String, String> info = new LinkedHashMap<>();
-    /** "idUC|idFP" -> movimenti "tipo|gruppo di dati|oggetto di interesse" (i duplicati restano: contano le righe). */
+    /** "idUC|idFP" -> nome del processo; "idUC|" -> nome di uno use case senza movimenti (fuori ambito, non misurato, incluso, astratto). */
+    public final Map<String, String> names = new LinkedHashMap<>();
+    /** "idUC|idFP" -> movimenti contati, "tipo|gruppo di dati|oggetto di interesse|impronta della frase". */
     public final Map<String, List<String>> measures = new LinkedHashMap<>();
     public int totalCfp;
 
     public void takeMeasures(CosmicJsonModel model, int cfp) {
         measures.clear();
+        names.clear();
         totalCfp = cfp;
+        int reviewed = 0;
+        CosmicCalculator calculator = new CosmicCalculator();
         for (UseCase uc : model.allUseCases()) {
-            if (!uc.isMeasurable()) continue;
-            for (FunctionalProcess fp : uc.functionalProcesses) {
-                List<String> mv = new ArrayList<>();
-                for (SubProcess sp : fp.subProcesses) {
-                    if (sp.dataMovementType == null || sp.dataMovementType.trim().isEmpty()) continue;
-                    mv.add(sp.dataMovementType + "|" + nz(sp.dataGroup) + "|" + nz(sp.objectOfInterest));
+            boolean any = false;
+            if (uc.isMeasurable()) {
+                for (FunctionalProcess fp : uc.functionalProcesses) {
+                    int[] counted = calculator.cfpPerSubProcess(fp);
+                    List<String> mv = new ArrayList<>();
+                    for (int i = 0; i < counted.length; i++) {
+                        SubProcess sp = fp.subProcesses.get(i);
+                        if (counted[i] > 0) mv.add(sp.dataMovementType + "|" + nz(sp.dataGroup) + "|" + nz(sp.objectOfInterest) + "|"
+                                + hash(nz(sp.description).replaceAll("\\s+", " ").trim()).substring(0, 8));
+                    }
+                    if (mv.isEmpty()) continue;
+                    any = true;
+                    measures.put(uc.id + "|" + fp.fpId, mv);
+                    names.put(uc.id + "|" + fp.fpId, nz(fp.fpName));
+                    if (fp.reviewed != null) reviewed++;
                 }
-                measures.put(uc.id + "|" + fp.fpId, mv);
             }
+            if (!any) names.put(uc.id + "|", nz(uc.name));
         }
+        info.put(REVIEWED, String.valueOf(reviewed));
     }
+
+    /** Tutti i processi misurati sono stati rivisti. */
+    public boolean reviewed() { return !measures.isEmpty() && get(REVIEWED).equals(String.valueOf(measures.size())); }
 
     /** "" se manca. */
     public String get(String key) {
@@ -81,6 +104,9 @@ public final class RunRecord {
             for (Map.Entry<String, String> e : r.info.entrySet()) {
                 sb.append(k++ == 0 ? "" : ",").append(q(e.getKey())).append(':').append(q(e.getValue()));
             }
+            sb.append("},\"names\":{");
+            k = 0;
+            for (Map.Entry<String, String> e : r.names.entrySet()) sb.append(k++ == 0 ? "" : ",").append(q(e.getKey())).append(':').append(q(e.getValue()));
             sb.append("},\"measures\":{");
             k = 0;
             for (Map.Entry<String, List<String>> e : r.measures.entrySet()) {
@@ -107,6 +133,9 @@ public final class RunRecord {
                 for (Map.Entry<?, ?> e : ((Map<?, ?>) m.get("info")).entrySet()) {
                     r.info.put(String.valueOf(e.getKey()), String.valueOf(e.getValue()));
                 }
+            }
+            if (m.get("names") instanceof Map) {
+                for (Map.Entry<?, ?> e : ((Map<?, ?>) m.get("names")).entrySet()) r.names.put(String.valueOf(e.getKey()), String.valueOf(e.getValue()));
             }
             if (m.get("measures") instanceof Map) {
                 for (Map.Entry<?, ?> e : ((Map<?, ?>) m.get("measures")).entrySet()) {

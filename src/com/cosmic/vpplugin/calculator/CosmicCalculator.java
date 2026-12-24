@@ -212,7 +212,8 @@ public final class CosmicCalculator {
             if (dm == null) {
                 continue; // nessun movimento dati per questo sotto-processo (es. semplice click)
             }
-            if ((ENTRY.equals(dm) || EXIT.equals(dm) || READ.equals(dm) || WRITE.equals(dm)) && deduper.isDuplicate(dm, sp)) {
+            if ((ENTRY.equals(dm) || EXIT.equals(dm) || READ.equals(dm) || WRITE.equals(dm))
+                    && !sp.added && deduper.isDuplicate(dm, sp)) {          // un movimento aggiunto a mano conta: lo ha deciso chi misura
                 if (report != null) report.duplicateMovements++;
                 continue;
             }

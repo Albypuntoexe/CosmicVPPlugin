@@ -10,6 +10,7 @@ import com.cosmic.vpplugin.model.CosmicJsonModel.SubProcess;
 import com.cosmic.vpplugin.model.CosmicJsonModel.UseCase;
 
 import javax.swing.BorderFactory;
+import javax.swing.JComboBox;
 import javax.swing.JComponent;
 import javax.swing.JLabel;
 import javax.swing.JPanel;
@@ -38,6 +39,17 @@ final class SummaryPanel {
         void review();
     }
 
+    /** Il confronto con una misura precedente. */
+    interface Compare {
+        /** Le misure precedenti, dalla piu' vecchia; vuoto = non c'e' niente da confrontare. */
+        List<String> earlier();
+        /** Quella in uso; -1 = nessuna. */
+        int chosen();
+        void choose(int index);
+        /** Che cosa e' cambiato; "" senza una misura scelta. */
+        String result();
+    }
+
     /** Quanti processi mostra "Processi piu' grandi". */
     static final int BIGGEST = 15;
 
@@ -45,13 +57,31 @@ final class SummaryPanel {
     private final CardLayout cards = new CardLayout();
     private final JPanel root = new JPanel(cards);
     private final Tile cfp = new Tile("sum.cfp"), processes = new Tile("sum.processes"), useCases = new Tile("sum.useCases"),
-            review = new Tile("sum.review"), edited = new Tile("sum.edited");
+            review = new Tile("sum.review"), reviewed = new Tile("sum.reviewed"), edited = new Tile("sum.edited");
     private final BarChart areas = new BarChart(), movements = new BarChart(), biggest = new BarChart();
 
-    SummaryPanel(Go go) {
+    private final Compare compare;
+    private final JComboBox<String> earlier = new JComboBox<>();
+    private final JLabel change = new JLabel(" ");
+    private final JPanel comparison = new JPanel(new BorderLayout(8, 2));
+    private boolean filling;
+
+    SummaryPanel(Go go, Compare compare) {
         this.go = go;
-        JPanel tiles = new JPanel(new GridLayout(1, 5, 8, 0));
-        for (Tile t : new Tile[]{cfp, processes, useCases, review, edited}) tiles.add(t);
+        this.compare = compare;
+        JPanel tiles = new JPanel(new GridLayout(1, 6, 8, 0));
+        for (Tile t : new Tile[]{cfp, processes, useCases, review, reviewed, edited}) tiles.add(t);
+        earlier.setToolTipText(Msg.get("sum.compare.tip"));
+        earlier.addActionListener(e -> {
+            if (filling) return;
+            compare.choose(earlier.getSelectedIndex() - 1);
+            change.setText(shown(compare.result()));
+        });
+        JPanel pick = new JPanel(new BorderLayout(6, 0));
+        pick.add(UiKit.label(Msg.get("sum.compare")), BorderLayout.WEST);
+        pick.add(earlier, BorderLayout.CENTER);
+        comparison.add(pick, BorderLayout.NORTH);
+        comparison.add(change, BorderLayout.SOUTH);
         review.link(go::review);
         JPanel right = new JPanel(new BorderLayout(8, 8));
         right.add(titled("sum.movements", movements, false), BorderLayout.NORTH);
@@ -63,6 +93,7 @@ final class SummaryPanel {
         body.setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
         body.add(tiles, BorderLayout.NORTH);
         body.add(charts, BorderLayout.CENTER);
+        body.add(comparison, BorderLayout.SOUTH);
         root.add(UiKit.emptyState(Msg.get("struct.empty"), Msg.get("sum.empty.text")), "empty");
         root.add(body, "body");
     }
@@ -73,10 +104,13 @@ final class SummaryPanel {
 
     void show(List<UseCase> all, CosmicReport report, int toReview) {
         Map<String, UseCase> byId = new LinkedHashMap<>();
-        int corrected = 0;
+        int corrected = 0, checked = 0;
         for (UseCase uc : all) {
             byId.put(uc.id, uc);
-            for (FunctionalProcess fp : uc.functionalProcesses) for (SubProcess sp : fp.subProcesses) if (sp.manuallyEdited) corrected++;
+            for (FunctionalProcess fp : uc.functionalProcesses) {
+                if (fp.reviewed != null) checked++;
+                for (SubProcess sp : fp.subProcesses) if (sp.manuallyEdited) corrected++;
+            }
         }
         if (byId.isEmpty()) {
             clear();
@@ -121,11 +155,28 @@ final class SummaryPanel {
         useCases.set(measured == inScope ? String.valueOf(measured) : Msg.get("sum.of", measured, inScope));
         review.set(String.valueOf(toReview));
         edited.set(String.valueOf(corrected));
+        reviewed.set(Msg.get("sum.of", checked, fps));
+        compareWithEarlier();
         areas.show(perArea);
         movements.show(types);
         biggest.show(big);
         cards.show(root, "body");
     }
+
+    private void compareWithEarlier() {
+        List<String> all = compare.earlier();
+        comparison.setVisible(!all.isEmpty());
+        if (all.isEmpty()) return;
+        filling = true;
+        earlier.removeAllItems();
+        earlier.addItem(Msg.get("sum.compare.none"));
+        for (String s : all) earlier.addItem(s);
+        earlier.setSelectedIndex(compare.chosen() + 1);
+        filling = false;
+        change.setText(shown(compare.result()));
+    }
+
+    private static String shown(String s) { return s.isEmpty() ? " " : s; }
 
     private static String percent(int part, int whole) { return whole == 0 ? "0%" : Math.round(part * 100.0 / whole) + "%"; }
 

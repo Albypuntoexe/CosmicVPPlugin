@@ -25,6 +25,7 @@ final class StructureRows {
 
     enum State {
         NONE(null), UNMEASURED("struct.state.unmeasured"), VIOLATION("struct.state.violation"), EDITED("struct.state.edited"),
+        ADDED("struct.state.added"), REVIEWED("struct.state.reviewed"),
         COUNTED("struct.state.counted"), CONTAINER("struct.state.container"), ABSTRACT("struct.state.abstract"),
         FRAGMENT("struct.state.fragment"), OUT_OF_SCOPE("struct.state.outOfScope");
 
@@ -35,7 +36,7 @@ final class StructureRows {
         boolean toCheck() { return this == UNMEASURED || this == VIOLATION; }
     }
 
-    enum StateFilter { ALL, TO_CHECK, EDITED }
+    enum StateFilter { ALL, TO_CHECK, EDITED, NOT_REVIEWED }
 
     static final class Row {
         Kind kind;
@@ -74,7 +75,8 @@ final class StructureRows {
         }
 
         private boolean stateHits(State s) {
-            return state == StateFilter.ALL || (state == StateFilter.EDITED ? s == State.EDITED : s.toCheck());
+            return state == StateFilter.ALL || state == StateFilter.NOT_REVIEWED
+                    || (state == StateFilter.EDITED ? s == State.EDITED || s == State.ADDED : s.toCheck());
         }
     }
 
@@ -141,7 +143,7 @@ final class StructureRows {
             inside.addAll(process);
         }
         List<Row> out = new ArrayList<>();
-        if (shown == 0 && !(filter.type == null && text && state)) return out;
+        if (shown == 0 && (filter.state == StateFilter.NOT_REVIEWED || !(filter.type == null && text && state))) return out;
         useCases++;
         processes += shown;
         add(out, head, inside);
@@ -157,7 +159,11 @@ final class StructureRows {
         if (report != null && report.warning != null) {
             head.state = State.VIOLATION;
             head.tip = report.warning;
+        } else if (fp.reviewed != null) {
+            head.state = State.REVIEWED;
+            head.tip = Msg.get("struct.state.reviewed.tip", fp.reviewed);
         }
+        if (filter.state == StateFilter.NOT_REVIEWED && (fp.reviewed != null || head.cfp == null)) return new ArrayList<>();
         boolean text = parentText || filter.hits(head), state = filter.stateHits(head.state) || (parentState && filter.state == StateFilter.TO_CHECK);
         int[] each = new CosmicCalculator().cfpPerSubProcess(fp);
         List<Row> inside = new ArrayList<>();
@@ -191,7 +197,7 @@ final class StructureRows {
         m.user = sp.functionalUser == null ? "" : sp.functionalUser;
         if (cfp > 0) m.cfp = cfp;
         if (sp.unmeasured) m.state = State.UNMEASURED;
-        else if (sp.manuallyEdited) m.state = State.EDITED;
+        else if (sp.manuallyEdited) m.state = sp.added ? State.ADDED : State.EDITED;
         else if (!m.type.isEmpty() && cfp == 0) m.state = State.COUNTED;
         m.tip = sp.unmeasured ? Msg.get("struct.state.unmeasured.sentence") : m.state.tip();
         return m;

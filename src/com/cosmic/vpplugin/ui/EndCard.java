@@ -22,7 +22,7 @@ import java.util.function.Consumer;
 /** Il riquadro sopra il log quando un'analisi finisce: che cosa e' successo, che cosa fare, i pulsanti che ci portano. */
 final class EndCard {
 
-    enum Go { REVIEW, SUMMARY, EXPORT, MEASURE_MISSING, RETRY, SETTINGS, DOCUMENT, CLOSE }
+    enum Go { REVIEW, SUMMARY, EXPORT, RESUME, RETRY, SETTINGS, DOCUMENT, CLOSE }
 
     private final Consumer<Go> go;
     private final JPanel root = new JPanel(new BorderLayout(8, 4));
@@ -80,6 +80,7 @@ final class EndCard {
     static String title(RunEnd end) {
         if (end.outcome == Outcome.FAILED) return Msg.get("ui.end.failed");
         if (!end.hasMeasure()) return Msg.get("ui.end.interrupted");
+        if (end.millis == 0) return Msg.get("end.incomplete", end.cfp);
         return Msg.get(end.outcome == Outcome.COMPLETED ? "end.done" : "end.partial", end.cfp, RunClock.text(end.millis));
     }
 
@@ -103,7 +104,7 @@ final class EndCard {
             if (canRetry && end.fix != RunEnd.Fix.DOCUMENT) out.add(Go.RETRY);
             return out;
         }
-        if (end.missing > 0) out.add(Go.MEASURE_MISSING);
+        if (end.missing > 0) out.add(Go.RESUME);
         if (toReview > 0) out.add(Go.REVIEW);
         out.add(Go.SUMMARY);
         out.add(Go.EXPORT);

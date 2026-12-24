@@ -64,6 +64,15 @@ public final class AssistantPrompt {
         return sb.toString();
     }
 
+    /** gpt-oss a volte scrive in testa alla risposta, in inglese e attaccata al resto, la nota che fa a se stesso (P-10.1.86). */
+    private static final java.util.regex.Pattern NOTE = java.util.regex.Pattern.compile(
+            "^(?:We|User|Need|I) (?:must|should|need|can|could|will|have|is|asks?|asking|to|says?)\\b[^\\n]{0,300}?[.!?:](?=[\\p{Lu}\\p{So}*])");
+
+    static String withoutNotes(String reply) {
+        java.util.regex.Matcher m = NOTE.matcher(reply == null ? "" : reply);
+        return m.find() ? reply.substring(m.end()).trim() : reply;
+    }
+
     /** "N CFP" solo per cio' che e' stato misurato; mai "0 CFP" per astratti, frammenti, contenitori o misure fallite. */
     static String measure(UseCaseReport r) {
         if (r == null) return Msg.get("struct.state.unmeasured");

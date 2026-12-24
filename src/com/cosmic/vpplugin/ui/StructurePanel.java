@@ -8,7 +8,9 @@ import com.cosmic.vpplugin.model.CosmicJsonModel.FunctionalProcess;
 import com.cosmic.vpplugin.model.CosmicJsonModel.SubProcess;
 import com.cosmic.vpplugin.model.CosmicJsonModel.UseCase;
 import com.cosmic.vpplugin.service.CosmicAiService.Shown;
+import com.cosmic.vpplugin.service.ConformityCheck;
 import com.cosmic.vpplugin.service.ManualEdits;
+import com.cosmic.vpplugin.service.ReviewStatus;
 import com.cosmic.vpplugin.ui.StructureRows.Filter;
 import com.cosmic.vpplugin.ui.StructureRows.Kind;
 import com.cosmic.vpplugin.ui.StructureRows.Row;
@@ -86,6 +88,10 @@ final class StructurePanel {
         boolean canUndo();
         boolean canRedo();
         Shown showInVp(String ucId);
+        /** @param separate ripete un movimento del processo, e chi misura dichiara che i requisiti lo chiedono separato */
+        boolean add(FunctionalProcess fp, SubProcess row, boolean separate);
+        boolean review(List<FunctionalProcess> processes, boolean on);
+        void remeasure(UseCase uc);
     }
 
     static final int ITEM = 0, TYPE = 1, GROUP = 2, OBJECT = 3, USER = 4, EVENT = 5, CFP = 6, STATE = 7;
@@ -101,11 +107,13 @@ final class StructurePanel {
     private final JTable table = new JTable(model);
     private final JTextField search = new JTextField(16);
     private final JComboBox<String> type = new JComboBox<>(new String[]{Msg.get("struct.type.all"), word("E"), word("X"), word("R"), word("W"), word("")});
-    private final JComboBox<String> state = new JComboBox<>(new String[]{Msg.get("struct.show.all"), Msg.get("struct.show.toCheck"), Msg.get("struct.show.edited")});
+    private final JComboBox<String> state = new JComboBox<>(new String[]{Msg.get("struct.show.all"), Msg.get("struct.show.toCheck"), Msg.get("struct.show.edited"),
+            Msg.get("struct.show.notReviewed")});
     private final JLabel totals = new JLabel(" "), message = UiKit.hint(" "), sourceTitle = new JLabel(" ");
     private final JTextPane source = UiKit.readOnlyText();
     private final JPanel root = new JPanel(new BorderLayout(6, 6));
     private final JButton undo = button("struct.undo", () -> history(true)), redo = button("struct.redo", () -> history(false));
+    private final JButton add = button("struct.add", this::addMovement), reviewed = button("struct.review.on", this::review);
     private final CardLayout cards = new CardLayout();
     private final JPanel body = new JPanel(cards);
 
@@ -133,6 +141,10 @@ final class StructurePanel {
         redo.setToolTipText(Msg.get("struct.redo.tip"));
         top.add(undo);
         top.add(redo);
+        add.setToolTipText(Msg.get("struct.add.tip"));
+        reviewed.setToolTipText(Msg.get("struct.review.tip"));
+        top.add(add);
+        top.add(reviewed);
         JButton copy = button("struct.copy", () -> copy(false));
         copy.setToolTipText(Msg.get("struct.copy.tip"));
         top.add(copy);
@@ -216,6 +228,73 @@ final class StructurePanel {
     private void updateHistory() {
         undo.setEnabled(editable && actions.canUndo());
         redo.setEnabled(editable && actions.canRedo());
+        add.setEnabled(editable && processOf(selected()) != null);
+        List<FunctionalProcess> processes = selectedProcesses();
+        reviewed.setEnabled(editable && !processes.isEmpty());
+        reviewed.setText(Msg.get(allReviewed(processes) ? "struct.review.off" : "struct.review.on"));
+    }
+
+    // ------------------------------------------------------------------ aggiungere un movimento, segnare come rivisto
+
+    /** Il processo della riga; per uno use case, il suo, se ne ha uno solo. */
+    private static FunctionalProcess processOf(Row r) {
+        if (r == null || r.uc == null || !r.uc.isMeasurable()) return null;
+        return r.fp != null ? r.fp : r.uc.functionalProcesses.size() == 1 ? r.uc.functionalProcesses.get(0) : null;
+    }
+
+    /** I processi delle righe selezionate; un'area o uno use case valgono per tutti i loro processi misurati. */
+    private List<FunctionalProcess> selectedProcesses() {
+        Set<FunctionalProcess> out = new java.util.LinkedHashSet<>();
+        if (report == null) return new ArrayList<>();
+        for (Row r : selectedRows()) {
+            if (r.fp != null) out.add(r.fp);
+            else for (AreaReport a : report.areas) {
+                for (CosmicCalculator.UseCaseReport u : a.useCases) {
+                    UseCase uc = useCases.get(u.id);
+                    if (uc != null && uc.isMeasurable() && u.totalCfp > 0 && (r.uc == uc || r.kind == Kind.AREA && r.key.equals(StructureRows.areaKey(a.id)))) {
+                        out.addAll(uc.functionalProcesses);
+                    }
+                }
+            }
+        }
+        return new ArrayList<>(out);
+    }
+
+    private static boolean allReviewed(List<FunctionalProcess> processes) {
+        for (FunctionalProcess fp : processes) if (fp.reviewed == null) return false;
+        return !processes.isEmpty();
+    }
+
+    private void review() {
+        commitEdit();
+        List<FunctionalProcess> processes = selectedProcesses();
+        boolean on = !allReviewed(processes);
+        if (!editable || !actions.review(processes, on)) return;
+        say(on ? "struct.reviewed.on" : "struct.reviewed.off", processes.size());
+    }
+
+    private void addMovement() {
+        commitEdit();
+        Row at = selected();
+        FunctionalProcess fp = processOf(at);
+        if (!editable || fp == null) return;
+        SubProcess row = AddMovement.ask(root, useCases.values(), fp, at.sp);
+        if (row == null || !editable) return;
+        boolean separate = false;
+        SubProcess twin = ConformityCheck.repeated(fp, row);
+        if (twin != null && ConformityCheck.isMessage(row)) {
+            JOptionPane.showMessageDialog(root, UiKit.wrapped(Msg.get("add.message")), Msg.get("struct.add").replace("...", ""), JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        if (twin != null) {
+            Object[] options = {Msg.get("add.separate"), Msg.get("add.cancel")};
+            separate = JOptionPane.showOptionDialog(root, UiKit.wrapped(Msg.get("add.repeats", word(row.dataMovementType), row.objectOfInterest, twin.step)),
+                    Msg.get("struct.add").replace("...", ""), JOptionPane.DEFAULT_OPTION, JOptionPane.QUESTION_MESSAGE, null, options, options[1]) == 0;
+            if (!separate) return;
+        }
+        open.add("FP|" + at.uc.id + "|" + fp.fpId);
+        if (actions.add(fp, row, separate)) say("struct.added");
+        for (int i = 0; i < shown.rows.size(); i++) if (shown.rows.get(i).sp == row) select(i);
     }
 
     /** Annulla o ripete l'ultima correzione confermata; quella che si sta scrivendo ha il suo Ctrl+Z nella cella. */
@@ -394,7 +473,9 @@ final class StructurePanel {
         table.getColumnModel().getColumn(TYPE).setCellEditor(types);
         table.setDefaultEditor(Object.class, new TextCell());
         table.getSelectionModel().addListSelectionListener(e -> {
-            if (!rebuilding && !e.getValueIsAdjusting()) showSource();
+            if (rebuilding || e.getValueIsAdjusting()) return;
+            showSource();
+            updateHistory();
         });
         table.addMouseListener(new MouseAdapter() {
             @Override public void mousePressed(MouseEvent e) {
@@ -493,6 +574,12 @@ final class StructurePanel {
             final int column = c;
             menu.add(item(Msg.get("struct.menu.write", Msg.get(COLUMNS[c])), can, null, () -> writeAll(column)));
         }
+        menu.add(item(Msg.get("struct.remove"), can, KeyStroke.getKeyStroke(KeyEvent.VK_DELETE, 0), () -> setType(TYPES.length)));
+        menu.add(item(Msg.get("struct.add"), editable && processOf(row) != null, null, this::addMovement));
+        menu.addSeparator();
+        List<FunctionalProcess> processes = selectedProcesses();
+        menu.add(item(Msg.get(allReviewed(processes) ? "struct.review.off" : "struct.review.on"), editable && !processes.isEmpty(), null, this::review));
+        menu.add(item(Msg.get("struct.remeasure"), editable && row.uc != null && !row.uc.outOfScope && !row.uc.abstractUc, null, () -> actions.remeasure(row.uc)));
         menu.addSeparator();
         menu.add(item(Msg.get("struct.undo"), editable && actions.canUndo(), KeyStroke.getKeyStroke(KeyEvent.VK_Z, InputEvent.CTRL_DOWN_MASK), () -> history(true)));
         menu.add(item(Msg.get("struct.redo"), editable && actions.canRedo(), KeyStroke.getKeyStroke(KeyEvent.VK_Y, InputEvent.CTRL_DOWN_MASK), () -> history(false)));
@@ -671,7 +758,7 @@ final class StructurePanel {
             setHorizontalAlignment(c == CFP ? SwingConstants.RIGHT : SwingConstants.LEFT);
             if (c == CFP) setBorder(BorderFactory.createEmptyBorder(0, 0, 0, 12));
             if (!isSelected) {
-                setBackground(row.state.toCheck() ? Theme.warningBack() : row.state == State.EDITED ? Theme.editedBack()
+                setBackground(row.state.toCheck() ? Theme.warningBack() : row.state == State.EDITED || row.state == State.ADDED ? Theme.editedBack()
                         : row.kind == Kind.AREA ? Theme.areaBack() : t.getBackground());
                 setForeground(c == STATE && row.state.toCheck() ? Theme.warningText()
                         : row.kind == Kind.NOTE || row.state == State.COUNTED || c == TYPE && !typed ? Theme.hint() : t.getForeground());
@@ -721,12 +808,14 @@ final class StructurePanel {
         SubProcess sp = row.sp;
         if (sp != null && sp.inlinedFrom != null && useCases.containsKey(sp.inlinedFrom)) uc = useCases.get(sp.inlinedFrom);
         sourceTitle.setText(Msg.get("struct.source") + ": [" + uc.id + "] " + uc.name);
+        if (sp != null && sp.added) write(Msg.get("struct.trace.added") + (sp.reason == null ? "" : " " + Msg.get("struct.trace.reason", sp.reason)) + "\n\n", titleStyle());
+        else if (sp != null && sp.proposed != null) write(Msg.get("struct.trace.proposal", ReviewStatus.proposal(sp)) + "\n\n", titleStyle());
         if (row.kind == Kind.NOTE) write(row.text + "\n\n", null);
         if (uc != row.uc) write(Msg.get("struct.source.included", row.uc.id) + "\n", hintStyle());
         List<String> lines = new ArrayList<>(uc.mainScenario);
         lines.addAll(uc.exceptions);
         int found = sp == null ? -1 : lineOf(row, uc, lines);
-        if (sp != null && found < 0) write(Msg.get("struct.source.notInText", sp.description) + "\n", hintStyle());
+        if (sp != null && found < 0 && sp.reason == null) write(Msg.get("struct.source.notInText", sp.description) + "\n", hintStyle());
         if (lines.isEmpty()) write(Msg.get("struct.source.noText"), hintStyle());
         int at = 0;
         for (int i = 0; i < lines.size(); i++) {

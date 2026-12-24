@@ -136,6 +136,9 @@ public final class AnalysisState implements CosmicAnalysisListener {
         return true;
     }
 
+    /** L'analisi si ferma perche' lo vuole l'utente, anche senza "Interrompi": per esempio chiudendo la scelta dell'ambito (P-10.1.84). */
+    public synchronized void stoppedByUser() { if (running) cancelRequested = true; }
+
     /** Il progetto e' cambiato: log e chat in memoria sono del progetto nuovo, le righe della run ancora in corso no. */
     public synchronized void resetProjectData() {
         logs.clear();

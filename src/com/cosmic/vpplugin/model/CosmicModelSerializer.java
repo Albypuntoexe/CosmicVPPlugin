@@ -303,6 +303,7 @@ public final class CosmicModelSerializer {
             field(sb, 7, "fpId", fp.fpId).append(",\n");
             field(sb, 7, "fpName", fp.fpName).append(",\n");
             field(sb, 7, "triggeringEvent", fp.triggeringEvent).append(",\n");
+            if (fp.reviewed != null) field(sb, 7, "reviewed", fp.reviewed).append(",\n");
             indent(sb, 7).append("\"subProcesses\": [");
             for (int j = 0; j < fp.subProcesses.size(); j++) {
                 SubProcess sp = fp.subProcesses.get(j);
@@ -316,6 +317,12 @@ public final class CosmicModelSerializer {
                 inline(sb, "objectOfInterest", sp.objectOfInterest).append(", ");
                 inline(sb, "unmeasured", sp.unmeasured).append(", ");
                 inline(sb, "manuallyEdited", sp.manuallyEdited).append(", ");
+                if (sp.added) inline(sb, "added", true).append(", ");
+                if (sp.reason != null) inline(sb, "reason", sp.reason).append(", ");
+                if (sp.proposed != null) {
+                    String[] names = {"proposedType", "proposedGroup", "proposedObject", "proposedUser"};
+                    for (int k = 0; k < names.length; k++) inline(sb, names[k], sp.proposed[k]).append(", ");
+                }
                 inline(sb, "inlinedFrom", sp.inlinedFrom).append("}");
             }
             sb.append(fp.subProcesses.isEmpty() ? "]\n" : "\n").append(fp.subProcesses.isEmpty() ? "" : "        ]\n");
@@ -420,6 +427,7 @@ public final class CosmicModelSerializer {
             fp.fpId = str(f.get("fpId"), null);
             fp.fpName = str(f.get("fpName"), "");
             fp.triggeringEvent = str(f.get("triggeringEvent"), "");
+            fp.reviewed = str(f.get("reviewed"), null);
             for (Object so : list(f.get("subProcesses"))) {
                 Map<String, Object> s = map(so);
                 if (s == null) continue;
@@ -432,6 +440,12 @@ public final class CosmicModelSerializer {
                 sp.objectOfInterest = str(s.get("objectOfInterest"), null);
                 sp.unmeasured = bool(s.get("unmeasured"));
                 sp.manuallyEdited = bool(s.get("manuallyEdited"));
+                sp.added = bool(s.get("added"));
+                sp.reason = str(s.get("reason"), null);
+                if (s.containsKey("proposedType")) {
+                    sp.proposed = new String[]{str(s.get("proposedType"), ""), str(s.get("proposedGroup"), ""), str(s.get("proposedObject"), ""),
+                            str(s.get("proposedUser"), "")};
+                }
                 sp.inlinedFrom = str(s.get("inlinedFrom"), null);
                 fp.subProcesses.add(sp);
             }

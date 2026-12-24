@@ -66,6 +66,16 @@ final class UiKit {
         return "<html>" + s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\n", "<br>") + "</html>";
     }
 
+    /** Con lo schermo ingrandito il testo puo' uscire di qualche pixel: un po' di margine, o l'ultima lettera si taglia. */
+    static JLabel label(String s) {
+        JLabel l = new JLabel(s);
+        l.setBorder(javax.swing.BorderFactory.createEmptyBorder(0, 0, 0, 6));
+        return l;
+    }
+
+    /** Un testo lungo in un messaggio: va a capo invece di allargare la finestra. */
+    static JLabel wrapped(String s) { return new JLabel(html(s).replace("<html>", "<html><body style='width:330px'>").replace("</html>", "</body></html>")); }
+
     /** Una scheda ancora vuota: che cosa ci sara' e che cosa fare per averlo. */
     static JPanel emptyState(String title, String text, JButton... actions) {
         JLabel head = new JLabel(title);

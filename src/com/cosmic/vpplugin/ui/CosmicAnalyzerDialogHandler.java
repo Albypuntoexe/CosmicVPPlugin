@@ -5,8 +5,12 @@ import com.cosmic.vpplugin.calculator.CosmicCalculator.UseCaseReport;
 import com.cosmic.vpplugin.document.DocumentCheck;
 import com.cosmic.vpplugin.i18n.Msg;
 import com.cosmic.vpplugin.model.CosmicJsonModel;
+import com.cosmic.vpplugin.model.CosmicJsonModel.FunctionalProcess;
 import com.cosmic.vpplugin.model.CosmicJsonModel.SubProcess;
 import com.cosmic.vpplugin.model.CosmicJsonModel.UseCase;
+import com.cosmic.vpplugin.report.ChangeSize;
+import com.cosmic.vpplugin.report.ReportWorkbook;
+import com.cosmic.vpplugin.report.RunRecord;
 import com.cosmic.vpplugin.service.AnalysisState;
 import com.cosmic.vpplugin.service.ChatStore;
 import com.cosmic.vpplugin.service.CosmicAiService;
@@ -98,6 +102,8 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
     private AnalysisState.Outcome ended;
     private boolean choosingScope, exported, hasModel, logEmpty = true;
     private RunEnd runEnd;
+    /** La misura mostrata; null se il pannello e' vuoto. */
+    private CosmicReport shownReport;
     private int documentChecks;
     private List<ReviewList.Item> toReview = new java.util.ArrayList<>();
     /** Che cosa resta da rivedere: dal servizio, o dai test. */
@@ -146,6 +152,9 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
         @Override public boolean canUndo() { return CosmicAiService.getInstance().canUndoManualEdit(); }
         @Override public boolean canRedo() { return CosmicAiService.getInstance().canRedoManualEdit(); }
         @Override public CosmicAiService.Shown showInVp(String ucId) { return CosmicAiService.getInstance().showInVp(ucId); }
+        @Override public boolean add(FunctionalProcess fp, SubProcess row, boolean separate) { return CosmicAiService.getInstance().addMovement(fp, row, separate); }
+        @Override public boolean review(List<FunctionalProcess> processes, boolean on) { return CosmicAiService.getInstance().setReviewed(processes, on); }
+        @Override public void remeasure(UseCase uc) { onRemeasureOne(uc); }
     }, remeasureButton2);
 
     private final SummaryPanel summary = new SummaryPanel(new SummaryPanel.Go() {
@@ -153,6 +162,22 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
         @Override public void process(String ucId, String fpId) { inStructure(() -> structure.goTo(ucId, fpId, 0)); }
         @Override public void type(String movement) { inStructure(() -> structure.showType(movement)); }
         @Override public void review() { select(Tab.REVIEW); }
+    }, new SummaryPanel.Compare() {
+        private final CosmicAiService service = CosmicAiService.getInstance();
+        @Override public List<String> earlier() {
+            List<String> out = new java.util.ArrayList<>();
+            for (RunRecord r : service.earlierMeasures()) out.add(ReportWorkbook.describe(r));
+            return out;
+        }
+        @Override public int chosen() {
+            ChangeSize c = service.changes();
+            return c == null ? -1 : service.earlierMeasures().indexOf(c.before);
+        }
+        @Override public void choose(int i) { service.compareWith(i < 0 ? null : service.earlierMeasures().get(i)); }
+        @Override public String result() {
+            ChangeSize c = service.changes();
+            return c == null ? "" : Msg.get("sum.compare.result", c.size(), c.added, c.changed, c.deleted, c.toCheck, c.before.totalCfp, c.now.totalCfp);
+        }
     });
 
     private final ReviewPanel review = new ReviewPanel(new ReviewPanel.Actions() {
@@ -161,6 +186,8 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
             for (String k : keys) CosmicAiService.getInstance().setResolved(k, on);
             refreshReview();
         }
+        @Override public void document(ReviewList.Item i) { DocumentView.open(tabs, CosmicAiService.getInstance().documentText(), i.text); }
+        @Override public boolean hasDocument() { return CosmicAiService.getInstance().documentText() != null; }
     });
 
     private final ChatView chat = new ChatView();
@@ -215,7 +242,7 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
             case EXPORT: onExportCsvClicked(); break;
             case DOCUMENT: onChooseFileClicked(); break;
             case RETRY: if (!busy) CosmicAiService.getInstance().retry(); break;
-            case MEASURE_MISSING: if (!busy) CosmicAiService.getInstance().remeasureFromVp(true); break;
+            case RESUME: if (!busy) CosmicAiService.getInstance().resume(); break;
             default:
                 runEnd = null;
                 endCard.hide();
@@ -503,9 +530,24 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
     }
 
     private void onAnalyzeClicked() {
-        if (pendingRequirementsFile != null) {
-            CosmicAiService.getInstance().analyzeDocument(pendingRequirementsFile);
-        }
+        structure.commitEdit();
+        if (pendingRequirementsFile == null || !mayReplace(null, Msg.get("analyze.lost"), Msg.get("ui.analyze"))) return;
+        CosmicAiService.getInstance().analyzeDocument(pendingRequirementsFile);
+    }
+
+    /** Il lavoro di chi misura non si perde senza dirlo: si chiede solo se ci sono processi corretti o rivisti. */
+    private boolean mayReplace(String ucId, String what, String go) {
+        int lost = CosmicAiService.getInstance().handWork(ucId);
+        if (lost == 0) return true;
+        Object[] options = {go, Msg.get("remeasure.cancel")};
+        return JOptionPane.showOptionDialog(ApplicationManager.instance().getViewManager().getRootFrame(), what + "\n" + Msg.get("remeasure.lost", lost), go,
+                JOptionPane.DEFAULT_OPTION, JOptionPane.WARNING_MESSAGE, null, options, options[1]) == 0;
+    }
+
+    private void onRemeasureOne(UseCase uc) {
+        structure.commitEdit();
+        if (busy || !mayReplace(uc.id, Msg.get("remeasure.one", "[" + uc.id + "] " + uc.name), Msg.get("remeasure.go"))) return;
+        CosmicAiService.getInstance().remeasureOne(uc.id);
     }
 
     /** v4.0 - "Rimisura Progetto da VP": chiede conferma e la modalita', poi delega al Service. */
@@ -516,6 +558,7 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
         int choice = JOptionPane.showOptionDialog(ApplicationManager.instance().getViewManager().getRootFrame(), Msg.get("remeasure.text"),
                 Msg.get("ui.remeasure"), JOptionPane.DEFAULT_OPTION, JOptionPane.QUESTION_MESSAGE, null, options, options[0]);
         if (choice != 0 && choice != 1) return;
+        if (choice == 1 && !mayReplace(null, Msg.get("remeasure.all"), Msg.get("remeasure.go"))) return;
         CosmicAiService.getInstance().remeasureFromVp(choice == 0);
     }
 
@@ -758,6 +801,8 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
         toReview = reviewSource.get();
         int open = ReviewList.open(toReview);
         review.show(toReview, hasModel);
+        // con l'ultima voce risolta la misura puo' avere l'etichetta ISO
+        if (!busy && shownReport != null) cfpLabel.setText(Msg.get("ui.total", shownReport.projectName, CosmicAiService.getInstance().reviewStatus().size(shownReport.totalCfp)));
         if (tabs.getTabCount() > Tab.REVIEW.ordinal()) {
             tabs.setTitleAt(Tab.REVIEW.ordinal(), Msg.get("ui.tab.review") + (open == 0 ? "" : " (" + open + ")"));
         }
@@ -775,6 +820,7 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
     private void clearModel() {
         structure.clear();
         summary.clear();
+        shownReport = null;
         hasModel = false;
         toReview = new java.util.ArrayList<>();
         review.show(toReview, false);
@@ -841,7 +887,7 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
     /** Fine analisi (anche parziale), ripristino dal .vpp, correzione a mano, sincronizzazione con VP. */
     @Override
     public void onAnalysisCompleted(CosmicJsonModel model, CosmicReport report) {
-        cfpLabel.setText(Msg.get("ui.total", report.projectName, report.totalCfp));
+        shownReport = report;
         hasModel = model.hasUseCases();
         structure.show(model.allUseCases(), report);
         refreshReview();

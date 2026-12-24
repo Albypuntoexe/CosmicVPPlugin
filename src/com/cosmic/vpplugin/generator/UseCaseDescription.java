@@ -95,7 +95,7 @@ public final class UseCaseDescription {
                     sb.append(" [No data movement]");
                 }
                 if (sp.inlinedFrom != null) sb.append(" (").append(Msg.get("desc.from", sp.inlinedFrom)).append(")");
-                if (sp.manuallyEdited) sb.append(" (").append(Msg.get("desc.edited")).append(")");
+                if (sp.manuallyEdited) sb.append(" (").append(Msg.get(sp.added ? "desc.added" : "desc.edited")).append(")");
                 sb.append("\n");
             }
         }

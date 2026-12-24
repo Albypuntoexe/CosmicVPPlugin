@@ -29,7 +29,7 @@ public final class ReviewList {
 
     /** Segnalazioni che possono togliere righe alla misura. */
     private static final Set<String> AFFECT_MEASURE = new HashSet<>(Arrays.asList("PASSO2_FALLITO", "USE_CASE_NON_LETTO", "RIGHE_NON_RECUPERATE",
-            "TESTO_NON_COPERTO", "RIGA_NUMERATA_NON_RIPORTATA", "TITOLO_SENZA_USE_CASE"));
+            "TESTO_NON_COPERTO", "RIGA_NUMERATA_NON_RIPORTATA"));
     /** Segnalazioni su come sono scritti id e nomi. */
     private static final Set<String> WRITING = new HashSet<>(Arrays.asList("ID_SCRITTO_DIVERSAMENTE", "ID_DIVERSO", "NOME_DIVERSO", "ID_ASSENTE",
             "NOME_COME_AREA", "ESCLUSA_U6", "ID_NON_TROVATO", "NOME_NON_TROVATO"));
@@ -45,10 +45,12 @@ public final class ReviewList {
         public final String process;
         public final int step;
         public final boolean resolved;
+        /** Che cosa dichiara chi la chiude, se non e' un semplice "risolto"; altrimenti null. */
+        public String confirm;
 
         private Item(String key, Severity severity, String title, String useCase, String text, String advice, String process, int step,
                      Set<String> resolved) {
-            this.key = key.replaceAll("\\s+", " ").trim();
+            this.key = keyOf(key);
             this.severity = severity;
             this.title = title;
             this.useCase = useCase == null ? "" : useCase;
@@ -61,6 +63,9 @@ public final class ReviewList {
     }
 
     private ReviewList() { }
+
+    /** La chiave come si salva: una riga sola. */
+    static String keyOf(String key) { return key.replaceAll("\\s+", " ").trim(); }
 
     /**
      * @param structure la lettura del documento; null se il modello non viene da un documento
@@ -84,6 +89,19 @@ public final class ReviewList {
                             Msg.get("review.sentence"), uc.id, sp.description, Msg.get("review.sentence.fix"), fp.fpId, sp.step, resolved));
                 }
             }
+            for (FunctionalProcess fp : uc.functionalProcesses) {
+                if (ConformityCheck.startsWithoutEntry(fp) && (uc.violation == null || uc.violation.trim().isEmpty())) {
+                    out.add(new Item("first|" + uc.id + "|" + fp.fpId, Severity.MEDIUM, Msg.get("review.first"), uc.id, Msg.get("review.first.text", fp.fpName),
+                            Msg.get("review.first.fix"), fp.fpId, 0, resolved));
+                }
+                for (ConformityCheck.Repeat again : ConformityCheck.repeats(fp)) {
+                    Item i = new Item(again.key(uc.id, fp), Severity.MEDIUM, Msg.get("review.repeat"), uc.id,
+                            Msg.get("review.repeat.text", Msg.get("struct.type." + again.type), again.object, again.rows.size(), again.steps()),
+                            Msg.get("review.repeat.fix"), fp.fpId, again.rows.get(again.rows.size() - 1).step, resolved);
+                    i.confirm = Msg.get("review.repeat.confirm");
+                    out.add(i);
+                }
+            }
             if (uc.violation != null && !uc.violation.trim().isEmpty()) {
                 out.add(new Item("rule|" + uc.id, Severity.HIGH, Msg.get("review.rule"), uc.id, uc.violation, Msg.get("review.rule.fix"), null, 0, resolved));
             }
@@ -93,8 +111,9 @@ public final class ReviewList {
                 if (!f.forUser()) continue;
                 Severity s = AFFECT_MEASURE.contains(f.code) ? Severity.HIGH : WRITING.contains(f.code) ? Severity.LOW : Severity.MEDIUM;
                 String prefix = "[" + f.useCase + "] ";
-                out.add(new Item("doc|" + f.code + "|" + f.useCase + "|" + f.message, s, f.title(), f.useCase,
-                        f.message.startsWith(prefix) ? f.message.substring(prefix.length()) : f.message, f.suggestion(), null, 0, resolved));
+                String said = f.message.startsWith(prefix) ? f.message.substring(prefix.length()) : f.message;
+                if (!said.isEmpty()) said = Character.toUpperCase(said.charAt(0)) + said.substring(1);
+                out.add(new Item("doc|" + f.code + "|" + f.useCase + "|" + f.message, s, f.title(), f.useCase, said, f.suggestion(), null, 0, resolved));
             }
         }
         out.sort(Comparator.comparing((Item i) -> i.severity));          // stabile: dentro la stessa gravita' resta l'ordine del documento

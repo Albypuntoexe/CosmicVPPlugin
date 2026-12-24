@@ -31,6 +31,7 @@ import com.cosmic.vpplugin.model.CosmicJsonModel.UseCase;
 import com.cosmic.vpplugin.model.CosmicModelSerializer;
 import com.cosmic.vpplugin.persistence.ProjectData;
 import com.cosmic.vpplugin.report.CallLog;
+import com.cosmic.vpplugin.report.ChangeSize;
 import com.cosmic.vpplugin.report.ReportWorkbook;
 import com.cosmic.vpplugin.report.RunRecord;
 import com.cosmic.vpplugin.report.XlsxWriter;
@@ -463,7 +464,7 @@ public final class CosmicAiService {
             log(Msg.get("log.noFile"));
             return;
         }
-        if (!beginRun(false, "log.start", file.getName())) return;
+        if (!beginRun(false, "log.start", file.getName(), file.getName())) return;
         lastCommand = () -> analyzeDocument(file);
         final String projectName = stripExtension(file.getName());
         submitRun(() -> {
@@ -502,16 +503,18 @@ public final class CosmicAiService {
         return run != null ? run : CosmicSettings.load();
     }
 
-    /** @param titleKey il messaggio di apertura del log; {@code document} e' il file analizzato, null per la rimisura */
-    private boolean beginRun(boolean incremental, String titleKey, String document) {
+    /** @param titleKey il messaggio di apertura del log, con {@code about}; {@code document} e' il file analizzato, null per la rimisura */
+    private boolean beginRun(boolean incremental, String titleKey, String about, String document) {
         if (state.isChatBusy()) {
             state.onLog(Msg.get("log.waitChat"));
             return false;
         }
         CosmicSettings.Snapshot settings = CosmicSettings.load();
         String now = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm").format(new java.util.Date());
-        String title = Msg.get(titleKey, now, document);
+        String title = Msg.get(titleKey, now, about);
         if (!state.tryBegin(incremental, title)) return false;
+        keepCorrections();
+        remeasuring = null;
         state.setRunSettings(settings);
         MeasureConfig.set(MeasureConfig.forSetting(settings.get(CosmicSettings.MEASURE_MODE)));
         ensureExecutors();
@@ -552,6 +555,7 @@ public final class CosmicAiService {
         SwingUtilities.invokeLater(() -> {
             boolean cancelled = state.isCancelRequested() || ex instanceof AnalysisCancelled || ex instanceof InterruptedException;
             if (cancelled) {
+                state.stoppedByUser();
                 state.onLog(Msg.get("log.cancelled"));
             } else {
                 state.onAnalysisFailed(ex instanceof PipelineDriver.StopRun
@@ -876,6 +880,7 @@ public final class CosmicAiService {
      */
     private void finishWithoutSession(CosmicAnalysisListener ui, boolean cancelled, String reason) {
         try {
+            if (cancelled) state.stoppedByUser();
             ui.onBusyStateChanged(false);
             if (cancelled) ui.onLog(Msg.get("log.cancelled"));
             else ui.onAnalysisFailed(new IOException(sentence(reason) + " " + Msg.get("health.noChange")));
@@ -990,14 +995,16 @@ public final class CosmicAiService {
         return t.isEmpty() ? original : t;
     }
 
-    public static final String PLUGIN_VERSION = "10.1.6";
+    public static final String PLUGIN_VERSION = "10.1.7";
     /** Le novita' di questa versione, per chi usa il plugin: compaiono in Impostazioni, "Informazioni". */
-    public static final String BUILD_FEATURES = "La misura riconosce le frasi che descrivono più movimenti e distingue ciò che si chiede a un altro "
-            + "sistema da ciò che l'altro sistema risponde. Si può scegliere fra misura accurata e misura veloce. Lo scopo della misura non si chiede più: "
-            + "lo scrive il report. La lettura del documento segnala più casi dubbi e perde meno relazioni.";
-    public static final String BUILD_FEATURES_EN = "The measurement recognises sentences that describe several movements, and tells what is asked of another "
-            + "system from what that system answers. You can choose between accurate and fast measurement. The purpose of the measurement is no longer asked: "
-            + "the report states it. Reading the document reports more doubtful cases and misses fewer relationships.";
+    public static final String BUILD_FEATURES = "La misura si rivede nel pannello: si correggono, si aggiungono e si tolgono movimenti, si segnano i processi rivisti, "
+            + "e il report dice che cosa è cambiato rispetto alla proposta dell'LLM. L'elenco \"Da rivedere\" segnala anche i punti da controllare sulle regole COSMIC. "
+            + "Una misura interrotta si riprende da dove era arrivata, e si può rimisurare un solo use case. Il Riepilogo confronta la misura con una precedente "
+            + "e dà la dimensione della modifica. Interfaccia rinnovata, in italiano e in inglese.";
+    public static final String BUILD_FEATURES_EN = "The measurement is reviewed in the panel: you correct, add and remove movements and mark the processes you have reviewed, "
+            + "and the report says what changed from the LLM's proposal. The \"To review\" list also reports points to check against the COSMIC rules. "
+            + "An interrupted measurement resumes from where it stopped, and a single use case can be remeasured. The Summary compares the measurement with an earlier one "
+            + "and gives the size of the change. Renewed interface, in Italian and English.";
 
     /** v6.2 - "Spazi" esotici che l'LLM copia dal .docx: NBSP, U+202F (stretto), spazi larghi, ideografico. */
     private static final java.util.regex.Pattern EXOTIC_SPACES = java.util.regex.Pattern.compile(
@@ -1275,7 +1282,7 @@ public final class CosmicAiService {
                     java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
                     XlsxWriter.write(bytes, ReportWorkbook.build(currentModel, lastReport, lastStructure,
                             history.isEmpty() ? null : history.get(history.size() - 1), cfg.get(CosmicSettings.MEASURER),
-                            cfg.get(CosmicSettings.ORGANIZATION)));
+                            cfg.get(CosmicSettings.ORGANIZATION), resolved, changes()));
                     out.put(file, bytes.toByteArray());
                 } catch (IOException | RuntimeException e) {
                     state.onLog(Msg.get("log.exportFailed", e));
@@ -1580,7 +1587,7 @@ public final class CosmicAiService {
                 String error = null;
                 try {
                     checkHealth(state);
-                    reply = extractAssistantContent(callLlmMessages(messages, null, null, cfg().timeoutSec), false);
+                    reply = AssistantPrompt.withoutNotes(extractAssistantContent(callLlmMessages(messages, null, null, cfg().timeoutSec), false));
                 } catch (Exception e) {
                     error = String.valueOf(e.getMessage());
                 }
@@ -1978,6 +1985,13 @@ public final class CosmicAiService {
         }
     }
 
+    /** La misura che sta per essere sostituita resta nello storico con le correzioni di chi misura: e' quella da confrontare con la prossima. */
+    private void keepCorrections() {
+        if (history.isEmpty() || currentModel == null || lastReport == null || !currentModel.hasUseCases()) return;
+        history.get(history.size() - 1).takeMeasures(currentModel, lastReport.totalCfp);
+        historyDirty = true;
+    }
+
     /** Le informazioni sulla misura appena chiusa (e i suoi movimenti, senza testo) vanno nello storico del progetto e nel report. */
     private void recordRun(CosmicJsonModel model, String interrupted) {
         RunRecord r = run;
@@ -1986,10 +2000,32 @@ public final class CosmicAiService {
         r.info.put(RunRecord.CALLS, String.valueOf(callLog.size()));
         r.info.put(RunRecord.TOKENS_IN, String.valueOf(callLog.promptTokens()));
         r.info.put(RunRecord.TOKENS_OUT, String.valueOf(callLog.completionTokens()));
+        RunRecord last = history.isEmpty() ? null : history.get(history.size() - 1);
+        if (last != null && remeasuring == Remeasure.ONE) {          // la stessa misura, con uno use case rifatto
+            last.info.merge(RunRecord.REMEASURED, remeasuredOnly, (a, b) -> a.contains(b) ? a : a + ", " + b);
+            r = last;
+        } else if (last != null && remeasuring == Remeasure.MISSING) {  // la stessa misura, ripresa
+            r = resumed(last, r, interrupted);
+        }
+        if (r == last) history.remove(last);
         r.takeMeasures(model, lastReport.totalCfp);
         history.add(r);
         while (history.size() > RunRecord.KEPT) history.remove(0);
         historyDirty = true;
+    }
+
+    /** Una misura ripresa e' una sola: data e documento della prima parte, tempi e richieste sommati, tutti i modelli usati. */
+    static RunRecord resumed(RunRecord first, RunRecord rest, String interrupted) {
+        first.info.merge(RunRecord.DURATION, rest.get(RunRecord.DURATION), (a, b) -> a + " + " + b);
+        for (String k : new String[]{RunRecord.CALLS, RunRecord.TOKENS_IN, RunRecord.TOKENS_OUT}) {
+            first.info.merge(k, rest.get(k), (a, b) -> String.valueOf(Long.parseLong(a) + Long.parseLong(b)));
+        }
+        for (String k : new String[]{RunRecord.MODEL, RunRecord.VERSION}) {
+            first.info.merge(k, rest.get(k), (a, b) -> java.util.Arrays.asList(a.split(", ")).contains(b) ? a : a + ", " + b);
+        }
+        if (interrupted == null) first.info.remove(RunRecord.INTERRUPTED);
+        else first.info.put(RunRecord.INTERRUPTED, interrupted);
+        return first;
     }
 
     /**
@@ -2048,6 +2084,8 @@ public final class CosmicAiService {
         dataIdentity = null;
         history.clear();
         historyDirty = false;
+        compareWith = null;
+        compareChosen = false;
         scopeMemory.restore(null);
         scopeDirty = false;
         resolved.clear();
@@ -2231,6 +2269,7 @@ public final class CosmicAiService {
             ui.onAnalysisCompleted(model, lastReport);
         }
         publishCurrentScope(true);
+        if (!history.isEmpty() && !history.get(history.size() - 1).get(RunRecord.INTERRUPTED).isEmpty()) state.setRunEnd(RunEnd.incomplete(lastReport));
     }
 
     // ----------------------------------------------------------------------
@@ -2511,14 +2550,91 @@ public final class CosmicAiService {
         return publishEdit(edits.redo(currentModel), "edit.redone");
     }
 
+    /** Aggiunge un movimento al processo. {@code separate}: ne ripete uno, e chi misura dichiara che i requisiti lo chiedono separato. */
+    public boolean addMovement(FunctionalProcess fp, SubProcess row, boolean separate) {
+        if (currentModel == null || state.isRunning()) return false;
+        Set<UseCase> changed = edits.add(currentModel, fp, row);
+        if (separate) {
+            for (UseCase uc : changed) {
+                for (ConformityCheck.Repeat r : ConformityCheck.repeats(fp)) if (r.rows.contains(row)) setResolved(ReviewList.keyOf(r.key(uc.id, fp)), true);
+            }
+        }
+        return publishEdit(changed, "edit.added");
+    }
+
+    /** Segna i processi come rivisti da chi misura, o toglie il segno. */
+    public boolean setReviewed(java.util.Collection<FunctionalProcess> processes, boolean on) {
+        if (currentModel == null || state.isRunning()) return false;
+        String who = CosmicSettings.load().get(CosmicSettings.MEASURER).trim();
+        String mark = new java.text.SimpleDateFormat("yyyy-MM-dd").format(new java.util.Date()) + (who.isEmpty() ? "" : ", " + who);
+        Set<UseCase> changed = edits.review(currentModel, processes, on ? mark : null);
+        if (changed.isEmpty()) return false;
+        String ids = idsOf(changed);
+        recomputeAndPublish(total -> Msg.get(on ? "edit.reviewed" : "edit.notReviewed", ids), Collections.<UseCase>emptySet());
+        return true;
+    }
+
+    private static String idsOf(Set<UseCase> all) {
+        List<String> ids = new ArrayList<>();
+        for (UseCase uc : all) ids.add(uc.id);
+        return String.join(", ", ids);
+    }
+
+    /** Quanto della misura attuale e' stato rivisto. Solo EDT. */
+    public ReviewStatus reviewStatus() { return ReviewStatus.of(currentModel, lastReport, lastStructure, resolved); }
+
+    /** Il testo del documento letto; null se il modello non viene da un documento. */
+    public String documentText() { return lastStructure == null ? null : lastStructure.documentText; }
+
+    /** Quanti processi con il lavoro di chi misura (rivisti, corretti) andrebbero persi rimisurando {@code ucId}; null = tutto il progetto. */
+    public int handWork(String ucId) {
+        int n = 0;
+        if (currentModel == null) return n;
+        for (UseCase uc : currentModel.allUseCases()) {
+            if (ucId != null && !uc.id.equals(ucId) && !uc.inlinedFragmentIds.contains(ucId)) continue;
+            for (FunctionalProcess fp : uc.functionalProcesses) {
+                boolean touched = fp.reviewed != null;
+                for (SubProcess sp : fp.subProcesses) touched |= sp.manuallyEdited;
+                if (touched) n++;
+            }
+        }
+        return n;
+    }
+
+    // ----------------------------------------------------------------------
+    // Misura delle modifiche: la misura attuale contro una precedente
+    // ----------------------------------------------------------------------
+
+    /** La misura scelta per il confronto; null = quella proposta da {@link ChangeSize#baseline}. */
+    private RunRecord compareWith;
+    private boolean compareChosen;
+
+    /** Le misure precedenti a quella attuale, dalla piu' vecchia. */
+    public List<RunRecord> earlierMeasures() { return history.size() < 2 ? Collections.<RunRecord>emptyList() : new ArrayList<>(history.subList(0, history.size() - 1)); }
+
+    /** @param record null = nessun confronto */
+    public void compareWith(RunRecord record) {
+        compareWith = record;
+        compareChosen = true;
+    }
+
+    /** Il confronto scelto (o proposto) con la misura attuale, correzioni comprese; null se non c'e' niente da confrontare. Solo EDT. */
+    public ChangeSize changes() {
+        if (currentModel == null || lastReport == null || state.isRunning()) return null;
+        List<RunRecord> earlier = earlierMeasures();
+        int at = compareChosen ? earlier.indexOf(compareWith) : ChangeSize.baseline(history);
+        if (at < 0 || at >= earlier.size()) return null;
+        keepCorrections();
+        return ChangeSize.between(earlier.get(at), history.get(history.size() - 1));
+    }
+
     public boolean canUndoManualEdit() { return edits.canUndo(); }
     public boolean canRedoManualEdit() { return edits.canRedo(); }
 
     private boolean publishEdit(Set<UseCase> changed, String messageKey) {
         if (changed.isEmpty()) return false;
-        List<String> ids = new ArrayList<>();
-        for (UseCase uc : changed) ids.add(uc.id);
-        recomputeAndPublish(total -> Msg.get(messageKey, String.join(", ", ids), total), changed);
+        String ids = idsOf(changed);
+        recomputeAndPublish(total -> Msg.get(messageKey, ids, total), changed);
         return true;
     }
 
@@ -2619,6 +2735,28 @@ public final class CosmicAiService {
         }
     }
 
+    /** Che cosa rimisurare. */
+    private enum Remeasure {
+        /** Tutto: le correzioni a mano vanno perse. */
+        ALL,
+        /** Gli use case nuovi, cambiati in VP o con frasi senza misura. */
+        CHANGED,
+        /** Quelli dell'ambito rimasti senza misura dopo un'interruzione. */
+        MISSING,
+        /** Uno solo, piu' quelli che lo includono. */
+        ONE
+    }
+
+    /** La rimisura in corso; null durante un'analisi. */
+    private Remeasure remeasuring;
+    private String remeasuredOnly;
+
+    /** Riprende una misura interrotta: solo gli use case rimasti senza misura, con lo stesso testo, ambito e modo. */
+    public void resume() { remeasure(Remeasure.MISSING, null); }
+
+    /** Rimisura uno use case solo; quelli che lo includono contano i suoi movimenti e si rimisurano con lui. */
+    public void remeasureOne(String ucId) { remeasure(Remeasure.ONE, ucId); }
+
     /**
      * Rilegge dal canvas di VP nome e testo (campo Specification/Description) di OGNI use case, li invia alla pipeline
      * Split + Micro-Loop e ricalcola l'albero; poi riallinea relazioni &lt;&lt;include&gt;&gt;/&lt;&lt;extend&gt;&gt;, attori ed
@@ -2628,18 +2766,22 @@ public final class CosmicAiService {
      *                    misurate; gli altri conservano la misura (comprese le correzioni manuali). false: rimisura tutto
      *                    (le correzioni manuali vengono sovrascritte).
      */
-    public void remeasureFromVp(boolean onlyChanged) {
-        if (!beginRun(true, "log.startRemeasure", null)) return;
-        lastCommand = () -> remeasureFromVp(onlyChanged);
-        submitRun(() -> runRemeasure(onlyChanged, state));
+    public void remeasureFromVp(boolean onlyChanged) { remeasure(onlyChanged ? Remeasure.CHANGED : Remeasure.ALL, null); }
+
+    private void remeasure(Remeasure which, String ucId) {
+        if (!beginRun(true, which == Remeasure.MISSING ? "log.startResume" : which == Remeasure.ONE ? "log.startOne" : "log.startRemeasure", ucId, null)) return;
+        remeasuring = which;
+        remeasuredOnly = ucId;
+        lastCommand = () -> remeasure(which, ucId);
+        submitRun(() -> runRemeasure(which, ucId, state));
     }
 
-    private void runRemeasure(boolean onlyChanged, CosmicAnalysisListener ui) throws Exception {
+    private void runRemeasure(Remeasure which, String only, CosmicAnalysisListener ui) throws Exception {
         checkHealth(ui);                    // come Analizza: server non pronto = non si tocca nulla
 
         // --- Fase 1 (EDT): fotografia di VP e piano di lavoro ---
         final List<RemeasureItem> items = new ArrayList<>();
-        onEdtAndWait(() -> planRemeasure(onlyChanged, items, ui));
+        onEdtAndWait(() -> planRemeasure(which, only, items, ui));
         final List<RemeasureItem> work = new ArrayList<>();
         for (RemeasureItem it : items) if (it.measure) work.add(it);
         final int total = work.size();
@@ -2720,7 +2862,8 @@ public final class CosmicAiService {
 
                 // v8.0 (G-2): i movimenti di uno use case incluso sono inseriti nei chiamanti: se cambia, anche chi lo include va rimisurato
                 // (il suo corpo appena misurato e' in cache: non si ricalcola)
-                if (!measured.failed() && !measurer.includersOf(it.ucId).isEmpty()) {
+                // (in una ripresa il testo e' lo stesso: chi lo include ha gia' i suoi movimenti)
+                if (which != Remeasure.MISSING && !measured.failed() && !measurer.includersOf(it.ucId).isEmpty()) {
                     for (String includerId : measurer.includersOf(it.ucId)) {
                         RemeasureItem dep = itemById.get(includerId);
                         if (dep == null || workIds.contains(includerId) || dep.spec.isEmpty()) continue;
@@ -2759,14 +2902,16 @@ public final class CosmicAiService {
      * porta (Entry Condition, generalizzazione, extension point) vengono dal modello; gli include sono quelli scritti nel testo.
      */
     private UseCaseChunk chunkFromSpec(RemeasureItem it, int index, UseCase known) {
+        UseCaseChunk template = null;
+        for (UseCaseChunk c : lastChunks) if (c.id.equals(it.ucId)) template = c;
+        // il testo in VP e' ancora quello del documento: si misura la riga del documento, come nell'analisi
+        if (template != null && it.fingerprint.equals(documentFingerprint(template))) return template;
         List<String> lines = new ArrayList<>(Arrays.asList(it.spec.split("\\R")));
         List<String> includes = new ArrayList<>();
         for (UseCaseChunk.StepRow r : UseCaseChunk.parseRows(lines)) {
             String target = UseCaseChunk.includeTargetOf(r.text);
             if (target != null && !target.equals(it.ucId) && !includes.contains(target)) includes.add(target);
         }
-        UseCaseChunk template = null;
-        for (UseCaseChunk c : lastChunks) if (c.id.equals(it.ucId)) template = c;
         UseCaseChunk.Meta meta = UseCaseChunk.Meta.EMPTY;
         if (known != null) {
             meta = new UseCaseChunk.Meta(null, known.entryCondition, known.generalizesIds,
@@ -2783,6 +2928,16 @@ public final class CosmicAiService {
                 lines, meta);
     }
 
+    /** L'impronta che ha in VP uno use case con il nome e il testo del documento. */
+    static String documentFingerprint(UseCaseChunk c) {
+        UseCase uc = new UseCase();
+        uc.id = c.id;
+        uc.name = c.name;
+        uc.mainScenario.addAll(c.mainSentences);
+        uc.exceptions.addAll(c.otherSentences);
+        return UseCaseDescription.fingerprint(uc.name, UseCaseDescription.specificationOf(UseCaseDescription.build(uc), uc.id));
+    }
+
     /** Le relazioni extend che il modello conosce (ricostruite da VP): valgono anche senza i requisiti salvati. */
     static List<UseCaseChunk.ExtendRef> extendsOf(UseCase uc) {
         List<UseCaseChunk.ExtendRef> out = new ArrayList<>();
@@ -2791,7 +2946,7 @@ public final class CosmicAiService {
     }
 
     /** EDT: legge VP e prepara gli use case (nome aggiornato, nuovi use case creati nel modello). */
-    private void planRemeasure(boolean onlyChanged, List<RemeasureItem> items, CosmicAnalysisListener ui) {
+    private void planRemeasure(Remeasure which, String only, List<RemeasureItem> items, CosmicAnalysisListener ui) {
         VisualFeedbackApplier.setLogSink(TechLog::add);
         IProject project = ApplicationManager.instance().getProjectManager().getProject();
         if (project == null) throw new IllegalStateException(Msg.get("sync.noProject"));
@@ -2842,12 +2997,21 @@ public final class CosmicAiService {
             String spec = UseCaseDescription.specificationOf(u.description, uc.id);
             String fingerprint = UseCaseDescription.fingerprint(uc.name, spec);
             boolean unchanged = fingerprint.equals(uc.specFingerprint);
-            boolean needs = !spec.isEmpty()
-                    && (!onlyChanged || !hasAnySubProcess(uc) || !unchanged || hasUnmeasuredSentence(uc));
+            boolean needs = !spec.isEmpty() && toRemeasure(which, only, uc, unchanged, findUseCaseReport(lastReport, uc.id));
             if (spec.isEmpty()) {
                 ui.onLog(Msg.get("log.noSpecification", uc.id, uc.name));
             }
             items.add(new RemeasureItem(uc.id, uc.name, spec, fingerprint, needs));
+        }
+    }
+
+    /** Inclusi, astratti e use case fuori ambito non hanno una misura propria: si rileggono solo se e' cambiato il loro testo (P-10.1.89). */
+    private static boolean toRemeasure(Remeasure which, String only, UseCase uc, boolean unchanged, UseCaseReport report) {
+        switch (which) {
+            case ALL: return !uc.outOfScope;
+            case ONE: return uc.id.equals(only);
+            case MISSING: return uc.isMeasurable() && (report == null || report.totalCfp == 0 && !report.composite);
+            default: return !uc.outOfScope && (!unchanged || uc.isMeasurable() && (!hasAnySubProcess(uc) || hasUnmeasuredSentence(uc)));
         }
     }
 
@@ -2894,9 +3058,12 @@ public final class CosmicAiService {
                     uc.functionalProcesses.add(fp);
                     n++;
                 }
-                uc.mainScenario.clear();
-                uc.exceptions.clear();
-                for (FunctionalProcess fp : uc.functionalProcesses) {          // v6.4: tutti gli FP, non solo il primo
+                boolean fromDocument = lastChunks.contains(measured.chunk);    // il testo e' quello del documento: resta
+                if (!fromDocument) {
+                    uc.mainScenario.clear();
+                    uc.exceptions.clear();
+                }
+                for (FunctionalProcess fp : fromDocument ? Collections.<FunctionalProcess>emptyList() : uc.functionalProcesses) {     // v6.4: tutti gli FP, non solo il primo
                     // v7.0: le frasi sostituite da un frammento o ereditate da un padre non sono testo di QUESTO use case
                     String last = null;                                        // una frase con piu' movimenti e' una frase sola del testo
                     for (SubProcess sp : fp.subProcesses) {

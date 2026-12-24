@@ -57,6 +57,12 @@ public final class RunEnd {
                 interrupted == null || byUser ? Fix.NONE : Fix.SETTINGS, report.totalCfp, processes, all, missing, millis);
     }
 
+    /** Un progetto riaperto la cui misura si era interrotta: si puo' riprendere. */
+    static RunEnd incomplete(CosmicReport report) {
+        RunEnd e = measured(report, "", true, 0);
+        return e.missing == 0 || e.cfp == 0 ? null : e;
+    }
+
     private static Fix fixOf(Throwable e) {
         if (e instanceof DocumentProblem) return Fix.DOCUMENT;
         return e == null || e instanceof java.io.IOException || e instanceof PipelineDriver.StopRun ? Fix.SETTINGS : Fix.NONE;

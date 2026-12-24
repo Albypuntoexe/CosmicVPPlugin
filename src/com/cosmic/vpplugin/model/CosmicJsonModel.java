@@ -625,6 +625,8 @@ public final class CosmicJsonModel {
         public String fpId;
         public String fpName;
         public String triggeringEvent;
+        /** Quando, e da chi se si e' presentato, chi misura ha rivisto il processo; null = mai. Una nuova misura lo toglie. */
+        public String reviewed;
         public List<SubProcess> subProcesses = new ArrayList<>();
     }
 
@@ -641,8 +643,14 @@ public final class CosmicJsonModel {
 
         /** true se la misura LLM di QUESTA frase e' fallita (anche dopo il retry). */
         public boolean unmeasured;
-        /** true se l'utente ha modificato a mano questa riga (human-in-the-loop). */
+        /** true se l'utente ha modificato o aggiunto a mano questa riga (human-in-the-loop). */
         public boolean manuallyEdited;
+        /** Tipo, data group, oggetto e functional user come li ha dati l'LLM ("" se mancano); null se la riga non e' mai stata corretta. */
+        public String[] proposed;
+        /** Riga aggiunta da chi misura: la sua frase sta in {@link #description}, o al suo posto il motivo. */
+        public boolean added;
+        /** Perche' e' stata aggiunta, se non viene da una frase; altrimenti null. */
+        public String reason;
 
         /**
          * v7.0 - Id dello use case di origine se il passo e' stato SOSTITUITO qui da un frammento incluso non autonomo (caso A) o

@@ -41,6 +41,9 @@ final class ReviewPanel {
         /** Mostra nella Struttura COSMIC lo use case, o la riga, della voce. */
         void go(Item item);
         void resolve(List<String> keys, boolean on);
+        /** Apre il testo del documento sul punto della voce. */
+        void document(Item item);
+        boolean hasDocument();
     }
 
     private static final String[] COLUMNS = {"review.col.severity", "review.col.what", "review.col.useCase", "review.col.detail"};
@@ -65,7 +68,6 @@ final class ReviewPanel {
         showResolved.addActionListener(e -> rebuild());
         go.addActionListener(e -> go());
         done.addActionListener(e -> resolve());
-        go.setToolTipText(Msg.get("review.go.tip"));
         done.setToolTipText(Msg.get("review.resolve.tip"));
         JPanel top = new JPanel(new WrapLayout(8, 2));
         top.add(count);
@@ -155,9 +157,12 @@ final class ReviewPanel {
     private void showDetail() {
         List<Item> now = selected();
         Item one = now.size() == 1 ? now.get(0) : null;
-        go.setEnabled(one != null && !one.useCase.isEmpty());
+        boolean document = one != null && one.useCase.isEmpty();                  // la voce riguarda il documento, non uno use case
+        go.setText(Msg.get(document ? "review.document" : "review.go"));
+        go.setEnabled(one != null && (!document || actions.hasDocument()));
+        go.setToolTipText(Msg.get(!document ? "review.go.tip" : actions.hasDocument() ? "review.document.tip" : "review.document.none"));
         done.setEnabled(!now.isEmpty());
-        done.setText(Msg.get(!now.isEmpty() && now.get(0).resolved ? "review.reopen" : "review.resolve"));
+        done.setText(!now.isEmpty() && now.get(0).resolved ? Msg.get("review.reopen") : one != null && one.confirm != null ? one.confirm : Msg.get("review.resolve"));
         detail.setText(one == null ? now.isEmpty() ? "" : Msg.get("review.selected", now.size())
                 : one.title + (one.useCase.isEmpty() ? "" : " [" + one.useCase + "]") + "\n" + one.text
                 + (one.advice.isEmpty() ? "" : "\n\n" + Msg.get("report.col.suggestion") + ": " + one.advice));
@@ -166,7 +171,9 @@ final class ReviewPanel {
 
     private void go() {
         List<Item> now = selected();
-        if (now.size() == 1 && !now.get(0).useCase.isEmpty()) actions.go(now.get(0));
+        if (now.size() != 1) return;
+        if (!now.get(0).useCase.isEmpty()) actions.go(now.get(0));
+        else if (actions.hasDocument()) actions.document(now.get(0));
     }
 
     private void resolve() {

@@ -11,6 +11,7 @@ import com.cosmic.vpplugin.model.CosmicJsonModel.FunctionalProcess;
 import com.cosmic.vpplugin.model.CosmicJsonModel.SubProcess;
 import com.cosmic.vpplugin.model.CosmicJsonModel.UseCase;
 import com.cosmic.vpplugin.service.CosmicCsvExporter;
+import com.cosmic.vpplugin.service.ReviewStatus;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -31,17 +32,100 @@ public final class ReportWorkbook {
     /** @param run la misura da documentare; null se il modello non viene da una misura registrata */
     public static List<XlsxWriter.Sheet> build(CosmicJsonModel model, CosmicReport report, StructureRecord structure, RunRecord run,
                                                String measurer, String organization) {
+        return build(model, report, structure, run, measurer, organization, java.util.Collections.emptySet(), null);
+    }
+
+    /**
+     * @param resolved le voci di "Da rivedere" chiuse da chi misura
+     * @param changes  il confronto con una misura precedente; null se non c'e'
+     */
+    public static List<XlsxWriter.Sheet> build(CosmicJsonModel model, CosmicReport report, StructureRecord structure, RunRecord run,
+                                               String measurer, String organization, Set<String> resolved, ChangeSize changes) {
+        ReviewStatus review = ReviewStatus.of(model, report, structure, resolved);
         List<XlsxWriter.Sheet> sheets = new ArrayList<>();
-        sheets.add(fromCsv(Msg.get("sheet.processes"), CosmicCsvExporter.summary(model, report)));
+        XlsxWriter.Sheet processes = fromCsv(Msg.get("sheet.processes"), CosmicCsvExporter.summary(model, report));
+        labels(processes, model, report, review);
+        sheets.add(processes);
         XlsxWriter.Sheet movements = fromCsv(Msg.get("sheet.movements"), CosmicCsvExporter.detail(model));
+        trace(movements, model, review);
         sheets.add(movements);
         XlsxWriter.Sheet areas = fromCsv(Msg.get("sheet.areas"), CosmicCsvExporter.areas(report));
         areas.rows.get(0)[3] = Msg.get("report.areas.measuredUseCases");
         sheets.add(areas);
         sheets.add(matrix(model, report));
         sheets.add(quality(model, structure));
-        sheets.add(information(model, report, movements, run, measurer, organization));
+        sheets.add(information(model, report, movements, run, measurer, organization, review));
+        if (changes != null) sheets.add(changes(changes));
         return sheets;
+    }
+
+    /** Accanto a ogni processo, la dimensione con la sua etichetta e chi l'ha rivista. */
+    private static void labels(XlsxWriter.Sheet sheet, CosmicJsonModel model, CosmicReport report, ReviewStatus review) {
+        Map<String, String[]> byProcess = new LinkedHashMap<>();
+        for (UseCase uc : model.allUseCases()) {
+            UseCaseReport ur = report.findUseCase(uc.id);
+            if (ur == null || !uc.isMeasurable()) continue;
+            for (FunctionalProcess fp : uc.functionalProcesses) {
+                for (com.cosmic.vpplugin.calculator.CosmicCalculator.FunctionalProcessReport f : ur.functionalProcesses) {
+                    if (f.totalCfp > 0 && f.fpId != null && f.fpId.equals(fp.fpId)) {
+                        byProcess.put(uc.id + "|" + fp.fpId, new String[]{review.size(fp, f.totalCfp), fp.reviewed == null ? "" : fp.reviewed});
+                    }
+                }
+            }
+        }
+        List<String> head = java.util.Arrays.asList(sheet.rows.get(0));
+        int id = head.indexOf("Use Case ID"), process = head.indexOf("FP ID");
+        for (int i = 0; i < sheet.rows.size(); i++) {
+            String[] r = sheet.rows.get(i), more = byProcess.get(r[id] + "|" + r[process]);
+            sheet.rows.set(i, with(r, i == 0 ? new String[]{Msg.get("report.col.size"), Msg.get("report.col.reviewed")} : more == null ? new String[]{"", ""} : more));
+        }
+    }
+
+    /** Accanto a ogni movimento, che cosa ha cambiato chi misura, la proposta dell'LLM e il motivo: le righe sono quelle di {@link CosmicCsvExporter#detail}. */
+    private static void trace(XlsxWriter.Sheet sheet, CosmicJsonModel model, ReviewStatus review) {
+        sheet.rows.set(0, with(sheet.rows.get(0), Msg.get("report.col.revision"), Msg.get("report.col.proposal"), Msg.get("report.col.reason")));
+        int at = 1;
+        for (UseCase uc : model.allUseCases()) {
+            if (!uc.isMeasurable()) continue;
+            for (FunctionalProcess fp : uc.functionalProcesses) {
+                for (SubProcess sp : fp.subProcesses) {
+                    sheet.rows.set(at, with(sheet.rows.get(at), ReviewStatus.action(sp), ReviewStatus.proposal(sp), review.reason(sp)));
+                    at++;
+                }
+            }
+        }
+    }
+
+    private static String[] with(String[] row, String... more) {
+        String[] out = java.util.Arrays.copyOf(row, row.length + more.length);
+        System.arraycopy(more, 0, out, row.length, more.length);
+        return out;
+    }
+
+    /** Il foglio "Modifiche" (COSMIC MM Part 1, RULE 24): in testa i totali e gli avvisi, sotto un movimento per riga. */
+    private static XlsxWriter.Sheet changes(ChangeSize c) {
+        XlsxWriter.Sheet s = new XlsxWriter.Sheet(Msg.get("sheet.changes")).row(Msg.get("report.col.item"), Msg.get("report.col.value"));
+        s.row(Msg.get("change.before"), describe(c.before));
+        s.row(Msg.get("change.now"), describe(c.now));
+        s.row(Msg.get("change.size"), Msg.get("change.size.value", c.size(), c.added, c.changed, c.deleted));
+        s.row(Msg.get("change.software"), Msg.get("change.software.value", c.before.totalCfp, c.now.totalCfp));
+        if (c.toCheck > 0) s.row(Msg.get("change.toCheck"), Msg.get("change.toCheck.value", c.toCheck));
+        if (c.changed > 0) s.row(Msg.get("change.note"), Msg.get("change.note.value"));
+        if (!c.reviewed()) s.row(Msg.get("change.warning"), Msg.get("change.warning.value"));
+        s.row("");
+        s.row(Msg.get("report.col.useCaseId"), Msg.get("report.col.process"), Msg.get("report.col.change"), Msg.get("report.col.type"), Msg.get("struct.col.object"),
+                Msg.get("change.col.before"), Msg.get("change.col.now"), "CFP", Msg.get("report.col.note"));
+        for (ChangeSize.Line l : c.lines) {
+            s.row(l.process.substring(0, l.process.lastIndexOf('|')), l.name, Msg.get("change." + l.kind), l.type.isEmpty() ? "" : Msg.get("struct.type." + l.type), l.object,
+                    l.before, l.now, String.valueOf(l.cfp), l.note);
+        }
+        return s;
+    }
+
+    /** Come si riconosce una misura fra le altre: versione dei requisiti, data, dimensione. */
+    public static String describe(RunRecord r) {
+        String version = r.get(RunRecord.SOFTWARE_VERSION);
+        return (version.isEmpty() ? r.get(RunRecord.DOCUMENT) : version) + ", " + Msg.get("change.measuredOn", r.get(RunRecord.DATE), r.totalCfp);
     }
 
     static XlsxWriter.Sheet fromCsv(String name, String csv) {
@@ -143,19 +227,12 @@ public final class ReportWorkbook {
      * scelta di progetto: il plugin misura il sistema descritto da un documento di requisiti.
      */
     private static XlsxWriter.Sheet information(CosmicJsonModel model, CosmicReport report, XlsxWriter.Sheet movements, RunRecord run,
-                                                String measurer, String organization) {
+                                                String measurer, String organization, ReviewStatus review) {
         XlsxWriter.Sheet s = new XlsxWriter.Sheet(Msg.get("sheet.information")).row(Msg.get("report.col.item"), Msg.get("report.col.value"));
         s.row(Msg.get("report.system"), model.systemName == null || model.systemName.isEmpty() ? model.projectName : model.systemName);
         s.row(Msg.get("report.softwareVersion"), given(run, RunRecord.SOFTWARE_VERSION));
         if (run != null) optional(s, "report.document", run.get(RunRecord.DOCUMENT));
-        int edited = 0;
-        for (UseCase uc : model.allUseCases()) {
-            for (CosmicJsonModel.FunctionalProcess fp : uc.functionalProcesses) {
-                for (CosmicJsonModel.SubProcess sp : fp.subProcesses) if (sp.manuallyEdited) edited++;
-            }
-        }
-        s.row(Msg.get("report.size"), edited == 0 ? Msg.get("report.size.value", report.totalCfp)
-                : Msg.get("report.size.edited", report.totalCfp, edited));
+        s.row(Msg.get("report.size"), review.described(report.totalCfp));
         s.row(Msg.get("report.purpose"), Msg.get("report.purpose.value"));
 
         int all = 0, measured = 0;
@@ -180,6 +257,7 @@ public final class ReportWorkbook {
         if (!run.get(RunRecord.MEASURE_MODE).isEmpty()) s.row(Msg.get("report.mode"), Msg.get("report.mode." + run.get(RunRecord.MEASURE_MODE)));
         s.row(Msg.get("report.effort"), Msg.get("report.effort.value", run.get(RunRecord.DURATION), run.get(RunRecord.CALLS),
                 run.get(RunRecord.TOKENS_IN), run.get(RunRecord.TOKENS_OUT)));
+        optional(s, "report.remeasured", run.get(RunRecord.REMEASURED));
         optional(s, "report.interrupted", run.get(RunRecord.INTERRUPTED));
         return s;
     }
