@@ -333,53 +333,6 @@ public final class CosmicCalculator {
             return null;
         }
 
-        /** Vista "a mappa" per chi preferisce lavorare con dati strutturati invece di testo (stessa gerarchia del modello). */
-        public Map<String, Object> toMap() {
-            Map<String, Object> root = new LinkedHashMap<>();
-            root.put("projectName", projectName);
-            root.put("totalCfp", totalCfp);
-            List<Object> areaList = new ArrayList<>();
-            for (AreaReport area : areas) {
-                Map<String, Object> areaMap = new LinkedHashMap<>();
-                areaMap.put("id", area.id);
-                areaMap.put("name", area.name);
-                areaMap.put("subsystem", area.subsystem);
-                areaMap.put("totalCfp", area.totalCfp);
-                List<Object> ucList = new ArrayList<>();
-                for (UseCaseReport uc : area.useCases) {
-                    Map<String, Object> ucMap = new LinkedHashMap<>();
-                    ucMap.put("id", uc.id);
-                    ucMap.put("name", uc.name);
-                    if (uc.measurable && !uc.composite && uc.totalCfp > 0) ucMap.put("totalCfp", uc.totalCfp);   // v7.2: mai "totalCfp": 0 per cio' che non e' misurato
-                    ucMap.put("measurable", uc.measurable);
-                    if (uc.composite) ucMap.put("composite", true);
-                    if (uc.role != null) ucMap.put("role", uc.role);
-                    List<Object> fpList = new ArrayList<>();
-                    for (FunctionalProcessReport fp : uc.functionalProcesses) {
-                        Map<String, Object> fpMap = new LinkedHashMap<>();
-                        fpMap.put("fpId", fp.fpId);
-                        fpMap.put("fpName", fp.fpName);
-                        fpMap.put("triggeringEvent", fp.triggeringEvent);
-                        if (fp.totalCfp > 0) {
-                            fpMap.put("entry", fp.entryCount);
-                            fpMap.put("exit", fp.exitCount);
-                            fpMap.put("read", fp.readCount);
-                            fpMap.put("write", fp.writeCount);
-                            fpMap.put("totalCfp", fp.totalCfp);
-                        }
-                        fpMap.put("warning", fp.warning);
-                        if (fp.note != null) fpMap.put("note", fp.note);
-                        fpList.add(fpMap);
-                    }
-                    ucMap.put("functionalProcesses", fpList);
-                    ucList.add(ucMap);
-                }
-                areaMap.put("useCases", ucList);
-                areaList.add(areaMap);
-            }
-            root.put("functionalAreas", areaList);
-            return root;
-        }
     }
 
     /** v5.0 - Totale CFP di UNA area funzionale e dei suoi use case. */

@@ -640,11 +640,6 @@ public final class UseCaseDiagramGenerator {
                 + ".");
     }
 
-    /** v8.2 - L'elemento VP (gia' registrato in questa sessione) di uno use case, o null. */
-    public IUseCase useCaseElement(String ucId) {
-        return useCaseElements.get(ucId);
-    }
-
     /** Scorciatoia "a lotto": begin + appendUseCase per ogni use case + finish. */
     public void generate(CosmicJsonModel model) {
         begin(model.projectName);
@@ -2144,7 +2139,7 @@ public final class UseCaseDiagramGenerator {
     }
 
     /** v9.4 - Calcolo immediato della caption di un connettore: visibile, dimensione, posizione. */
-    private static void computeCaption(IDiagramElement connector) {
+    static void computeCaption(IDiagramElement connector) {
         if (connector == null) return;
         try {
             invokePublic(connector, "setShowCaption", Boolean.TRUE);

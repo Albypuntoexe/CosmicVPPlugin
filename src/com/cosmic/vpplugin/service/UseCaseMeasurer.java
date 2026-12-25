@@ -211,11 +211,6 @@ public final class UseCaseMeasurer {
         return objectCatalog;
     }
 
-    /** v8.0 - Lo scenario di sezione misurato sullo use case {@code id}, o null. */
-    public UseCaseChunk.SectionScenario hostedSectionOf(String id) {
-        return hostedSection.get(id);
-    }
-
     // ======================================================================
     // Criteri strutturali (relazioni del modello e testo della tabella, mai i nomi)
     // ======================================================================
@@ -471,6 +466,7 @@ public final class UseCaseMeasurer {
     private IncludedMovements.Report insertIncluded(final UseCaseChunk chunk, FunctionalProcess body, List<String> notes) throws InterruptedException {
         final Map<String, FunctionalProcess> resolved = new HashMap<>();
         final Map<String, String> idByTarget = new HashMap<>();
+        final Map<String, List<String>> foreign = new HashMap<>();
         for (SubProcess sp : body.subProcesses) {
             String target = UseCaseChunk.includeTargetOf(sp.description);
             if (target == null || resolved.containsKey(target)) continue;
@@ -479,9 +475,13 @@ public final class UseCaseMeasurer {
             if (inc != null && !inc.id.equals(chunk.id) && !visiting.contains(inc.id)) b = bodyOf(inc.id);
             else if (inc != null) b = bodies.get(inc.id);     // ospite di uno scenario di sezione: il suo corpo e' gia' pronto
             resolved.put(target, b);
-            if (inc != null) idByTarget.put(target, inc.id);
+            if (inc == null) continue;
+            idByTarget.put(target, inc.id);
+            List<String> others = new ArrayList<>(inc.primaryActors);
+            others.removeIf(a -> chunk.primaryActors.isEmpty() || chunk.primaryActors.stream().anyMatch(a::equalsIgnoreCase));
+            foreign.put(inc.id, others);
         }
-        return IncludedMovements.insert(body, resolved::get, ref -> idByTarget.getOrDefault(ref, ref), notes);
+        return IncludedMovements.insert(body, resolved::get, ref -> idByTarget.getOrDefault(ref, ref), id -> foreign.getOrDefault(id, new ArrayList<>()), notes);
     }
 
     /**
@@ -567,6 +567,7 @@ public final class UseCaseMeasurer {
         Set<String> own = new HashSet<>();              // i passi inseriti o ereditati sono passi di QUESTO processo (unita' unica)
         for (SubProcess sp : fp.subProcesses) if (sp.inlinedFrom != null) own.add(sp.inlinedFrom);
         fp.triggeringEvent = triggeringEventOf(fp);
+        CosmicMicroLoop.clockTick(fp, notes);
         CosmicMicroLoop.repairMissingEntry(fp, own, notes);
         CosmicMicroLoop.dropUnsourcedExits(fp, notes);
         CosmicMicroLoop.dropExitsToClock(fp, o.chunk.meta.entryCondition, o.chunk.primaryActors, notes);

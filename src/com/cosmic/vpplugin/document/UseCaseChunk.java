@@ -241,18 +241,6 @@ public final class UseCaseChunk {
         this.sentenceCount = count;
     }
 
-    /** v6.0 - Copia di questo chunk con le relazioni &lt;&lt;extend&gt;&gt; risolte (i chunk sono immutabili). */
-    public UseCaseChunk withExtendsRefs(List<ExtendRef> refs) {
-        return new UseCaseChunk(index, id, name, reference, subsystem, functionalAreaRef, functionalAreaName,
-                primaryActors, includedIds, declaredExtensionPoints, refs, scenarioLines, meta);
-    }
-
-    /** v7.0 - Copia di questo chunk con i metadati della tabella (descrizione, entry condition, generalizzazione). */
-    public UseCaseChunk withMeta(Meta newMeta) {
-        return new UseCaseChunk(index, id, name, reference, subsystem, functionalAreaRef, functionalAreaName,
-                primaryActors, includedIds, declaredExtensionPoints, extendsRefs, scenarioLines, newMeta);
-    }
-
     /**
      * v7.0 - Copia di questo chunk con uno scenario diverso (stessa identita'). Serve a misurare lo scenario ESPANSO (frammenti inclusi
      * sostituiti al punto di include, requisiti ereditati dal genitore astratto) senza toccare il chunk originale, che resta quello

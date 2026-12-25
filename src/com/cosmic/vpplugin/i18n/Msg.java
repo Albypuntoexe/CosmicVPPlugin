@@ -26,6 +26,11 @@ public final class Msg {
     /** "it" o "en". */
     public static String language() { return bundle == ENGLISH ? "en" : "it"; }
 
+    /** Un numero grande con i separatori della lingua: 2.600.000. */
+    public static String number(long n) {
+        return java.text.NumberFormat.getIntegerInstance(bundle == ENGLISH ? java.util.Locale.ENGLISH : java.util.Locale.ITALY).format(n);
+    }
+
     /** Il testo della chiave; una chiave sconosciuta torna com'e' (si vede subito, e un test la cerca). */
     public static String get(String key, Object... args) {
         String text = bundle.containsKey(key) ? bundle.getString(key) : key;

@@ -531,6 +531,10 @@ public final class CosmicMicroLoop {
                     && ("E".equals(m.type) || hint.user == StepAnalyzer.UserStep.CONTROL && StepAnalyzer.isOnlyControl(s.text))) {
                 why = hint.user == StepAnalyzer.UserStep.CLICK_OPENS
                         ? Msg.get("note.why.opens") : Msg.get("note.why.control");
+            } else if (StepAnalyzer.onlyReturnsTo(s.text)) {
+                why = Msg.get("note.why.returns");
+            } else if (!"E".equals(m.type) && StepAnalyzer.onlyConsults(s.text) && StepAnalyzer.hasActorSubject(s.text, knownActorCells)) {
+                why = Msg.get("note.why.consults");
             } else if (hint.user == null && StepAnalyzer.isOnlyControl(s.text) && StepAnalyzer.hasActorSubject(s.text, knownActorCells)) {
                 why = Msg.get("note.why.controlOf", s.actorHint);
             } else if (("E".equals(m.type) || "X".equals(m.type)) && !StepAnalyzer.isSystemStep(s.actorHint, s.text)
@@ -551,6 +555,8 @@ public final class CosmicMicroLoop {
             }
             String replying = StepAnalyzer.replyingComponent(s.text, requestedComponents);
             if (replying != null) return new Movement(replying, "E", m.dataGroup, m.objectOfInterest);
+            String answering = "X".equals(m.type) ? StepAnalyzer.whoReplies(s.text) : null;
+            if (answering != null) return new Movement(answering, "E", m.dataGroup, m.objectOfInterest);
             return m;
         }
 
@@ -978,6 +984,29 @@ public final class CosmicMicroLoop {
             dropped++;
         }
         return dropped;
+    }
+
+    /** "The system timer ticks and ...": chi scatta, e il fatto che scatta. */
+    private static final Pattern TICK = Pattern.compile("(?i)^(?:the\\s+|a\\s+)?((?:[a-z]+\\s+){0,2}?(?:timer|clock))\\s+ticks?\\b");
+
+    /**
+     * P-10.1.79 - Lo scatto di un orologio che avvia il processo e' una Entry dell'orologio, anche se la risposta del modello non ne ha una: "For
+     * clock-ticks that are triggering events identify an Entry from a functional user, in this case the Clock." ([MM] Part 2, guida alla RULE 16;
+     * [UML20] R36 e R43). Dice solo che e' ora, quindi il suo data group e' lo scatto ("Clock tick" / "Clock", come negli esperti) e non si confonde
+     * con un dato che l'orologio manda dopo.
+     */
+    static void clockTick(FunctionalProcess fp, List<String> notes) {
+        for (SubProcess sp : fp.subProcesses) {
+            if (sp.description == null || sp.description.trim().isEmpty() || com.cosmic.vpplugin.document.UseCaseChunk.callTargetOf(sp.description) != null) continue;
+            Matcher m = TICK.matcher(sp.description.trim());
+            if (sp.unmeasured || sp.manuallyEdited || !m.find() || sp.dataMovementType != null && !"E".equals(sp.dataMovementType)) return;
+            if (sp.dataMovementType == null) notes.add(Msg.get("note.clockTick", sp.step, abbreviate(sp.description, 60)));
+            sp.dataMovementType = "E";
+            sp.dataGroup = "Clock tick";
+            sp.objectOfInterest = "Clock";
+            if (blank(sp.functionalUser)) sp.functionalUser = com.cosmic.vpplugin.document.ActorCatalog.displayName(m.group(1));
+            return;                                                          // solo il primo passo: l'evento scatenante
+        }
     }
 
     /** v8.0 (P-7.5.8) - Entry Condition temporale: il processo e' avviato da un orologio ("At 00:00 every day", "every month", "daily"...). */

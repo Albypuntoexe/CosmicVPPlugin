@@ -3,6 +3,8 @@ package com.cosmic.vpplugin.ui;
 import com.cosmic.vpplugin.document.LlmStructureReader.ListedUseCase;
 import com.cosmic.vpplugin.i18n.Msg;
 import com.cosmic.vpplugin.service.MeasurementScope;
+import com.cosmic.vpplugin.service.Pace;
+import com.cosmic.vpplugin.service.RunClock;
 
 import javax.swing.BorderFactory;
 import javax.swing.JButton;
@@ -29,7 +31,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.function.Consumer;
-import java.util.function.IntToLongFunction;
+import java.util.function.IntFunction;
 import java.util.function.Supplier;
 
 /**
@@ -49,9 +51,9 @@ final class MeasurementScopeDialog {
      * Mostra il dialogo modale; null se l'utente annulla l'analisi.
      *
      * @param proposed le caselle e la versione di partenza
-     * @param estimate quanti ms servono per misurare N use case; -1 = non si sa ancora
+     * @param estimate quanto dura e quanto costa misurare N use case
      */
-    static MeasurementScope choose(Component parent, List<ListedUseCase> useCases, MeasurementScope proposed, IntToLongFunction estimate) {
+    static MeasurementScope choose(Component parent, List<ListedUseCase> useCases, MeasurementScope proposed, IntFunction<Pace.Estimate> estimate) {
         Window owner = parent == null ? null : (parent instanceof Window ? (Window) parent : javax.swing.SwingUtilities.getWindowAncestor(parent));
         JDialog d = new JDialog(owner, Msg.get("scope.title"), java.awt.Dialog.ModalityType.APPLICATION_MODAL);
         final MeasurementScope[] result = {null};
@@ -69,8 +71,23 @@ final class MeasurementScopeDialog {
         return result[0];
     }
 
+    private static String timeText(Pace.Estimate e) {
+        return e.ms < 0 ? Msg.get("scope.time.unknown") : Msg.get("scope.time", RunClock.about(e.ms));
+    }
+
+    private static String costText(Pace.Estimate e) {
+        return e.cost == null ? " " : Msg.get(e.own ? "scope.cost" : "scope.cost.typical", round(e.cost[0]), round(e.cost[1]), round(e.cost[2]));
+    }
+
+    /** Due cifre bastano: e' una stima. */
+    private static String round(long n) {
+        long unit = 1;
+        while (n / unit >= 100) unit *= 10;
+        return Msg.number((n + unit / 2) / unit * unit);
+    }
+
     /** Il contenuto, senza finestra; {@code done} riceve la scelta, o null se si annulla. */
-    static JPanel content(List<ListedUseCase> useCases, MeasurementScope proposed, IntToLongFunction estimate, JButton ok, Consumer<MeasurementScope> done) {
+    static JPanel content(List<ListedUseCase> useCases, MeasurementScope proposed, IntFunction<Pace.Estimate> estimate, JButton ok, Consumer<MeasurementScope> done) {
         Choice choice = new Choice(useCases, proposed.positions);
         UseCases rows = new UseCases(choice);
         Sections sections = new Sections(choice);
@@ -81,7 +98,7 @@ final class MeasurementScopeDialog {
         JLabel info = new JLabel("<html><body style='width:640px'>" + Msg.get("scope.info", useCases.size(), Msg.get("report.purpose.value"))
                 + (proposed.positions.size() < useCases.size() ? "<br><br>" + Msg.get("scope.last") : "") + "</body></html>");
         info.setBorder(BorderFactory.createEmptyBorder(8, 8, 8, 8));
-        JLabel count = new JLabel(), time = UiKit.hint(" ");
+        JLabel count = new JLabel(), time = UiKit.hint(" "), cost = UiKit.hint(" ");     // due righe: su una sola il costo usciva dalla finestra
         count.setFont(count.getFont().deriveFont(Font.BOLD));
         JTextField version = new JTextField(proposed.softwareVersion), search = new JTextField(20);
         TextUndo.install(version);
@@ -91,8 +108,9 @@ final class MeasurementScopeDialog {
             MeasurementScope s = now.get();
             int n = choice.selectedCount();
             count.setText(Msg.get("scope.count", n, useCases.size()) + (s.softwareVersion.isEmpty() ? ". " + Msg.get("scope.needVersion") : ""));
-            long ms = n == 0 ? -1 : estimate.applyAsLong(n);
-            time.setText(n == 0 ? " " : ms < 0 ? Msg.get("scope.time.unknown") : Msg.get("scope.time", TimeText.about(ms)));
+            Pace.Estimate e = n == 0 ? null : estimate.apply(n);
+            time.setText(e == null ? " " : timeText(e));
+            cost.setText(e == null ? " " : costText(e));
             ok.setEnabled(s.complete());
         };
         choice.changed = () -> {
@@ -143,6 +161,7 @@ final class MeasurementScopeDialog {
         numbers.setBorder(BorderFactory.createEmptyBorder(6, 8, 6, 8));
         numbers.add(count, BorderLayout.NORTH);
         numbers.add(time, BorderLayout.CENTER);
+        numbers.add(cost, BorderLayout.SOUTH);
         JPanel south = new JPanel(new BorderLayout());
         south.add(software, BorderLayout.NORTH);
         south.add(numbers, BorderLayout.CENTER);

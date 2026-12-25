@@ -7,6 +7,7 @@ import com.cosmic.vpplugin.generator.MeasureDiagramPlanner.ClassPlan;
 import com.cosmic.vpplugin.generator.MeasureDiagramPlanner.ContextPlan;
 import com.cosmic.vpplugin.generator.MeasureDiagramPlanner.User;
 import com.vp.plugin.DiagramManager;
+import com.vp.plugin.diagram.ICaptionUIModel;
 import com.vp.plugin.diagram.IConnectorUIModel;
 import com.vp.plugin.diagram.IDiagramElement;
 import com.vp.plugin.diagram.IDiagramUIModel;
@@ -14,7 +15,6 @@ import com.vp.plugin.diagram.IShapeUIModel;
 import com.vp.plugin.diagram.format.LineStyle;
 import com.vp.plugin.diagram.shape.IClassUIModel;
 import com.vp.plugin.model.IClass;
-import com.vp.plugin.model.IInformationFlow;
 import com.vp.plugin.model.IModelElement;
 import com.vp.plugin.model.IPackage;
 import com.vp.plugin.model.ISimpleRelationship;
@@ -48,7 +48,20 @@ public final class MeasureDiagramGenerator {
 
     /** I testi del disegno, nella lingua dell'interfaccia. */
     public static final class Texts {
-        public String title, note, boundary, storage, data;
+        public String title, note, boundary, storage;
+    }
+
+    /** Una classe come si vede sul diagramma. */
+    public static final class ClassView {
+        public final String shapeId, classId;
+        public final int x, y;
+
+        public ClassView(String shapeId, String classId, int x, int y) {
+            this.shapeId = shapeId;
+            this.classId = classId;
+            this.x = x;
+            this.y = y;
+        }
     }
 
     private final DiagramManager diagrams;
@@ -92,20 +105,12 @@ public final class MeasureDiagramGenerator {
             IClassUIModel software = box(diagram, boundary, "software", plan.system, plan.software);
             style(() -> software.getLineModel().setWeight(3f));
             IClassUIModel storage = plan.storage == null ? null : box(diagram, boundary, "persistent storage", texts.storage, plan.storage);
-            IModelElement data = create(IModelElementFactory.MODEL_TYPE_INFORMATION_ITEM, texts.data, home);
             Map<User, IDiagramElement> users = new HashMap<>();
-            for (User u : plan.users) {
-                IClassUIModel v = box(diagram, home, "functional user", u.name, u);
-                style(() -> {
-                    v.setPresentationOption(IShapeUIModel.PRESENTATION_OPTION_PRIMITIVE);
-                    v.setPrimitiveShapeType(IShapeUIModel.PRIMITIVE_SHAPE_TYPE_ROUNDED_RECTANGLE);
-                });
-                users.put(u, v);
-            }
+            for (User u : plan.users) users.put(u, box(diagram, home, "functional user", u.name, u));      // con gli angoli arrotondati VP non scrive il nome
             for (Arrow a : plan.arrows) {
                 IDiagramElement other = a.user == null ? storage : users.get(a.user);
                 boolean toSoftware = a.type == MeasureDiagramPlanner.E || a.type == MeasureDiagramPlanner.R;
-                if (!flow(diagram, home, data, a, toSoftware ? other : software, toSoftware ? software : other)) throw new IllegalStateException("freccia rifiutata da VP: " + a.text());
+                flow(diagram, home, a, toSoftware ? other : software, toSoftware ? software : other);
             }
             return diagram;
         } catch (RuntimeException e) {
@@ -113,56 +118,53 @@ public final class MeasureDiagramGenerator {
         }
     }
 
-    /** Un InformationFlow ([OMG] 20.1); se VP non lo accetta fra due classi, una Dependency con uno stereotipo nostro: «flow» e' una parola chiave riservata (allegato C). */
-    private boolean flow(IDiagramUIModel diagram, IModelElement home, IModelElement data, Arrow a, IDiagramElement from, IDiagramElement to) {
+    /**
+     * Una Dependency con uno stereotipo nostro («flow» e' una parola chiave riservata, allegato C). Un InformationFlow ([OMG] 20.1) direbbe meglio la
+     * stessa cosa, ma VP 18.1 ne scrive solo «flow»: il numero di CFP non si leggerebbe (P-10.1.112).
+     */
+    private void flow(IDiagramUIModel diagram, IModelElement home, Arrow a, IDiagramElement from, IDiagramElement to) {
         Point[] points = {point(a.from), point(a.to)};
-        for (String type : new String[]{IModelElementFactory.MODEL_TYPE_INFORMATION_FLOW, IModelElementFactory.MODEL_TYPE_DEPENDENCY}) {
-            IModelElement m = null;
-            try {
-                m = create(type, a.text(), home);
-                final IModelElement flow = m;
-                if (flow instanceof IInformationFlow) style(() -> ((IInformationFlow) flow).addConveyed(data));      // almeno uno: 20.2, conveyed [1..*]
-                else flow.addStereotype("data movement");
-                ((ISimpleRelationship) m).setFrom(from.getModelElement());
-                ((ISimpleRelationship) m).setTo(to.getModelElement());
-                IDiagramElement c = diagrams.createConnector(diagram, m, from, to, points);
-                if (c != null) {
-                    if (c instanceof IConnectorUIModel) {
-                        IConnectorUIModel cm = (IConnectorUIModel) c;
-                        cm.setConnectorStyle(IConnectorUIModel.CS_OBLIQUE);
-                        style(() -> UseCaseDiagramGenerator.pinEnds(cm, points));
-                        style(() -> cm.getCaptionUIModel().setBounds(a.label.x, a.label.y, a.label.w, a.label.h));
-                    }
-                    return true;
-                }
-            } catch (RuntimeException e) {
-                log.accept("Freccia '" + a.text() + "' come " + type + ": " + e);
-            }
-            if (m != null) quietly(m::delete);
-        }
-        return false;
+        IModelElement m = create(IModelElementFactory.MODEL_TYPE_DEPENDENCY, a.text(), home);
+        m.addStereotype(MeasureDiagramPlanner.MOVEMENT);
+        ((ISimpleRelationship) m).setFrom(from.getModelElement());
+        ((ISimpleRelationship) m).setTo(to.getModelElement());
+        IDiagramElement c = diagrams.createConnector(diagram, m, from, to, points);
+        if (c == null) throw new IllegalStateException("freccia rifiutata da VP: " + a.text());
+        if (!(c instanceof IConnectorUIModel)) return;
+        IConnectorUIModel cm = (IConnectorUIModel) c;
+        cm.setConnectorStyle(IConnectorUIModel.CS_OBLIQUE);
+        style(() -> UseCaseDiagramGenerator.pinEnds(cm, points));
+        style(() -> label(cm, a.label));
+    }
+
+    /** VP calcola quanto e' grande la scritta; il plugin sceglie solo dove sta il suo centro. */
+    private static void label(IConnectorUIModel c, Box at) {
+        UseCaseDiagramGenerator.computeCaption(c);
+        ICaptionUIModel caption = c.getCaptionUIModel();
+        int w = Math.max(caption.getWidth(), at.w), h = Math.max(caption.getHeight(), at.h);
+        caption.setBounds((int) at.cx() - w / 2, (int) at.cy() - h / 2, w, h);
     }
 
     /** Riscrive i CFP sulle frecce; false se il disegno non ha piu' tutte le sue parti. */
     private static boolean rewrite(ContextPlan plan, Texts texts, IDiagramUIModel diagram) {
-        List<IModelElement> found = new ArrayList<>();
+        List<IConnectorUIModel> found = new ArrayList<>();
         IModelElement note = null;
         for (IDiagramElement e : elements(diagram)) if (NOTE_NAME.equals(nameOf(e))) note = e.getModelElement();
         for (Arrow a : plan.arrows) {
             boolean toSoftware = a.type == MeasureDiagramPlanner.E || a.type == MeasureDiagramPlanner.R;
-            IModelElement flow = null;
+            IConnectorUIModel flow = null;
             for (IDiagramElement e : elements(diagram)) {
                 if (!(e instanceof IConnectorUIModel) || !(e.getModelElement() instanceof ISimpleRelationship)) continue;
                 ISimpleRelationship r = (ISimpleRelationship) e.getModelElement();
                 IModelElement other = toSoftware ? r.getFrom() : r.getTo();
                 String prefix = a.text().substring(0, a.text().indexOf(' '));
-                if (other != null && String.valueOf(r.getName()).startsWith(prefix) && (a.user == null || a.user.name.equals(other.getName()))) flow = r;
+                if (other != null && String.valueOf(r.getName()).startsWith(prefix) && (a.user == null || a.user.name.equals(other.getName()))) flow = (IConnectorUIModel) e;
             }
             if (flow == null) return false;
             found.add(flow);
         }
         if (note == null) return false;
-        for (int i = 0; i < found.size(); i++) found.get(i).setName(plan.arrows.get(i).text());
+        for (int i = 0; i < found.size(); i++) found.get(i).getModelElement().setName(plan.arrows.get(i).text());
         note.setDescription(texts.note);
         return true;
     }
@@ -174,12 +176,13 @@ public final class MeasureDiagramGenerator {
      *
      * @param known id della classe in VP -&gt; chiave dell'oggetto; esce aggiornata
      * @param was   le righe della misura di ogni classe all'ultimo disegno, per riconoscere un oggetto che ha cambiato nome
+     * @param spots oggetto -&gt; dove stava la sua classe (x, y): se torna, torna li'
      */
-    public IDiagramUIModel classes(ClassPlan plan, Texts texts, IDiagramUIModel existing, Map<String, String> known, Map<String, ? extends Set<?>> was) {
+    public IDiagramUIModel classes(ClassPlan plan, Texts texts, IDiagramUIModel existing, Map<String, String> known, Map<String, ? extends Set<?>> was, Map<String, int[]> spots) {
         IDiagramUIModel diagram = existing;
         IPackage home = null;
         Map<String, String> now = new LinkedHashMap<>();
-        Map<String, IClassUIModel> views = new LinkedHashMap<>();
+        Map<String, IClassUIModel> views = new LinkedHashMap<>(), others = new LinkedHashMap<>();
         try {
             IDiagramElement note = null;
             int bottom = 0;
@@ -189,8 +192,11 @@ public final class MeasureDiagramGenerator {
                 for (IDiagramElement e : elements(diagram)) {
                     if (e instanceof IShapeUIModel) bottom = Math.max(bottom, e.getY() + e.getHeight());
                     if (NOTE_NAME.equals(nameOf(e))) note = e;
-                    if (e instanceof IClassUIModel && known.containsKey(e.getModelElement().getId())) views.put(e.getModelElement().getId(), (IClassUIModel) e);
+                    if (!(e instanceof IClassUIModel) || e.getModelElement() == null) continue;
+                    Map<String, IClassUIModel> in = known.containsKey(e.getModelElement().getId()) ? views : others;
+                    in.putIfAbsent(e.getModelElement().getId(), (IClassUIModel) e);
                 }
+                adopt(plan, known, views, others);
                 if (views.isEmpty()) clear(diagram);
                 else home = views.values().iterator().next().getModelElement().getParent() instanceof IPackage
                         ? (IPackage) views.values().iterator().next().getModelElement().getParent() : null;
@@ -210,7 +216,14 @@ public final class MeasureDiagramGenerator {
                 fill(c, b);
                 if (v == null) {
                     Box at = b;
-                    if (!fresh) {                                                // un oggetto nuovo: sotto a quello che c'e' gia'
+                    int[] spot = spots.get(b.key);
+                    if (!fresh && spot != null && free(diagram, spot, b)) {      // un oggetto che era gia' nel diagramma: dov'era
+                        at = new Box();
+                        at.x = spot[0];
+                        at.y = spot[1];
+                        at.w = b.w;
+                        at.h = b.h;
+                    } else if (!fresh) {                                         // un oggetto nuovo: sotto a quello che c'e' gia'
                         if (x > MeasureDiagramPlanner.MARGIN && x + b.w > plan.width) {
                             x = MeasureDiagramPlanner.MARGIN;
                             next = below;
@@ -225,11 +238,11 @@ public final class MeasureDiagramGenerator {
                     }
                     v = plain((IClassUIModel) shape(diagram, c, at));
                 } else {                                                         // dov'e', al piu' piu' grande
-                    int w = Math.max(v.getWidth(), MeasureDiagramPlanner.widthOf(b)), h = Math.max(v.getHeight(), MeasureDiagramPlanner.heightOf(b));
+                    int w = Math.max(v.getWidth(), MeasureDiagramPlanner.widthOf(b)), h = Math.max(v.getHeight(), MeasureDiagramPlanner.heightOf(b, w));
                     if (w != v.getWidth() || h != v.getHeight()) v.setBounds(v.getX(), v.getY(), w, h);
                 }
                 showGroups(v, c);
-                v.setRequestResetCaption(true);
+                caption(v);
                 now.put(c.getId(), b.key);
             }
             known.clear();
@@ -239,6 +252,46 @@ public final class MeasureDiagramGenerator {
             if (!views.isEmpty()) throw e;                                       // c'e' il lavoro di chi misura: il diagramma resta com'e'
             return failed(texts.title, e, home, diagram);
         }
+    }
+
+    /**
+     * Le classi che il plugin non conosce ma che portano il nome di un oggetto rimasto senza classe: dopo un Ctrl+Z in VP, o in un progetto riaperto,
+     * la classe di prima torna con un altro id, e farne una nuova la mostrerebbe due volte (P-10.1.114).
+     */
+    private static void adopt(ClassPlan plan, Map<String, String> known, Map<String, IClassUIModel> views, Map<String, IClassUIModel> others) {
+        Set<String> drawn = new HashSet<>();
+        for (String id : views.keySet()) drawn.add(known.get(id));
+        for (ClassBox b : plan.classes) {
+            if (drawn.contains(b.key)) continue;
+            for (Map.Entry<String, IClassUIModel> o : others.entrySet()) {
+                String name = nameOf(o.getValue());
+                if (views.containsKey(o.getKey()) || name == null || !b.key.equals(MeasureDiagramPlanner.objectKey(name))) continue;
+                known.put(o.getKey(), b.key);
+                views.put(o.getKey(), o.getValue());
+                break;
+            }
+        }
+    }
+
+    private static boolean free(IDiagramUIModel diagram, int[] at, Box size) {
+        for (IDiagramElement e : elements(diagram)) {
+            if (e instanceof IShapeUIModel && at[0] < e.getX() + e.getWidth() && e.getX() < at[0] + size.w && at[1] < e.getY() + e.getHeight() && e.getY() < at[1] + size.h) return false;
+        }
+        return true;
+    }
+
+    /** Le classi che si vedono sul diagramma; una classe con due forme compare due volte. */
+    public static List<ClassView> classViews(IDiagramUIModel diagram) {
+        List<ClassView> out = new ArrayList<>();
+        for (IDiagramElement e : elements(diagram)) {
+            if (e instanceof IClassUIModel && e.getModelElement() != null) out.add(new ClassView(e.getId(), e.getModelElement().getId(), e.getX(), e.getY()));
+        }
+        return out;
+    }
+
+    /** Toglie una forma dal diagramma e lascia la sua classe nel modello. */
+    public static void removeView(IDiagramUIModel diagram, String shapeId) {
+        for (IDiagramElement e : elements(diagram)) if (e.getId() != null && e.getId().equals(shapeId)) quietly(e::deleteViewOnly);
     }
 
     /** Ogni oggetto con la sua classe: per chiave, altrimenti quella che descriveva piu' righe in comune (l'oggetto ha cambiato nome). */
@@ -296,7 +349,7 @@ public final class MeasureDiagramGenerator {
                 groups.setName(DATA_GROUP);
                 groups.setType(ITaggedValue.TYPE_MULTI_LINE_TEXT);
             }
-            groups.setValue(String.join(",\n", b.groups));
+            groups.setValue(String.join(MeasureDiagramPlanner.SEPARATOR, b.groups));
             CosmicProfile.bind(groups, st, DATA_GROUP);
         }
         c.setDescription(b.total() + " CFP: " + b.cfp[0] + " E, " + b.cfp[1] + " X, " + b.cfp[2] + " R, " + b.cfp[3] + " W. " + String.join(", ", b.useCases));
@@ -366,8 +419,14 @@ public final class MeasureDiagramGenerator {
         IModelElement c = create(IModelElementFactory.MODEL_TYPE_CLASS, name, parent);
         stereotype(c, stereotype);
         IClassUIModel v = plain((IClassUIModel) shape(diagram, c, at));
-        v.setRequestResetCaption(true);
+        caption(v);
         return v;
+    }
+
+    /** Il testo della forma: subito, perche' su un diagramma aperto VP non esegue la richiesta differita (P-10.1.110), e di nuovo alla prossima apertura. */
+    private static void caption(IDiagramElement v) {
+        UseCaseDiagramGenerator.refreshCaption(v);
+        v.setRequestResetCaption(true);
     }
 
     /** Il rettangolo della notazione UML: con «entity» VP disegnerebbe un cerchio senza nome. */
@@ -400,7 +459,7 @@ public final class MeasureDiagramGenerator {
     }
 
     private static IDiagramElement[] elements(IDiagramUIModel diagram) {
-        IDiagramElement[] all = diagram.toDiagramElementArray();
+        IDiagramElement[] all = diagram == null ? null : diagram.toDiagramElementArray();
         return all == null ? new IDiagramElement[0] : all;
     }
 

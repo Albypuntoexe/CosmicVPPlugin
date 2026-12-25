@@ -2,6 +2,7 @@ package com.cosmic.vpplugin.ui;
 
 import com.cosmic.vpplugin.i18n.Msg;
 import com.cosmic.vpplugin.service.CosmicAiService;
+import com.cosmic.vpplugin.service.ModelTrial;
 import com.cosmic.vpplugin.settings.CosmicSettings;
 import com.vp.plugin.ApplicationManager;
 import com.vp.plugin.VPProductInfo;
@@ -58,12 +59,19 @@ final class SettingsPanel {
     private final Supplier<Component> dialogParent;
     private final Runnable onLanguageChanged;
     private JComponent root;
+    private final Supplier<File> document;
+    private final JButton trialButton = button("trial.start", "trial.start.tip", this::tryModel);
+    private boolean trying;
 
-    /** @param onLanguageChanged riapre il pannello nella lingua nuova */
-    SettingsPanel(Runnable onRemoveData, Runnable onLanguageChanged, Supplier<Component> dialogParent) {
+    /**
+     * @param onLanguageChanged riapre il pannello nella lingua nuova
+     * @param document          il documento scelto, o null: la prova del modello dice quanto durerebbe
+     */
+    SettingsPanel(Runnable onRemoveData, Runnable onLanguageChanged, Supplier<Component> dialogParent, Supplier<File> document) {
         this.onRemoveData = onRemoveData;
         this.onLanguageChanged = onLanguageChanged;
         this.dialogParent = dialogParent;
+        this.document = document;
     }
 
     JComponent component() {
@@ -109,6 +117,7 @@ final class SettingsPanel {
         g.field("set.apiKey", CosmicSettings.API_KEY, key, showKey);
         modelBox.setEditable(true);
         g.field("set.model", CosmicSettings.MODEL, modelBox, button("set.test", "set.test.tip", this::testConnection));
+        g.wide(row(trialButton));
         g.wide(connectionStatus);
         return g.panel;
     }
@@ -129,6 +138,7 @@ final class SettingsPanel {
         g.check("set.classes", CosmicSettings.CLASS_DIAGRAM);
         g.field("set.activity", CosmicSettings.ACTIVITY_DIAGRAMS, new Choice(new String[]{"all", "demand", "none"},
                 new String[]{"set.activity.all", "set.activity.demand", "set.activity.none"}), null);
+        g.wide(UiKit.hint(Msg.get("set.diagrams.free")));
         return g.panel;
     }
 
@@ -261,6 +271,35 @@ final class SettingsPanel {
         });
     }
 
+    /** Prova il modello scelto; durante la prova lo stesso pulsante la interrompe. */
+    private void tryModel() {
+        if (trying) {
+            CosmicAiService.getInstance().stopTrial();
+            return;
+        }
+        CosmicSettings.Snapshot s = fromForm(connectionStatus);
+        if (s == null) return;
+        if (s.hasApiKey() && JOptionPane.showConfirmDialog(dialogParent.get(), Msg.get("trial.cost"), Msg.get("trial.start"), JOptionPane.OK_CANCEL_OPTION) != JOptionPane.OK_OPTION) return;
+        trying(true);
+        CosmicAiService.getInstance().tryModel(s, document.get(), text -> trialSays(Theme.text(), text), (text, verdict) -> {
+            trying(false);
+            trialSays(verdict == ModelTrial.Verdict.GOOD ? Theme.goodText() : verdict == ModelTrial.Verdict.SLOW ? Theme.text() : Theme.errorText(), text);
+        }, error -> {
+            trying(false);
+            trialSays(error == null ? Theme.text() : Theme.errorText(), error == null ? Msg.get("trial.stopped") : error);
+        });
+    }
+
+    private void trying(boolean on) {
+        trying = on;
+        trialButton.setText(Msg.get(on ? "trial.stop" : "trial.start"));
+    }
+
+    void trialSays(Color color, String text) {
+        connectionStatus.setForeground(color);
+        connectionStatus.setText(UiKit.html(text));
+    }
+
     private CosmicSettings.Snapshot fromForm(JLabel errorLabel) {
         try {
             return CosmicSettings.of(CosmicSettings.validate(form()));
@@ -344,8 +383,27 @@ final class SettingsPanel {
 
     // ------------------------------------------------------------------ costruzione
 
+    /** Un'etichetta alta quanto serve al suo testo nella larghezza che ha (P-10.1.126): da sola una JLabel chiede sempre una riga e taglia il resto. */
     private static JLabel wrapped() {
-        return new JLabel(" ");
+        return new JLabel(" ") {
+            @Override
+            public Dimension getPreferredSize() {
+                javax.swing.text.View text = (javax.swing.text.View) getClientProperty(javax.swing.plaf.basic.BasicHTML.propertyKey);
+                if (text == null || getWidth() <= 0) return super.getPreferredSize();
+                text.setSize(getWidth(), 0);
+                return new Dimension(40, (int) Math.ceil(text.getPreferredSpan(javax.swing.text.View.Y_AXIS)));
+            }
+
+            @Override
+            public Dimension getMinimumSize() { return getPreferredSize(); }
+
+            @Override
+            public void setBounds(int x, int y, int width, int height) {
+                boolean wider = width != getWidth();
+                super.setBounds(x, y, width, height);
+                if (wider) revalidate();
+            }
+        };
     }
 
     private static JPanel row(JComponent... components) {

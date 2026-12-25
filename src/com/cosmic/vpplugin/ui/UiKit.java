@@ -98,6 +98,14 @@ final class UiKit {
         return all;
     }
 
+    /** {@code s} se sta in {@code width} pixel, altrimenti le sue prime lettere e i puntini. */
+    static String shorten(String s, java.awt.FontMetrics m, int width) {
+        if (m.stringWidth(s) <= width) return s;
+        int n = s.length();
+        while (n > 1 && m.stringWidth(s.substring(0, n) + "…") > width) n--;
+        return s.substring(0, n).trim() + "…";
+    }
+
     static Graphics2D smooth(Graphics g) {
         Graphics2D g2 = (Graphics2D) g.create();
         g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);

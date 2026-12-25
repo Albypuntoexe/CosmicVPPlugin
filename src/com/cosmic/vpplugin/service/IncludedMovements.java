@@ -61,6 +61,16 @@ public final class IncludedMovements {
      */
     public static Report insert(FunctionalProcess caller, Function<String, FunctionalProcess> bodyOf, Function<String, String> idOf,
                                 List<String> notes) {
+        return insert(caller, bodyOf, idOf, id -> java.util.Collections.<String>emptyList(), notes);
+    }
+
+    /**
+     * @param foreignUsers id canonico dell'incluso -&gt; i suoi attori primari che il chiamante non ha. Il processo e' uno solo e lo avvia il
+     *                     functional user del chiamante: nei passi inclusi quegli attori lasciano il posto a lui (P-10.1.104; [GT], FP23 Book a
+     *                     room: tutti i movimenti sono di Operator, anche quelli di Insert a new customer, che da solo e' di Hotel manager)
+     */
+    public static Report insert(FunctionalProcess caller, Function<String, FunctionalProcess> bodyOf, Function<String, String> idOf,
+                                Function<String, List<String>> foreignUsers, List<String> notes) {
         Report rep = new Report();
         List<SubProcess> out = new ArrayList<>();
         for (SubProcess sp : caller.subProcesses) {
@@ -79,6 +89,9 @@ public final class IncludedMovements {
             for (SubProcess b : body.subProcesses) {
                 SubProcess c = copy(b);
                 c.inlinedFrom = b.inlinedFrom != null ? b.inlinedFrom : id;
+                String user = FunctionalUserResolver.cleanActor(c.functionalUser);
+                // null = il functional user del processo, come per ogni movimento che non ne nomina uno (FunctionalUserResolver)
+                for (String f : foreignUsers.apply(id)) if (user != null && user.equalsIgnoreCase(FunctionalUserResolver.cleanActor(f))) c.functionalUser = null;
                 String dm = norm(b.dataMovementType);
                 if (dm != null && !firstMovementSeen) {
                     firstMovementSeen = true;

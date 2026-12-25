@@ -67,6 +67,7 @@ final class CompoundSentence {
             if (p.type == null || CosmicMicroLoop.INVALID.equals(p.type)) continue;
             if (p.verb.isEmpty() || p.data.isEmpty() || !sentence.contains(p.verb) || !sentence.contains(p.data)) continue;
             if (!possible(p, softwareActs, firstType) || UI_THING.matcher(p.data).matches()) continue;
+            if ("E".equals(p.type) && StepAnalyzer.isControl(p.verb + " " + p.data)) continue;        // P-10.1.72: "fills in ... and executes the search" e' una Entry sola, la ricerca con i suoi criteri ([CosMet] p. 8)
             boolean same = false;
             for (Part k : kept) {
                 same |= k.type.equals(p.type) && (k.data.equals(p.data) || k.verb.equals(p.verb) && (k.data.contains(p.data) || p.data.contains(k.data)));

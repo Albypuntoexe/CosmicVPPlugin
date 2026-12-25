@@ -582,45 +582,6 @@ public final class CosmicPrompts {
     }
 
     // ---------------------------------------------------------------- Unica differenza rispetto a Python
-    /**
-     * Unica differenza rispetto allo script del professore: invece del report testuale
-     * (che functions.print_analysis() parsa riga per riga) all'LLM si chiede lo STESSO risultato
-     * come JSON, compatibile con {@code CosmicJsonModel}. Le regole di misura restano quelle
-     * degli esempi few-shot del SYSTEM prompt.
-     */
-    public static final String JSON_OUTPUT_ADDENDUM =
-            "\n\n###\n\n" +
-            "OUTPUT FORMAT (this section overrides ONLY the output format shown in the examples above):\n" +
-            "Apply EXACTLY the same measurement rules, the same Data Movement identification and the same reasoning shown in the examples above, " +
-            "but do not write the textual report. Return ONLY one valid JSON object (no markdown fences, no comments, no explanation) with this structure:\n" +
-            "{\n" +
-            "  \"triggeringEvent\": \"<the Triggering Event>\",\n" +
-            "  \"subProcesses\": [\n" +
-            "    {\n" +
-            "      \"step\": 1,\n" +
-            "      \"description\": \"<the sentence, copied verbatim from the numbered list, without its number, without the actor column and without section titles>\",\n" +
-            "      \"functionalUser\": \"<the FU of the data movement, or null>\",\n" +
-            "      \"dataMovementType\": \"<E | X | R | W, or null when the sentence has no data movement>\",\n" +
-            "      \"dataGroup\": \"<DG or null>\",\n" +
-            "      \"objectOfInterest\": \"<OOI or null>\"\n" +
-            "    }\n" +
-            "  ]\n" +
-            "}\n" +
-            "Rules for the JSON:\n" +
-            "- Write one sub-process object for EVERY numbered sentence, in the same order, and number \"step\" consecutively starting from 1.\n" +
-            "- E = Entry, X = Exit, R = Read, W = Write. Use null (not a string) when the sentence has \"No data movement\".\n" +
-            "- Error and confirmation messages: use dataMovementType \"X\", dataGroup \"Messages\" and objectOfInterest \"Message\" " +
-            "(they are counted only once per functional process, exactly as in the examples).\n" +
-            "- Use double quotes only and no trailing commas.\n";
-
-    /** Promemoria aggiunto al messaggio utente (Step 2) per ancorare il formato JSON nonostante gli esempi few-shot testuali. */
-    public static final String USER_JSON_SUFFIX =
-            "\n\nReturn ONLY the JSON object described in the OUTPUT FORMAT section (no explanation, no markdown).";
-
-    /** Variante del promemoria usata al secondo tentativo, quando la prima risposta non era parsabile. */
-    public static final String USER_JSON_SUFFIX_STRICT =
-            "\n\nIMPORTANT: your previous reply could not be parsed. Reply with the JSON object ONLY, " +
-            "starting with '{' and ending with '}', with one entry in \"subProcesses\" for every numbered sentence.";
 
     // ---------------------------------------------------------------- MICRO-LOOP (v4.0): UNA frase per chiamata
 
@@ -1027,8 +988,4 @@ public final class CosmicPrompts {
             + "\"required\":[\"step\",\"functionalUser\",\"dataMovementType\",\"dataGroup\",\"objectOfInterest\"],\"additionalProperties\":false}}},"
             + "\"required\":[\"steps\"],\"additionalProperties\":false}";
 
-    /** Prompt di sistema completo dello Step 2 (SYSTEM_COSMIC_MEASURE del professore + addendum JSON). */
-    public static String systemCosmicMeasureJson() {
-        return SYSTEM_COSMIC_MEASURE + JSON_OUTPUT_ADDENDUM;
-    }
 }

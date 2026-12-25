@@ -12,7 +12,6 @@ import com.cosmic.vpplugin.service.StepAnalyzer;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -77,7 +76,6 @@ public final class ActivityPlanner {
             this.step = step;
         }
 
-        boolean executable() { return kind == Kind.ACTION || kind == Kind.ENTRY || kind == Kind.EXIT || kind == Kind.TIME; }
         boolean object() { return kind == Kind.OBJECT || kind == Kind.DATASTORE; }
         @Override public String toString() { return kind + (step > 0 ? " " + step : "") + super.toString(); }
     }
@@ -133,6 +131,8 @@ public final class ActivityPlanner {
         public final List<Group> groups = new ArrayList<>();
         /** Dove va scritto l'evento scatenante: il nome del nodo iniziale, o la frase del nodo di tempo. */
         public Box triggerLabel;
+        /** L'evento scatenante in una riga sola: VP non manda a capo il testo accanto a un nodo, lo taglia. */
+        public String triggerText;
         public int width;
         public int height;
 
@@ -614,8 +614,11 @@ public final class ActivityPlanner {
         }
     }
 
-    /** Quanto e' alto un testo largo {@code width}. */
-    private static int labelHeight(String text, int width) { return DiagramPlanner.wrap(text, width / CHAR).size() * LINE; }
+    /** Le parole di {@code text} che stanno in una riga larga {@code width}; se ne mancano, finisce con tre puntini. */
+    static String oneLine(String text, int width) {
+        List<String> lines = DiagramPlanner.wrap(text, width * 2 / 11 - 1);          // 5,5 pixel a lettera, misurati sulle immagini di VP
+        return lines.size() == 1 ? lines.get(0) : lines.get(0) + "…";
+    }
 
     private static void layout(Builder b) {
         Plan plan = b.plan;
@@ -628,8 +631,7 @@ public final class ActivityPlanner {
             Row r = rows.get(i), up = i == 0 ? null : rows.get(i - 1);
             if (up != null) y += GAP + (up.main.kind == Kind.DECISION ? 6 : 0) + (r.in != null && r.in.depth >= 0 || up.leaves ? TRACK : 0);
             r.h = Math.max(r.main.h, r.side == null ? 0 : r.side.h);
-            if (r.main.kind == Kind.INITIAL) r.h = Math.max(r.h, labelHeight(plan.trigger, COL - DOT - 16));
-            if (r.main.kind == Kind.TIME) r.h = Math.max(r.h, labelHeight(r.main.name, COL - r.main.w - 10));
+
             for (Group g : plan.groups) {                                        // il commento ha bisogno del suo spazio
                 if (g.lastRow != i || g.firstRow != i) continue;
                 r.h = Math.max(r.h, lines(g.text, NOTE) * LINE + 12);
@@ -686,11 +688,13 @@ public final class ActivityPlanner {
         if (top.main.kind == Kind.INITIAL) {
             top.main.x = column(plan, left, top.main.lane);
             top.main.y = top.y;
-            plan.triggerLabel = box(top.main.right() + 8, top.y, COL - DOT - 16, Math.max(LINE, labelHeight(plan.trigger, COL - DOT - 16)));
+            plan.triggerLabel = box(top.main.right() + 8, top.y, COL - DOT - 16, LINE + 2);
+            plan.triggerText = oneLine(plan.trigger, plan.triggerLabel.w);
         } else if (top.main.kind == Kind.TIME) {
             int col = column(plan, left, top.main.lane), w = COL - top.main.w - 10;           // a sinistra: a destra esce il suo gruppo di dati
             top.main.x = col + COL - top.main.w;
-            plan.triggerLabel = box(col, top.y, w, labelHeight(top.main.name, w));
+            plan.triggerLabel = box(col, top.y, w, LINE + 2);
+            plan.triggerText = oneLine(top.main.name, w);
         }
         for (Group g : plan.groups) {
             Row from = rows.get(g.firstRow), to = rows.get(g.lastRow);
@@ -872,10 +876,4 @@ public final class ActivityPlanner {
         if (!av && !cv) return Math.abs(ay0 - cy0) < 1 && Math.min(ax1, cx1) - Math.max(ax0, cx0) > 1;
         return av ? cx0 < ax0 && ax0 < cx1 && ay0 < cy0 && cy0 < ay1 : ax0 < cx0 && cx0 < ax1 && cy0 < ay0 && ay0 < cy1;
     }
-
-    /** Nessun testo a disposizione. */
-    public static final Source NO_TEXT = new Source() {
-        @Override public List<StepRow> rows(String useCaseId) { return Collections.emptyList(); }
-        @Override public String name(String useCaseId) { return null; }
-    };
 }

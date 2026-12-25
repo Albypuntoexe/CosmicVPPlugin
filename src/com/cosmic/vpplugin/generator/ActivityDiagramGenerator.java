@@ -55,7 +55,8 @@ public final class ActivityDiagramGenerator {
             IModelElementFactory.MODEL_TYPE_ACTIVITY_FINAL_NODE, IModelElementFactory.MODEL_TYPE_ACTIVITY_OBJECT_FLOW, IModelElementFactory.MODEL_TYPE_ACTIVITY_PARTITION,
             IModelElementFactory.MODEL_TYPE_ACTIVITY_SWIMLANE2, IModelElementFactory.MODEL_TYPE_ACCEPT_EVENT_ACTION, IModelElementFactory.MODEL_TYPE_CONTROL_FLOW,
             IModelElementFactory.MODEL_TYPE_DATA_STORE_NODE, IModelElementFactory.MODEL_TYPE_DECISION_NODE, IModelElementFactory.MODEL_TYPE_INITIAL_NODE,
-            IModelElementFactory.MODEL_TYPE_MERGE_NODE, IModelElementFactory.MODEL_TYPE_OBJECT_NODE, IModelElementFactory.MODEL_TYPE_TIME_EVENT));
+            IModelElementFactory.MODEL_TYPE_MERGE_NODE, IModelElementFactory.MODEL_TYPE_OBJECT_NODE, IModelElementFactory.MODEL_TYPE_EVENT,
+            IModelElementFactory.MODEL_TYPE_EVENT_TYPE_TIME));
 
     private final DiagramManager diagrams;
     private final Function<String, IModelElement> factory;
@@ -128,7 +129,7 @@ public final class ActivityDiagramGenerator {
             IModelElement m = n.kind == Kind.DATASTORE ? stores.get(n.name) : null;
             IDiagramElement v = m == null ? null : view(diagram, m);
             if (v == null) {
-                m = node(n, swimlane);
+                m = node(n, n.kind == Kind.INITIAL || n.kind == Kind.TIME ? plan.triggerText : n.name, swimlane, activity);
                 partitions.get(n.lane).addContainedElement(m);
                 if (n.kind == Kind.DATASTORE) stores.put(n.name, m);
                 v = view(diagram, m);
@@ -165,7 +166,7 @@ public final class ActivityDiagramGenerator {
                 header.setSwimlane(shape);
                 shape.addChild(header);
                 header.setBounds(l.x, l.y, l.w, ActivityPlanner.HEADER);
-                header.setRequestResetCaption(true);
+                caption(header, null);
                 IActivitySwimlane2CompartmentUIModel cell = (IActivitySwimlane2CompartmentUIModel) diagrams.createDiagramElement(diagram,
                         IShapeTypeConstants.SHAPE_TYPE_ACTIVITY_SWIMLANE2_COMPARTMENT);
                 cell.setVerticalPartitionId(header.getId());
@@ -185,30 +186,41 @@ public final class ActivityDiagramGenerator {
         }
     }
 
-    private IModelElement node(Node n, IModelElement parent) {
+    private IModelElement node(Node n, String name, IModelElement parent, IModelElement activity) {
         switch (n.kind) {
-            case INITIAL: return create(IModelElementFactory.MODEL_TYPE_INITIAL_NODE, n.name, parent);
+            case INITIAL: return described(create(IModelElementFactory.MODEL_TYPE_INITIAL_NODE, name, parent), n.name);
             case FINAL: return create(IModelElementFactory.MODEL_TYPE_ACTIVITY_FINAL_NODE, "", parent);
             case DECISION: return create(IModelElementFactory.MODEL_TYPE_DECISION_NODE, "", parent);
             case MERGE: return create(IModelElementFactory.MODEL_TYPE_MERGE_NODE, "", parent);
             case OBJECT: return create(IModelElementFactory.MODEL_TYPE_OBJECT_NODE, n.name, parent);
             case DATASTORE: return create(IModelElementFactory.MODEL_TYPE_DATA_STORE_NODE, n.name, parent);
             case TIME: {
-                IAcceptEventAction a = (IAcceptEventAction) create(IModelElementFactory.MODEL_TYPE_ACCEPT_EVENT_ACTION, n.name, parent);
-                IModelElement time = create(IModelElementFactory.MODEL_TYPE_TIME_EVENT, n.name, parent.getParent() == null ? parent : parent.getParent());
-                a.setTrigger((IEvent) time);                                      // con un evento di tempo VP disegna la clessidra
+                IAcceptEventAction a = (IAcceptEventAction) described(create(IModelElementFactory.MODEL_TYPE_ACCEPT_EVENT_ACTION, name, parent), n.name);
+                try {                                                            // con un evento di tempo VP disegna la clessidra
+                    IEvent time = (IEvent) create(IModelElementFactory.MODEL_TYPE_EVENT, n.name, activity);
+                    time.setEventType(factory.apply(IModelElementFactory.MODEL_TYPE_EVENT_TYPE_TIME));
+                    a.setTrigger(time);
+                } catch (RuntimeException e) {                                   // senza evento resta un'azione che aspetta: il diagramma si legge lo stesso
+                    log.accept("Evento di tempo '" + n.name + "' non collegato: " + e);
+                }
                 return a;
             }
             default: {
                 IModelElement a = create(IModelElementFactory.MODEL_TYPE_ACTIVITY_ACTION, n.name, parent);
                 if (n.kind == Kind.ACTION) return a;
-                String name = n.kind == Kind.ENTRY ? "entry" : "exit";
-                IStereotype st = stereotypes.apply(name);
+                String movement = n.kind == Kind.ENTRY ? "entry" : "exit";
+                IStereotype st = stereotypes.apply(movement);
                 if (st != null) a.addStereotype(st);
-                else a.addStereotype(name);
+                else a.addStereotype(movement);
                 return a;
             }
         }
+    }
+
+    /** La frase intera, quando il nome sulla forma e' accorciato. */
+    private static IModelElement described(IModelElement m, String text) {
+        if (!text.equals(m.getName())) m.setDescription(text);
+        return m;
     }
 
     private IDiagramElement view(IDiagramUIModel diagram, IModelElement m) {

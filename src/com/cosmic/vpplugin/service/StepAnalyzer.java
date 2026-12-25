@@ -149,6 +149,36 @@ public final class StepAnalyzer {
         return null;
     }
 
+    private static final Pattern REPLIES = Pattern.compile("(?i)^(?!(?:the\\s+)?system\\b)(?:the\\s+)?((?:(?!(?:the|an?)\\b)[\\w'-]+\\s+){0,3}?[\\w'-]+)\\s+(?:replies|responds|answers)"
+            + "(?=\\s+(?:with|by|that|to)\\b|\\s*[.,]?\\s*$)(?!\\s+to\\s+the\\s+(?:user|actor)\\b)");
+
+    /**
+     * Chi risponde al sistema ("The ML engine replies with the analysis."), anche quando la richiesta non lo nominava ("The system sends the
+     * features to analyze."), o null (P-10.1.123). Rispondere e' mandare al sistema: Entry ([CosMet] par. 3.1, p. 7; [GT], U-CURE: 10 frasi su 10).
+     */
+    static String whoReplies(String text) {
+        Matcher m = text == null ? null : REPLIES.matcher(text.trim());
+        if (m == null || !m.find()) return null;
+        String name = FunctionalUserResolver.clean(m.group(1));
+        return name == null || FunctionalUserResolver.isSystem(name) ? null : name;
+    }
+
+    private static final Pattern RETURNS_TO = Pattern.compile("(?i)^(?:then\\s+)?(?:the\\s+)?system\\s+(?:returns|goes\\s+back)\\s+to\\s+(?:(?:the|a|its)\\s+)?"
+            + "(?:(?!(?:the|an?|and)\\b)[\\w-]+\\s+){0,3}(?:screen|page|list|form|window|view|menu)\\b(?!.*(?:\\b(?:and|then|which|showing|displaying|with)\\b|[,;:])).*$");
+
+    /** true se il sistema torna soltanto a una schermata o a un elenco gia' mostrati (P-10.1.123; [GT]: 6 frasi su 6 in K01719, K01720, K01726). */
+    static boolean onlyReturnsTo(String text) {
+        return text != null && RETURNS_TO.matcher(text.trim()).find();
+    }
+
+    private static final Pattern CONSULTS = Pattern.compile("^(?:the\\s+)?(?:(?!(?:the|an?|and)\\b)[\\w-]+\\s+){1,5}?(?:views?|looks?\\s+at|navigates?|consults?)\\s+(?:the|an?|all|his|her|its|their)\\b");
+
+    /** true se il passo consulta soltanto cio' che e' mostrato: come "browses" ([CosMet] Fig. 12), con altri verbi (P-10.1.123). */
+    static boolean onlyConsults(String text) {
+        String t = norm(text);
+        return CONSULTS.matcher(t).find() && !t.contains("system") && !isDataEntry(t) && !isClickOnly(t);
+    }
+
     /** true se la richiesta a un componente esterno e' l'azione della frase, non la seconda di una frase composta. */
     static boolean opensWithRequest(String text) {
         return text != null && OPENS_WITH_REQUEST.matcher(text.trim()).find();
@@ -239,18 +269,6 @@ public final class StepAnalyzer {
     }
 
     /**
-     * v7.3 - true se il passo SCEGLIE un elemento (da un elenco): "selects a new room code", "presses 'Reservation' relating to the
-     * reservation of his interest". Non e' una selezione un passo in cui l'utente DIGITA nuovi valori (fills in, enters, modifies...).
-     */
-    public static boolean isSelection(String text) {
-        String t = norm(text);
-        if (t.isEmpty()) return false;
-        String unquoted = t.replaceAll("\"[^\"]*\"|(?<![\\w])'[^']*'(?![\\w])", " ");
-        if (DATA_VERB.matcher(unquoted).find()) return false;
-        return SELECT_VERB.matcher(unquoted).find() || (isClickOnly(t) && hasItemComplement(t));
-    }
-
-    /**
      * true se il passo e' SOLO di controllo del flusso. A differenza di {@link #isControl}, un click che identifica l'elemento su cui lavorare
      * ("presses 'Reservation' relating to the reservation of his interest and confirms") NON e' di solo controllo: porta l'identificativo.
      */
@@ -336,6 +354,9 @@ public final class StepAnalyzer {
             "\\b(?:format|length|range|mandatory|required|valid(?:ity)?|correct(?:ness)?|well-?formed|syntax|filled|complete(?:ness)?|"
                     + "empty|numeric|digits?|characters?|consistent|consistency)\\b");
     private static final Pattern FORM_NOUN = Pattern.compile("\\b(?:form|screen|page|window|dialog|mask|drop-?\\s?down\\s+lists?)\\b");
+    /** P-10.1.122: cio' che si mostra sono i dati, la pagina e' solo il posto ("displays the threshold details in a page with editable fields"). */
+    private static final Pattern DATA_IN_FORM = Pattern.compile("\\b(?:lists?|displays?|shows?|presents?)\\s+(?:(?!\\b(?:form|screen|page|window|dialog|mask)\\b)[^,.;])+?\\s+(?:in|on)\\s+(?:a|an|the)\\s+"
+            + "(?:[\\w-]+\\s+)?(?:form|screen|page|window|dialog|mask)\\b");
     private static final Pattern ASKS_CONFIRM = Pattern.compile(
             "\\b(?:asks?|asking|requests?|requesting|prompts?)\\b.{0,60}\\bconfirm|\\bconfirmation\\s+request\\b|\\bconfirm(?:ation)?\\s+dialog\\b");
     private static final Pattern VALIDATION = Pattern.compile(
@@ -360,6 +381,7 @@ public final class StepAnalyzer {
         String t = norm(text);
         if (t.isEmpty() || !FORM_NOUN.matcher(t).find() || !BLANK_CUE.matcher(t).find()) return false;
         if (STORED_DATA_CUE.matcher(t).find()) return false;       // "form con i dati correnti del cliente": non e' vuota
+        if (DATA_IN_FORM.matcher(t).find()) return false;
         // "drop-down lists" e "to search/insert/enter ..." sono sostantivi/scopi della form, non azioni del sistema
         t = t.replaceAll("drop-?\\s?down\\s+lists?", "dropdown")
                 .replaceAll("\\bto\\s+(?:search|insert|enter|specify|fill\\s+in|fill)\\b", " ");
@@ -372,7 +394,8 @@ public final class StepAnalyzer {
 
     /** true se il sistema chiede conferma all'utente ("asks the user to confirm"): nessun data movement. */
     public static boolean asksConfirmation(String text) {
-        return ASKS_CONFIRM.matcher(norm(text)).find();
+        // P-10.1.121: uno stato fra virgolette non e' una domanda ("updates the televisit request as "confirmed"")
+        return ASKS_CONFIRM.matcher(norm(text).replaceAll("\"[^\"]*\"", " ")).find();
     }
 
     /**
@@ -391,19 +414,6 @@ public final class StepAnalyzer {
         return PRINT_CALC.matcher(norm(text)).find();
     }
 
-    private static final Pattern MESSAGE_CUE = Pattern.compile("\\b(?:message|error|warning|notification|alert)\\b");
-
-    /**
-     * v7.3 - true se il passo di sistema MOSTRA o ELENCA dati archiviati all'utente (un elenco di risultati, i dettagli di un elemento): non
-     * una form vuota, non una richiesta di conferma, non un messaggio. E' la risposta da cui l'utente puo' poi SCEGLIERE un elemento.
-     */
-    public static boolean deliversList(String actorCell, String text) {
-        if (!isSystemStep(actorCell, text)) return false;
-        String t = norm(text);
-        if (isBlankForm(t) || asksConfirmation(t) || MESSAGE_CUE.matcher(t).find()) return false;
-        return DELIVER_VERB.matcher(t).find();
-    }
-
     /** true se il passo di sistema recupera o mostra dati archiviati (search/read/list/display) e non e' una form vuota o una richiesta di conferma. */
     public static boolean retrievesOrShowsStoredData(String actorCell, String text) {
         if (!isSystemStep(actorCell, text)) return false;
@@ -412,42 +422,9 @@ public final class StepAnalyzer {
         return READ_VERB.matcher(t).find() || DELIVER_VERB.matcher(t).find();
     }
 
-    /**
-     * true se il passo di sistema CONSEGNA un risultato: mostra/elenca/stampa dati o un messaggio, oppure memorizza dati. Una form vuota, una
-     * richiesta di conferma e una semplice verifica di formato NON sono risultati: dopo di esse il sistema attende ancora l'utente.
-     */
-    public static boolean deliversResult(String actorCell, String text) {
-        if (!isSystemStep(actorCell, text)) return false;
-        String t = norm(text);
-        if (isBlankForm(t) || asksConfirmation(t) || isFormatValidationOnly(t)) return false;
-        return DELIVER_VERB.matcher(t).find() || STORE_VERB.matcher(t).find();
-    }
-
     // ======================================================================
     // Lo scenario descrive una transazione?
     // ======================================================================
-
-    /**
-     * true se il TESTO dello scenario descrive una transazione completa: un passo con cui l'utente fornisce dati o chiede qualcosa (Entry atteso) e un
-     * passo di sistema che consegna un risultato (mostra/elenca/stampa/memorizza). Serve a non scambiare per "frammento non autonomo" uno use case
-     * che e' una transazione vera ma che l'LLM ha misurato male: per un frammento come "Select customer" (click + schermata vuota) il testo non ha
-     * ne' un passo di dati ne' un risultato.
-     */
-    public static boolean looksLikeTransaction(List<? extends Row> rows) {
-        boolean trigger = false;
-        boolean result = false;
-        for (int i = 0; i < rows.size(); i++) {
-            Row r = rows.get(i);
-            if (!r.main() || r.include()) continue;
-            if (isSystemStep(r.actor(), r.text())) {
-                if (deliversResult(r.actor(), r.text())) result = true;
-            } else {
-                UserStep k = classifyInContext(rows, i);
-                if (k != null && k.expectsEntry()) trigger = true;
-            }
-        }
-        return trigger && result;
-    }
 
     // ======================================================================
     // Etichette delle righe

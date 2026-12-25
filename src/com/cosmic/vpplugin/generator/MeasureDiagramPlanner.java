@@ -31,10 +31,14 @@ public final class MeasureDiagramPlanner {
     static final String[] MOVEMENTS = {"Entry", "Exit", "Read", "Write"};
 
     static final int MARGIN = 30, GAP = 26, LINE = 14, ROW = 15, CHAR = 6;
-    private static final int USER_W = 190, USER_H = 62, FLOW = 150, SOFTWARE_W = 230, STORAGE_W = 190, STORAGE_H = 60, TAB = 30, NOTE_W = 460;
-    private static final int CLASS_MIN = 160;
-    /** Il valore dello stereotipo con i gruppi di dati: uno solo, separati da virgole ([OMG] 12.3.4), ognuno su una riga. */
-    static final String DATA_GROUP = "data group";
+    private static final int USER_W = 190, USER_H = 62, USER_GAP = 40, FLOW = 150, SOFTWARE_W = 230, STORAGE_W = 190, STORAGE_H = 60, NOTE_W = 460;
+    /** Sopra il software ci stanno la linguetta del package e il nome del confine, che VP scrive sotto la linguetta. */
+    private static final int TAB = 52;
+    private static final int CLASS_MIN = 210;
+    /** Il valore dello stereotipo con i gruppi di dati: uno solo, separati da virgole ([OMG] 12.3.4). Lo manda a capo VP: un a capo nostro lo mostra come un segno. */
+    static final String DATA_GROUP = "data group", SEPARATOR = ", ";
+    /** Lo stereotipo delle frecce, che VP scrive sopra il loro testo. */
+    static final String MOVEMENT = "data movement";
 
     private MeasureDiagramPlanner() { }
 
@@ -187,9 +191,9 @@ public final class MeasureDiagramPlanner {
         int y = top + TAB;
         for (User u : p.users) {
             put(u, MARGIN, y, USER_W, USER_H);
-            y += USER_H + GAP;
+            y += USER_H + USER_GAP;
         }
-        int h = Math.max(110, y - GAP - top - TAB);
+        int h = Math.max(110, y - USER_GAP - top - TAB);
         put(p.software, p.boundary.x + 60, top + TAB, SOFTWARE_W, h);
         int bottom = p.software.bottom();
         if (storage) {
@@ -200,20 +204,20 @@ public final class MeasureDiagramPlanner {
         p.boundary.w = p.software.right() + 110 - p.boundary.x;
         p.boundary.h = bottom + GAP - top;
         for (Arrow a : p.arrows) {
-            int w = a.text().length() * CHAR;
+            int w = Math.max(a.text().length(), MOVEMENT.length() + 4) * CHAR, high = 2 * LINE;
             a.label = new Box();
             if (a.user != null) {
                 double at = a.user.cy() + (a.type == E ? -10 : 10);
                 double[] left = {a.user.right(), at}, right = {p.software.x, at};
                 a.from = a.type == E ? left : right;
                 a.to = a.type == E ? right : left;
-                put(a.label, a.user.right() + (FLOW - w) / 2, (int) at + (a.type == E ? -LINE - 3 : 3), w, LINE);
+                put(a.label, a.user.right() + (FLOW - w) / 2, (int) at + (a.type == E ? -high - 3 : 3), w, high);
             } else {
                 double at = p.storage.cx() + (a.type == R ? -40 : 40);
                 double[] up = {at, p.software.bottom()}, down = {at, p.storage.y};
                 a.from = a.type == R ? down : up;
                 a.to = a.type == R ? up : down;
-                put(a.label, (int) at + (a.type == R ? -w - 6 : 6), p.software.bottom() + 38, w, LINE);
+                put(a.label, (int) at + (a.type == R ? -w - 6 : 6), p.software.bottom() + 30, w, high);
             }
         }
         p.width = Math.max(p.boundary.right(), p.note.right()) + MARGIN;
@@ -339,11 +343,17 @@ public final class MeasureDiagramPlanner {
         return s.length() == 0 ? text(name) : s.toString();
     }
 
-    static int heightOf(ClassBox b) { return 2 * (LINE + 2) + 14 + b.groups.size() * ROW + 16; }
+    /** Il testo che VP scrive sotto il nome della classe. */
+    public static String groupsText(ClassBox b) { return b.groups.isEmpty() ? "" : "{" + DATA_GROUP + " = \"" + String.join(SEPARATOR, b.groups) + "\"}"; }
+
+    /** Stereotipo, nome, gruppi di dati a capo dove li manda VP, e sotto lo scomparto degli attributi di chi misura. */
+    static int heightOf(ClassBox b, int width) {
+        return (2 + (b.groups.isEmpty() ? 0 : DiagramPlanner.wrap(groupsText(b), (width - 12) / CHAR).size())) * ROW + 6 + 24;
+    }
 
     static int widthOf(ClassBox b) {
         int longest = 0;
-        for (String g : b.groups) longest = Math.max(longest, g.length() + DATA_GROUP.length() + 5);
+        for (String g : b.groups) longest = Math.max(longest, g.length());
         return Math.max(Math.max(CLASS_MIN, b.name.length() * (CHAR + 1) + 24), longest * CHAR + 24);
     }
 
@@ -372,7 +382,7 @@ public final class MeasureDiagramPlanner {
         for (ClassBox b : p.classes) {
             int c = 0;
             for (int i = 1; i < columns; i++) if (y[i] < y[c]) c = i;
-            put(b, 0, y[c], 0, heightOf(b));
+            put(b, 0, y[c], 0, heightOf(b, widthOf(b)));
             column.get(c).add(b);
             w[c] = Math.max(w[c], widthOf(b));
             bottom = Math.max(bottom, b.bottom());

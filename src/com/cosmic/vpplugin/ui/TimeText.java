@@ -17,14 +17,6 @@ final class TimeText {
         return sb.toString();
     }
 
-    /** Una durata stimata: "circa 40 minuti". */
-    static String about(long ms) {
-        long minutes = RunClock.minutes(ms);
-        if (minutes == 0) return Msg.get("time.about.less");
-        if (minutes == 1) return Msg.get("time.about.one");
-        return minutes < 60 ? Msg.get("time.about.minutes", minutes) : Msg.get("time.about.hours", minutes / 60, minutes % 60);
-    }
-
     static String left(long ms, boolean stepOnly) {
         long minutes = RunClock.minutes(ms);
         String step = stepOnly ? ".step" : "";

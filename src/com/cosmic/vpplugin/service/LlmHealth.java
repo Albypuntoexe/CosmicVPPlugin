@@ -191,7 +191,9 @@ public final class LlmHealth {
         } catch (IOException e) {
             return null;
         }
-        return s.lmStudio && s.model != null && !s.model.loaded ? Msg.get("health.gone", model) : null;
+        if (!s.lmStudio || s.model != null && s.model.loaded) return null;
+        // P-10.1.128: un modello che gira su un altro computer (LM Link) sparisce dall'elenco quando cade il collegamento
+        return Msg.get(s.model == null ? "health.vanished" : "health.gone", model);
     }
 
     private static Object field(String json, String name) {

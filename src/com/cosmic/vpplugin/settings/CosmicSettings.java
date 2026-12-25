@@ -299,14 +299,14 @@ public final class CosmicSettings {
     /** Dove l'utente ha lasciato il pannello ridotto; null = mai spostato. */
     public static java.awt.Point dotPosition() {
         try {
-            String[] xy = memo("dot").split(",");
+            String[] xy = memo("dotFromCorner").split(",");
             return xy.length == 2 ? new java.awt.Point(Integer.parseInt(xy[0]), Integer.parseInt(xy[1])) : null;
         } catch (RuntimeException e) {
             return null;
         }
     }
 
-    public static void saveDotPosition(java.awt.Point p) { saveMemo("dot", p.x + "," + p.y); }
+    public static void saveDotPosition(java.awt.Point p) { saveMemo("dotFromCorner", p.x + "," + p.y); }
 
     private static final int RECENT = 5;
 

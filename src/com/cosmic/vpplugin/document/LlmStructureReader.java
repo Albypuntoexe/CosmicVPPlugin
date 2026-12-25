@@ -1550,7 +1550,13 @@ public final class LlmStructureReader {
                 // ma se lo use case scelto dall'LLM nomina questo base nella sua Entry Condition, il documento sta dalla parte dell'LLM (Albergate:
                 // "Print bill" di Calculate total bill e' Print total bill, non il Print bill del ristorante)
                 Uc named = entryUseCase(point.isEmpty() ? ev : point, ucs, u);
-                if (named != null && !idKey(eid).equals(idKey(named.writtenId)) && (eid.isEmpty() || !idKey(point + " " + ev).contains(idKey(eid)))
+                Uc starting = named == null || startsAfter(named.writtenId, named.name, u, ucs) ? null : startingWith(point.isEmpty() ? ev : point, named, u, ucs, a);
+                if (starting != null && !idKey(eid).equals(idKey(starting.writtenId))) {
+                    flag("RISOLTO_DAL_PUNTO", label(u), "extension point '" + abbreviate(point.isEmpty() ? ev : point, 80) + "': '" + named.name + "' non parte da questo use case, '"
+                            + starting.name + "' sì (Entry Condition) e il suo testo scrive la voce.");
+                    eid = starting.writtenId;
+                    ename = starting.name;
+                } else if (starting == null && named != null && !idKey(eid).equals(idKey(named.writtenId)) && (eid.isEmpty() || !idKey(point + " " + ev).contains(idKey(eid)))
                         && !startsAfter(eid, ename, u, ucs)) {
                     flag("RISOLTO_DAL_PUNTO", label(u), "extension point '" + abbreviate(point.isEmpty() ? ev : point, 80) + "': la voce è il nome di '" + named.name
                             + "'" + (eid.isEmpty() && ename.isEmpty() ? "" : ", l'LLM indicava '" + (eid + " " + ename).trim() + "'") + ".");
@@ -2005,6 +2011,21 @@ public final class LlmStructureReader {
             if (writesId(entry, base) || writesName(entry, base.name)) return true;
         }
         return false;
+    }
+
+    /**
+     * P-10.1.119 - La voce ha il nome di {@code named}, che pero' non dichiara di partire da {@code base}: lo use case giusto e' l'unico altro la cui
+     * Entry Condition scrive il base e il cui testo scrive la voce (Albergate: "Print bill" di Calculate total bill e' il pulsante con cui comincia
+     * Print total bill). null se nessuno o piu' d'uno: decide allora il nome.
+     */
+    private static Uc startingWith(String item, Uc named, Uc base, List<Uc> ucs, TextAnchor a) {
+        Uc hit = null;
+        for (Uc c : ucs) {
+            if (c == base || c == named || c.segStart < 0 || !startsAfter(c.writtenId, c.name, base, ucs) || !writesName(a.substring(c.segStart, c.segEnd), entryKey(item))) continue;
+            if (hit != null) return null;
+            hit = c;
+        }
+        return hit;
     }
 
     /** Il nome in una voce: senza passo ("Step No. 3 -", "4."), maiuscole, punteggiatura e articoli. */

@@ -61,9 +61,6 @@ import java.util.function.Consumer;
  */
 public class CosmicModelChangeListener implements IProjectListener, IProjectDiagramListener, IProjectModelListener {
 
-    private static final String TODO_PROPERTY_CHANGE_NOTE =
-            "IModelElement.addPropertyChangeListener(...) per eventi sul singolo elemento";
-
     /** Invocato quando un elemento di modello viene aggiunto al progetto. No-op di default. */
     private Consumer<IModelElement> onModelAdded = element -> { };
 
@@ -145,15 +142,6 @@ public class CosmicModelChangeListener implements IProjectListener, IProjectDiag
 
     public void setOnExtendChanged(BiConsumer<IExtend, Boolean> callback) {
         this.onExtendChanged = (callback != null) ? callback : (extend, added) -> { };
-    }
-
-    /**
-     * v6.4 - Retry differito (EDT) per i connettori <<include>>/<<extend>>/associazione i cui estremi {@code from}/{@code to} non sono
-     * ancora valorizzati quando scatta {@code modelAdded}: ogni {@code delayMs} si riprova, al piu' {@code maxAttempts} volte.
-     */
-    public void setRelationRetryPolicy(int delayMs, int maxAttempts) {
-        this.relationRetryDelayMs = Math.max(1, delayMs);
-        this.relationRetryMaxAttempts = Math.max(0, maxAttempts);
     }
 
     // ==================================================================
@@ -265,8 +253,8 @@ public class CosmicModelChangeListener implements IProjectListener, IProjectDiag
      * (che gestisce anche gli altri eventi, ben piu' critici).
      */
     private void attachPropertyChangeListener(IModelElement model) {
-        if (attachedPropertyListeners.containsKey(model)) {
-            return;
+        if (model == null || attachedPropertyListeners.containsKey(model)) {
+            return;                                      // null: VP avvisa anche degli elementi che ha gia' buttato, alla chiusura del progetto
         }
         try {
             PropertyChangeListener listener = this::handlePropertyChange;
@@ -319,11 +307,6 @@ public class CosmicModelChangeListener implements IProjectListener, IProjectDiag
                 detachPropertyChangeListener(e);
             }
         }
-    }
-
-    /** Quanti elementi hanno un PropertyChangeListener agganciato (diagnostica e test). */
-    public int attachedElementCount() {
-        return attachedPropertyListeners.size();
     }
 
     private void detachPropertyChangeListener(IModelElement model) {

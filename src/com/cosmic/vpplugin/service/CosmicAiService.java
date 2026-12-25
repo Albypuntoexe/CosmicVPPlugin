@@ -1,7 +1,6 @@
 package com.cosmic.vpplugin.service;
 
 import com.cosmic.vpplugin.calculator.CosmicCalculator;
-import com.cosmic.vpplugin.calculator.CosmicCalculator.AreaReport;
 import com.cosmic.vpplugin.calculator.CosmicCalculator.CosmicReport;
 import com.cosmic.vpplugin.calculator.CosmicCalculator.FunctionalProcessReport;
 import com.cosmic.vpplugin.calculator.CosmicCalculator.UseCaseReport;
@@ -270,6 +269,7 @@ public final class CosmicAiService {
 
     public void stop() {
         cancelAnalysis();
+        stopTrial();
         runOnEdt(this::flushPersistence);       // ultimo salvataggio del modello nel progetto
         if (persistTimer != null) { persistTimer.stop(); persistTimer = null; }
         if (projectWatcherTimer != null) { projectWatcherTimer.stop(); projectWatcherTimer = null; }
@@ -316,8 +316,6 @@ public final class CosmicAiService {
     public void detach(CosmicAnalysisListener panel) { state.detach(panel); }
 
     private CosmicAnalysisListener uiListener() { return state; }
-
-    public boolean isAnalysisRunning() { return state.isRunning(); }
 
     /**
      * Interrompe l'analisi in corso (la misura si ferma al prossimo controllo; un passo gia' in corso sull'EDT finisce). v8.2: i diagrammi,
@@ -530,8 +528,10 @@ public final class CosmicAiService {
         return attempt < attempts && !readTimeout && !tag.contains("_retry");
     }
 
-    /** La fotografia dell'analisi in corso, altrimenti le impostazioni salvate adesso. */
+    /** La fotografia dell'analisi in corso o i valori della prova del modello, altrimenti le impostazioni salvate adesso. */
     private CosmicSettings.Snapshot cfg() {
+        Trial t = trial;
+        if (t != null) return t.settings;
         CosmicSettings.Snapshot run = state.runSettings();
         return run != null ? run : CosmicSettings.load();
     }
@@ -540,6 +540,10 @@ public final class CosmicAiService {
     private boolean beginRun(boolean incremental, String titleKey, String about, String document) {
         if (state.isChatBusy()) {
             state.onLog(Msg.get("log.waitChat"));
+            return false;
+        }
+        if (trial != null) {
+            state.onLog(Msg.get("trial.wait"));
             return false;
         }
         CosmicSettings.Snapshot settings = CosmicSettings.load();
@@ -621,6 +625,12 @@ public final class CosmicAiService {
     }
 
     private void checkCancelled() {
+        Trial t = trial;
+        if (t != null) {
+            if (t.stopped) throw new AnalysisCancelled();
+            if (System.currentTimeMillis() > t.end) throw new ModelTrial.TooLong();
+            return;
+        }
         if (state.isCancelRequested() || Thread.currentThread().isInterrupted()) throw new AnalysisCancelled();
     }
 
@@ -710,7 +720,7 @@ public final class CosmicAiService {
 
         // v8.2 (P-8.1.5) - il ciclo e tutte le sue vie d'uscita sono in PipelineDriver (testato senza VP); qui solo i passi
         final int[] diagramCount = {0};
-        final long[] drawingMs = {0}, measureStart = {0};
+        final long[] drawingMs = {0}, measureStart = {0}, before = new long[3];
         final int[] index = {0};
         PipelineDriver.Result result = PipelineDriver.run(chunks, MAX_CONSECUTIVE_FAILURES, new PipelineDriver.Steps() {
             @Override public UseCaseMeasurer.Outcome measure(UseCaseChunk chunk) throws Exception {
@@ -718,6 +728,9 @@ public final class CosmicAiService {
                 if (i == 0) {
                     clock.beginWork(allWork, false);         // la stima non conta la lettura del documento
                     measureStart[0] = System.currentTimeMillis();
+                    before[0] = callLog.size();
+                    before[1] = callLog.promptTokens();
+                    before[2] = callLog.completionTokens();
                 }
                 progress.begin(i, chunk, weights[i]);
                 if (outOfScope.contains(chunk.id)) {
@@ -763,7 +776,8 @@ public final class CosmicAiService {
             int measured = 0;
             for (double w : weights) if (w > 0) measured++;
             Pace.remember(cfg(), text.length(), listMs[0], Math.max(0, Math.round(read.seconds * 1000) - listMs[0]), total,
-                    System.currentTimeMillis() - measureStart[0] - drawingMs[0], measured);
+                    System.currentTimeMillis() - measureStart[0] - drawingMs[0], measured, before[0], before[1], before[2],
+                    callLog.size() - before[0], callLog.promptTokens() - before[1], callLog.completionTokens() - before[2]);
         }
         Thread.interrupted();             // l'annullamento puo' aver interrotto il thread: le notifiche seguenti non devono fallire
 
@@ -800,7 +814,7 @@ public final class CosmicAiService {
         // lettore
         StructureLlm recorded = (system, user, schema, maxTokens, tag) -> {
             for (int attempt = 1; ; attempt++) {
-                if (state.isRunning()) checkCancelled();
+                if (state.isRunning() || trial != null) checkCancelled();
                 if (modelGone != null) throw new PipelineDriver.StopRun(modelGone);
                 StructureLlm.Reply known = runReading.get(system, user, schema, maxTokens, tag);
                 if (known != null) return known;
@@ -809,13 +823,14 @@ public final class CosmicAiService {
                 try {
                     StructureLlm.Reply reply = client.call(system, user, schema, maxTokens, tag);
                     answered = true;
-                    callLog.add(reply.raw);
+                    calls().add(reply.raw);
                     runReading.put(system, user, schema, maxTokens, tag, reply);
                     TechLog.add("LLM, struttura " + tag + ": " + reply.finishReason + ", " + reply.completionTokens + " token, " + reply.seconds + " s");
                     return reply;
                 } catch (LmStudioStructureClient.TransportException e) {
                     healthGate();
                     if (!retryStructure(e, tag, attempt, RetryPolicy.attempts(e.status))) {
+                        serverFailed(e);
                         recheckAfterRefusal();
                         throw e;
                     }
@@ -824,6 +839,7 @@ public final class CosmicAiService {
                     sleepUnlessCancelled(wait);
                     healthGate();
                 } catch (IOException e) {
+                    if (e.getMessage() != null && e.getMessage().startsWith("HTTP ")) serverFailed(e);
                     healthGate();
                     recheckAfterRefusal();
                     throw e;
@@ -996,6 +1012,10 @@ public final class CosmicAiService {
 
     /** Il motore di misura (vedi {@link UseCaseMeasurer}) collegato all'LLM e allo Step 1 (Split) di questo servizio. */
     private UseCaseMeasurer newMeasurer(List<UseCaseChunk> chunks, UseCaseMeasurer.Hooks hooks) {
+        return newMeasurer(chunks, lastSectionScenarios, hooks);
+    }
+
+    private UseCaseMeasurer newMeasurer(List<UseCaseChunk> chunks, List<UseCaseChunk.SectionScenario> sections, UseCaseMeasurer.Hooks hooks) {
         // v10.1 (fase 3) - la misura passa lo schema JSON della risposta attesa; lo usa solo se MeasureConfig lo chiede
         CosmicMicroLoop.LlmCall measureCall = new CosmicMicroLoop.LlmCall() {
             @Override public String call(String systemPrompt, String userPrompt) throws IOException, InterruptedException {
@@ -1005,7 +1025,7 @@ public final class CosmicAiService {
                 return callLlmWithRetry(systemPrompt, userPrompt, jsonSchema);
             }
         };
-        return new UseCaseMeasurer(chunks, lastSectionScenarios, measureCall, this::splitScenarioPart, hooks, MAX_CHUNK_CHARS);
+        return new UseCaseMeasurer(chunks, sections, measureCall, this::splitScenarioPart, hooks, MAX_CHUNK_CHARS);
     }
 
     /**
@@ -1040,23 +1060,35 @@ public final class CosmicAiService {
                 if (pieces.length > 1 && piece.trim().isEmpty()) continue;
                 if (HEADER_ONLY_LINE.matcher(piece).matches()) continue;
                 if (kept.length() > 0) kept.append('\n');
-                kept.append(pieces.length > 1 ? piece.trim() : piece);
+                String row = pieces.length > 1 ? piece.trim() : piece;
+                kept.append(raw == original ? row : oneSentencePerRow(row));
             }
         }
         t = kept.toString().trim();
         return t.isEmpty() ? original : t;
     }
 
-    public static final String PLUGIN_VERSION = "10.1.9";
+    /** L'inizio di una riga dello Split (numero e chi agisce) seguito da due o piu' frasi, ognuna con il sistema come soggetto. */
+    private static final java.util.regex.Pattern SYSTEM_SENTENCES = java.util.regex.Pattern.compile("(?i)^(\\s*(?:[\\w.]+[\\t ]+)?(?:system[\\t ]+)?)(the system\\s.*?[.;]\\s+the system\\s.*)$");
+
+    /**
+     * P-10.1.120 - Lo Split deve lasciare una frase per riga ([CosMet], [Prompt]). Quando l'LLM ne tiene insieme piu' d'una ("The system checks A. The
+     * system checks B. The system records C."), ognuna prende la sua riga con lo stesso inizio: cosi' un controllo si misura da solo e non diventa
+     * una Read.
+     */
+    static String oneSentencePerRow(String row) {
+        java.util.regex.Matcher m = SYSTEM_SENTENCES.matcher(row);
+        return m.matches() ? m.group(1) + m.group(2).replaceAll("(?i)(?<=[.;])\\s+(?=the system\\s)", "\n" + java.util.regex.Matcher.quoteReplacement(m.group(1))) : row;
+    }
+
+    public static final String PLUGIN_VERSION = "10.1.10";
     /** Le novita' di questa versione, per chi usa il plugin: compaiono in Impostazioni, "Informazioni". */
-    public static final String BUILD_FEATURES = "Tre diagrammi nuovi, disegnati dalla misura. Il diagramma di attività di ogni processo funzionale mostra i movimenti "
-            + "passo per passo e segue le correzioni. Il diagramma di contesto COSMIC mostra il software, i suoi utenti e i CFP scambiati. Le classi del dominio "
-            + "mostrano gli oggetti di interesse: rinominare una classe corregge la misura. Si scelgono nelle Impostazioni. "
-            + "Ctrl+Z annulla anche un movimento appena aggiunto, e il testo dello use case c'è anche quando i passi non sono numerati.";
-    public static final String BUILD_FEATURES_EN = "Three new diagrams, drawn from the measurement. The activity diagram of each functional process shows the movements "
-            + "step by step and follows the corrections. The COSMIC context diagram shows the software, its users and the CFP exchanged. The domain classes "
-            + "show the objects of interest: renaming a class corrects the measurement. They are chosen in the Settings. "
-            + "Ctrl+Z also undoes a movement just added, and the text of the use case is there even when the steps are not numbered.";
+    public static final String BUILD_FEATURES = "\"Prova il modello\", nelle Impostazioni, fa misurare al tuo modello un esempio breve e dice se è adatto. "
+            + "Prima di misurare vedi quante richieste e quanti token servono. I diagrammi nuovi sono più leggibili, ci sono anche per i processi avviati da un timer, "
+            + "e si possono unire due classi. La misura conta meno movimenti inventati. Il pallino resta dentro la finestra di Visual Paradigm.";
+    public static final String BUILD_FEATURES_EN = "\"Try the model\", in the Settings, has your model measure a short example and tells you whether it is suitable. "
+            + "Before measuring you see how many requests and tokens are needed. The new diagrams are easier to read, they are there also for processes started by a timer, "
+            + "and two classes can be merged. The measurement counts fewer invented movements. The dot stays inside the Visual Paradigm window.";
 
     /** v6.2 - "Spazi" esotici che l'LLM copia dal .docx: NBSP, U+202F (stretto), spazi larghi, ideografico. */
     private static final java.util.regex.Pattern EXOTIC_SPACES = java.util.regex.Pattern.compile(
@@ -1319,7 +1351,7 @@ public final class CosmicAiService {
         int unmeasured = countUnmeasuredSentences(model);
         if (unmeasured > 0) ui.onLog(Msg.count("log.unmeasured", unmeasured));
         if (violations > 0) ui.onLog(Msg.count("log.violations", violations));
-        ui.onLog(Msg.get("log.usage", callLog.size(), callLog.promptTokens(), callLog.completionTokens()));
+        ui.onLog(Msg.get("log.usage", callLog.size(), Msg.number(callLog.promptTokens()), Msg.number(callLog.completionTokens())));
     }
 
     private RunEnd measuredEnd(String interrupted) {
@@ -1381,17 +1413,6 @@ public final class CosmicAiService {
         return ("\uFEFF" + text).getBytes(StandardCharsets.UTF_8);
     }
 
-    private static String movementWord(String dm) {
-        if (dm == null || dm.trim().isEmpty()) return "No data movement";
-        switch (dm.trim().toUpperCase()) {
-            case "E": return "Entry";
-            case "X": return "Exit";
-            case "R": return "Read";
-            case "W": return "Write";
-            default: return dm;
-        }
-    }
-
     // ======================================================================
     // Validazione Modello vs Requisiti
     // ======================================================================
@@ -1439,8 +1460,8 @@ public final class CosmicAiService {
 
     /** true (con una riga di log) se c'e' un'analisi in corso: Assistente e validazione leggerebbero un modello a meta'. */
     private boolean refusedWhileRunning() {
-        if (!state.isRunning()) return false;
-        state.onLog(Msg.get("log.waitRun"));
+        if (!state.isRunning() && trial == null) return false;
+        state.onLog(Msg.get(state.isRunning() ? "log.waitRun" : "trial.wait"));
         return true;
     }
 
@@ -1706,6 +1727,8 @@ public final class CosmicAiService {
                 if (added != null) recomputeAndPublish(Msg.get("sync.added", added.name), added);
             } else if (element instanceof IAssociation) {
                 if (applyAssociation((IAssociation) element, true)) recomputeAndPublish(Msg.get("sync.linked"), null);
+            } else if (element instanceof IClass) {
+                redrawLater(Collections.<UseCase>emptySet());           // due classi divise di nuovo da un Ctrl+Z in VP
             }
         });
     }
@@ -1718,6 +1741,8 @@ public final class CosmicAiService {
                 if (removeUseCaseIfPresent((IUseCase) element)) recomputeAndPublish(Msg.get("sync.removed"), null);
             } else if (element instanceof IAssociation) {
                 if (applyAssociation((IAssociation) element, false)) recomputeAndPublish(Msg.get("sync.unlinked"), null);
+            } else if (element instanceof IClass) {
+                redrawLater(Collections.<UseCase>emptySet());           // due classi unite da VP
             }
         });
     }
@@ -1998,8 +2023,6 @@ public final class CosmicAiService {
 
     /** Quante volte e' stato davvero ricalcolato lo scope (test e diagnostica). */
     private int scopeComputations;
-
-    int scopeComputationCount() { return scopeComputations; }
 
     private static Object endOf(Object relationship, String getter) {
         return VpProjectReader.endOf(relationship, getter);
@@ -2380,10 +2403,7 @@ public final class CosmicAiService {
         if (changed) markDirty();
         modelChangeListener.attachToExistingElements(project);            // v6.0: rename in tempo reale anche dopo la riapertura
         overviews.opened(model);
-        for (String id : model.objectClasses.keySet()) {
-            Object c = VpModelLookup.elementById(project, id);
-            if (c instanceof IClass) modelChangeListener.follow((IClass) c);
-        }
+        followClasses(model);
 
         if (ui != null) {
             ui.onLog(Msg.get("log.restored", model.useCaseCount(), lastReport.totalCfp));
@@ -2825,9 +2845,23 @@ public final class CosmicAiService {
         now.removeIf(uc -> model.findUseCase(uc.id) != uc);            // tolto o rimisurato nel frattempo
         if (!now.isEmpty()) activities.changed(model, lastReport, now);
         if (state.isRunning()) return;                                 // gli altri due a misura finita
+        boolean corrected = false;
+        for (MeasureDiagrams.Rename r; (r = overviews.fromVp(model)) != null; ) corrected |= renameObject(null, r);
+        if (corrected) return;                                         // la correzione ha gia' chiesto il prossimo giro
         String before = overviewIds();
         overviews.update(model, lastReport, Collections.<MeasureDiagrams.Kind>emptySet());
-        if (!before.equals(overviewIds())) markDirty();
+        if (before.equals(overviewIds())) return;
+        markDirty();
+        followClasses(model);
+    }
+
+    /** Rinominare una classe della misura la corregge, anche se la classe c'era gia' quando il plugin l'ha riconosciuta. */
+    private void followClasses(CosmicJsonModel model) {
+        IProject project = ApplicationManager.instance().getProjectManager().getProject();
+        for (String id : model.objectClasses.keySet()) {
+            Object c = VpModelLookup.elementById(project, id);
+            if (c instanceof IClass) modelChangeListener.follow((IClass) c);
+        }
     }
 
     // ----------------------------------------------------------------------
@@ -2873,11 +2907,17 @@ public final class CosmicAiService {
             log(Msg.get("sync.objectBusy", r.object.name));
             return;
         }
-        String old = r.object.name;
-        Set<UseCase> changed = edits.apply(currentModel, r.object.rows, ManualEdits.Field.OBJECT_OF_INTEREST, r.to);
-        if (changed.isEmpty()) return;
-        if (r.joined == null) currentModel.objectClasses.put(classId, MeasureDiagramPlanner.objectKey(r.to));
-        recomputeAndPublish(total -> Msg.get(r.joined == null ? "sync.objectRenamed" : "sync.objectsJoined", old, r.to, r.object.rows.size(), total), changed);
+        renameObject(classId, r);
+    }
+
+    /** @param classId la classe rinominata; null se i collegamenti fra classi e oggetti sono gia' a posto */
+    private boolean renameObject(String classId, MeasureDiagrams.Rename r) {
+        Set<UseCase> changed = edits.apply(currentModel, r.rows, ManualEdits.Field.OBJECT_OF_INTEREST, r.to);
+        if (changed.isEmpty()) return false;
+        if (classId != null && r.joined != null) overviews.joined(classId, r);
+        else if (classId != null) currentModel.objectClasses.put(classId, MeasureDiagramPlanner.objectKey(r.to));
+        recomputeAndPublish(total -> Msg.get(r.joined == null ? "sync.objectRenamed" : "sync.objectsJoined", r.object.name, r.to, r.rows.size(), total), changed);
+        return true;
     }
 
     private final class OverviewCanvas implements MeasureDiagrams.Canvas {
@@ -2903,15 +2943,25 @@ public final class CosmicAiService {
             t.note = plan.note(Msg::get);
             t.boundary = Msg.get("context.boundary");
             t.storage = Msg.get("context.storage");
-            t.data = Msg.get("context.data");
             return draw(t.title, () -> generator().context(plan, t, drawing.diagram(diagramId), numbersOnly));
         }
 
-        @Override public String classes(MeasureDiagramPlanner.ClassPlan plan, String diagramId, Map<String, String> known, Map<String, Set<Object>> was) {
+        @Override public List<MeasureDiagramGenerator.ClassView> classViews(String diagramId) { return MeasureDiagramGenerator.classViews(drawing.diagram(diagramId)); }
+
+        @Override public void removeView(String diagramId, String shapeId) {
+            suppressSync.incrementAndGet();
+            try {
+                MeasureDiagramGenerator.removeView(drawing.diagram(diagramId), shapeId);
+            } finally {
+                suppressSync.decrementAndGet();
+            }
+        }
+
+        @Override public String classes(MeasureDiagramPlanner.ClassPlan plan, String diagramId, Map<String, String> known, Map<String, Set<Object>> was, Map<String, int[]> spots) {
             MeasureDiagramGenerator.Texts t = new MeasureDiagramGenerator.Texts();
             t.title = Msg.get("classes.title", plan.system).trim();
             t.note = plan.note(Msg::get);
-            return draw(t.title, () -> generator().classes(plan, t, drawing.diagram(diagramId), known, was));
+            return draw(t.title, () -> generator().classes(plan, t, drawing.diagram(diagramId), known, was, spots));
         }
 
         @Override public boolean exists(String diagramId) { return drawing.exists(diagramId); }
@@ -3034,10 +3084,6 @@ public final class CosmicAiService {
     public Integer currentCfp() {
         CosmicReport r = lastReport;
         return currentModel == null || r == null ? null : r.totalCfp;
-    }
-
-    private static String emptyToNull(String s) {
-        return s == null || s.trim().isEmpty() ? null : s.trim();
     }
 
     // ======================================================================
@@ -3570,7 +3616,7 @@ public final class CosmicAiService {
                 healthGate();
                 if (!RetryPolicy.temporary(e.status, e.body)) {
                     recheckAfterRefusal();
-                    throw new IOException(e.getMessage() + RetryPolicy.hint(e.status, e.body), e);
+                    throw serverFailed(new IOException(e.getMessage() + RetryPolicy.hint(e.status, e.body), e));
                 }
                 failure = e;
                 status = e.status;
@@ -3587,9 +3633,9 @@ public final class CosmicAiService {
             }
             if (attempt >= RetryPolicy.attempts(status)) {
                 if (failure instanceof java.net.http.HttpTimeoutException) {
-                    throw new IOException(Msg.get("llm.timeout", cfg().timeoutSec), failure);
+                    throw serverFailed(new IOException(Msg.get("llm.timeout", cfg().timeoutSec), failure));
                 }
-                throw failure;
+                throw failure instanceof EmptyReply ? failure : serverFailed(failure);
             }
             long wait = RetryPolicy.waitAfter(status, retryAfter, attempt);
             llmLog(retryMessage(status, failure, wait));
@@ -3659,7 +3705,7 @@ public final class CosmicAiService {
                     + (response.statusCode() / 100 == 2 ? "" : ": " + body.substring(0, Math.min(1000, body.length()))));
             java.util.function.BiConsumer<String, String> obs = exchangeObserver;
             if (obs != null) obs.accept(requestBody, response.statusCode() + " " + response.body());
-            if (measure != null) callLog.add(response.body());            // il costo della misura, non dell'Assistente
+            if (measure != null) calls().add(response.body());            // il costo della misura, non dell'Assistente
             if (response.statusCode() / 100 == 2) return response.body();
             if (dialect.learn(response.statusCode(), response.body(), requestBody, this::fieldRefused)) continue;
             throw new LlmHttpException(response.statusCode(), response.body(), response.headers().firstValue("Retry-After").orElse(null));
@@ -3807,8 +3853,12 @@ public final class CosmicAiService {
 
     /** Il server e' pronto? Se no la richiesta non parte, e il messaggio dice che cosa fare (thread di lavoro). */
     private void checkHealth(CosmicAnalysisListener ui) throws IOException, InterruptedException {
+        checkHealth((Consumer<String>) m -> postLog(ui, m));
+    }
+
+    private void checkHealth(Consumer<String> warnings) throws IOException, InterruptedException {
         CosmicSettings.Snapshot cfg = cfg();
-        LlmHealth.Status status = LlmHealth.preflight(new LlmHttp(cfg), cfg.endpointUrl, cfg.modelName, m -> postLog(ui, m));
+        LlmHealth.Status status = LlmHealth.preflight(new LlmHttp(cfg), cfg.endpointUrl, cfg.modelName, warnings);
         runLoaded = status.model != null && status.model.loaded;
         modelGone = null;
         if (state.isRunning() && status.model != null) run.info.put(RunRecord.QUANTIZATION, status.model.quantization);
@@ -3878,6 +3928,146 @@ public final class CosmicAiService {
         String text = Msg.get("set.test.loaded", model, s.model.loadedContext);
         return s.model.loadedContext >= LlmHealth.RECOMMENDED_CONTEXT ? text
                 : text + " " + Msg.get("health.context", s.model.loadedContext, LlmHealth.RECOMMENDED_CONTEXT);
+    }
+
+    // ---- "Prova il modello" (ModelTrial): lo stesso client e le stesse regole dell'analisi, senza toccare il progetto
+
+    /** Una prova in corso, con i valori del modulo e il suo conto delle richieste. */
+    private static final class Trial {
+        final CosmicSettings.Snapshot settings;
+        final CallLog calls = new CallLog();
+        final long end = System.currentTimeMillis() + ModelTrial.LIMIT_MS;
+        volatile Thread thread;
+        volatile boolean stopped;
+        /** L'ultima richiesta rinunciata per colpa del server o della rete: il modello non c'entra, e non si giudica. */
+        volatile IOException failure;
+
+        Trial(CosmicSettings.Snapshot settings) {
+            this.settings = settings;
+        }
+    }
+
+    /** null = nessuna prova in corso. */
+    private volatile Trial trial;
+
+    private CallLog calls() {
+        Trial t = trial;
+        return t == null ? callLog : t.calls;
+    }
+
+    private IOException serverFailed(IOException e) {
+        Trial t = trial;
+        if (t != null) t.failure = e;
+        return e;
+    }
+
+    /**
+     * Prova il modello con i valori del modulo (anche non salvati), da chiamare sull'EDT; anche le risposte arrivano sull'EDT.
+     *
+     * @param document il documento scelto, per dire quanto durerebbe; null se non c'e'
+     * @param stage    a che punto e'
+     * @param answer   l'esito, e se il modello e' adatto
+     * @param failed   perche' la prova non si e' potuta fare; null se l'ha interrotta l'utente
+     */
+    public void tryModel(CosmicSettings.Snapshot settings, File document, Consumer<String> stage, java.util.function.BiConsumer<String, ModelTrial.Verdict> answer,
+                         Consumer<String> failed) {
+        if (trial != null) return;
+        if (state.isRunning() || state.isChatBusy()) {
+            failed.accept(Msg.get("trial.busy"));
+            return;
+        }
+        final Trial t = new Trial(settings);
+        trial = t;
+        final MeasureConfig before = MeasureConfig.current();
+        final StringBuilder warnings = new StringBuilder();
+        background(() -> {
+            t.thread = Thread.currentThread();
+            TechLog.add("======== Prova del modello " + settings.modelName + ", server " + settings.endpointUrl);
+            try {
+                answersSeen = 0;
+                slowestAnswerMs = 0;
+                runReading = new ReadingMemory();
+                checkHealth(m -> warnings.append(' ').append(m));
+                ModelTrial.Result r = ModelTrial.run(trialEngine(t), s -> SwingUtilities.invokeLater(() -> stage.accept(s)), System::currentTimeMillis);
+                long chars = document == null ? 0 : com.cosmic.vpplugin.document.RunningLines.of(DocumentParserFactory.extractText(document)).text.length();
+                String text = ModelTrial.text(r, settings.get(CosmicSettings.MEASURE_MODE), document == null ? null : document.getName(), chars, t.calls.size(),
+                        t.calls.promptTokens() + t.calls.completionTokens(),
+                        !com.cosmic.vpplugin.llm.ServerDialect.of(settings.endpointUrl, settings.modelName).accepts(com.cosmic.vpplugin.llm.ServerDialect.Field.JSON_SCHEMA));
+                TechLog.add("Prova del modello: " + text);
+                return new Object[]{text + warnings, r.verdict()};
+            } catch (AnalysisCancelled | InterruptedException e) {
+                return new Object[0];
+            } finally {
+                MeasureConfig.set(before);
+                trial = null;
+            }
+        }, r -> {
+            if (r.length == 0) failed.accept(null);
+            else answer.accept((String) r[0], (ModelTrial.Verdict) r[1]);
+        }, failed);
+    }
+
+    /** "Interrompi la prova". */
+    public void stopTrial() {
+        Trial t = trial;
+        if (t == null) return;
+        t.stopped = true;
+        if (t.thread != null) t.thread.interrupt();
+    }
+
+    private ModelTrial.Engine trialEngine(Trial t) {
+        return new ModelTrial.Engine() {
+            @Override
+            public StructureResult read(String text) throws Exception {
+                StructureResult read = null;
+                try {
+                    read = readStructure(text, null, null);
+                } catch (IOException | RuntimeException e) {
+                    TechLog.add("Prova del modello, lettura: " + describe(e));       // una risposta che non si legge: giudica chi confronta
+                }
+                verify();
+                return read;
+            }
+
+            @Override
+            public Map<String, int[]> measure(StructureResult read, MeasureConfig mode) throws Exception {
+                MeasureConfig.set(mode);
+                List<UseCaseChunk> chunks = read.chunking.chunks;
+                UseCaseMeasurer measurer = newMeasurer(chunks, read.chunking.sectionScenarios, new UseCaseMeasurer.Hooks() {
+                    @Override public void onStage(UseCaseChunk c, String s) { }
+                    @Override public void onSentence(UseCaseChunk c, int i, int n, String s, String at) { }
+                    @Override public void onLog(UseCaseChunk c, String m) { TechLog.add("Prova del modello, " + c.id + ": " + m); }
+                    @Override public void checkCancelled() { CosmicAiService.this.checkCancelled(); }
+                });
+                CosmicJsonModel model = new CosmicJsonModel();
+                Set<String> known = new HashSet<>();
+                for (UseCaseChunk c : chunks) known.add(c.id);
+                for (UseCaseChunk c : chunks) {
+                    CosmicJsonModel.FunctionalArea area = model.findOrCreateArea(c.functionalAreaRef, c.functionalAreaName, c.subsystem);
+                    area.addUseCase(ModelAssembler.buildUseCase(model, c, measurer.measure(c.id), area, chunks, known, read.chunking.actors));
+                    verify();
+                }
+                Map<String, int[]> out = new LinkedHashMap<>();
+                for (CosmicCalculator.UseCaseReport u : new CosmicCalculator().compute(model).allUseCases()) {
+                    int[] cfp = new int[4];
+                    for (CosmicCalculator.FunctionalProcessReport f : u.functionalProcesses) {
+                        cfp[0] += f.entryCount;
+                        cfp[1] += f.exitCount;
+                        cfp[2] += f.readCount;
+                        cfp[3] += f.writeCount;
+                    }
+                    out.put(u.id, cfp);
+                }
+                return out;
+            }
+
+            /** Interrotta, troppo lunga, o il server non ha risposto: niente giudizio sul modello. */
+            private void verify() throws IOException {
+                checkCancelled();
+                if (modelGone != null) throw new IOException(modelGone);
+                if (t.failure != null) throw t.failure;
+            }
+        };
     }
 
     /** Un lavoro breve di rete fuori dall'EDT (thread proprio: non deve aspettare la chat in coda). */

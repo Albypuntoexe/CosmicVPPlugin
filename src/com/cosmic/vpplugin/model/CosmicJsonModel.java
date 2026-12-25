@@ -93,13 +93,6 @@ public final class CosmicJsonModel {
         return null;
     }
 
-    /** L'area il cui package su VP ha questo id (null se nessuna). */
-    public FunctionalArea findAreaByPackageId(String vpPackageId) {
-        if (vpPackageId == null) return null;
-        for (FunctionalArea a : areas) if (vpPackageId.equals(a.vpPackageId)) return a;
-        return null;
-    }
-
     /**
      * v5.1 - L'area il cui CONTENITORE su VP ha questo id: il package dell'area oppure il suo System Boundary
      * ({@code ISystem}), che dalla v5.1 e' il genitore diretto degli {@code IUseCase} dell'area.
@@ -156,16 +149,6 @@ public final class CosmicJsonModel {
         }
         String out = sb.toString().trim();
         return out.isEmpty() ? original : out;
-    }
-
-    /** v7.0 - I "genitori" di generalizzazione di {@code uc}: gli use case che lo elencano in {@code generalizesIds} (di cui {@code uc} e' figlio). */
-    public List<UseCase> generalizationParentsOf(UseCase uc) {
-        List<UseCase> out = new ArrayList<>();
-        if (uc == null) return out;
-        for (UseCase other : allUseCases()) {
-            if (other != uc && other.generalizesIds.contains(uc.id)) out.add(other);
-        }
-        return out;
     }
 
     /**
@@ -248,12 +231,6 @@ public final class CosmicJsonModel {
     public UseCase findUseCase(String id) {
         if (id == null) return null;
         for (FunctionalArea a : areas) for (UseCase uc : a.useCases) if (id.equals(uc.id)) return uc;
-        return null;
-    }
-
-    public UseCase findUseCaseByVpId(String vpElementId) {
-        if (vpElementId == null) return null;
-        for (FunctionalArea a : areas) for (UseCase uc : a.useCases) if (vpElementId.equals(uc.vpElementId)) return uc;
         return null;
     }
 
@@ -621,10 +598,6 @@ public final class CosmicJsonModel {
             return !abstractUc && !fragment && !outOfScope;
         }
 
-        /** true se ha figli di generalizzazione (quindi e' un genitore, astratto o no). */
-        public boolean isGeneralizationParent() {
-            return generalizesIds != null && !generalizesIds.isEmpty();
-        }
     }
 
     public static final class FunctionalProcess {

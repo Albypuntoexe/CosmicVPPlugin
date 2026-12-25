@@ -116,6 +116,7 @@ final class GuideBar extends JComponent {
             g2.setFont(getFont().deriveFont(now ? Font.BOLD : Font.PLAIN));
             FontMetrics m = g2.getFontMetrics();
             String text = Msg.get("guide." + s) + (s == Step.REVIEW && where.model && where.toReview > 0 ? " (" + where.toReview + ")" : "");
+            text = UiKit.shorten(text, m, w - d - 20);                           // un pannello stretto: finisce con i puntini, non sotto il cerchio dopo
             int left = x + Math.max(8, (w - d - 8 - m.stringWidth(text)) / 2), top = (h - d) / 2;
             Color ring = now || done ? Theme.accent() : Theme.hint();
             g2.setColor(ring);

@@ -135,21 +135,6 @@ public final class VpModelLookup {
         return null;
     }
 
-    /** Le forme (viste) di un diagramma ({@code toDiagramElementArray()} o {@code diagramElementIterator()}); vuota se l'API non risponde. */
-    public static List<Object> diagramElementsOf(Object diagram) {
-        List<Object> out = new ArrayList<>();
-        collect(diagram, "toDiagramElementArray", out);
-        if (out.isEmpty()) {
-            collect(diagram, "diagramElementIterator", out);
-        }
-        return out;
-    }
-
-    /** L'elemento MODEL a cui punta una forma ({@code getModelElement()}), null se non disponibile. */
-    public static Object modelElementOf(Object diagramElement) {
-        return VpProjectReader.endOf(diagramElement, "getModelElement");
-    }
-
     /** Figli diretti di un elemento ({@code toChildArray()} o {@code childIterator()}); vuota se l'API non risponde. */
     public static List<Object> childrenOf(Object element) {
         List<Object> out = new ArrayList<>();

@@ -13,13 +13,15 @@ import java.util.Date;
 
 /**
  * Il log grezzo: cosmic.log nella cartella del plugin, con tutto cio' che succede da quando si apre Visual Paradigm. Riparte da zero a ogni
- * apertura; quello della volta prima resta in cosmic-previous.log, perche' dopo un blocco la prima cosa che si fa e' riaprire. Il pannello
- * mostra solo le frasi per chi misura. Mai la chiave API ne' il testo del documento per intero.
+ * apertura; quelli delle ultime volte restano, da cosmic-previous.log (la piu' recente) a cosmic-previous-4.log, perche' dopo un blocco la prima
+ * cosa che si fa e' riaprire, anche piu' volte (P-10.1.117). Il pannello mostra solo le frasi per chi misura. Mai la chiave API ne' il testo del
+ * documento per intero.
  */
 public final class TechLog {
 
     static final String NAME = "cosmic.log";
     static final String PREVIOUS = "cosmic-previous.log";
+    static final int KEPT = 4;
 
     private static File file;
     private static Writer out;
@@ -32,7 +34,10 @@ public final class TechLog {
         if (dir == null || !dir.isDirectory()) return;
         File f = new File(dir, NAME);
         try {
-            if (f.isFile()) Files.move(f.toPath(), new File(dir, PREVIOUS).toPath(), StandardCopyOption.REPLACE_EXISTING);
+            for (int i = KEPT; i >= 1 && f.isFile(); i--) {
+                File from = i == 1 ? f : new File(dir, previous(i - 1));
+                if (from.isFile()) Files.move(from.toPath(), new File(dir, previous(i)).toPath(), StandardCopyOption.REPLACE_EXISTING);
+            }
             out = Files.newBufferedWriter(f.toPath(), StandardCharsets.UTF_8);
             file = f;
         } catch (IOException | RuntimeException e) {
@@ -41,6 +46,9 @@ public final class TechLog {
         }
         add(title);
     }
+
+    /** Il nome del log di {@code n} aperture fa. */
+    static String previous(int n) { return n == 1 ? PREVIOUS : PREVIOUS.replace(".log", "-" + n + ".log"); }
 
     public static synchronized void close() {
         try {

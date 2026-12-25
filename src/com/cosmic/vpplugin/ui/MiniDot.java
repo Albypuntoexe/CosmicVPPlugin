@@ -23,20 +23,21 @@ import java.awt.Font;
 import java.awt.FontMetrics;
 import java.awt.Graphics;
 import java.awt.Graphics2D;
-import java.awt.GraphicsDevice;
 import java.awt.GraphicsEnvironment;
+import java.awt.Insets;
 import java.awt.Point;
 import java.awt.Rectangle;
 import java.awt.Window;
+import java.awt.event.ComponentAdapter;
+import java.awt.event.ComponentEvent;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.awt.geom.Arc2D;
 import java.awt.geom.Ellipse2D;
-import java.util.ArrayList;
-import java.util.List;
 
 /**
- * Il pannello ridotto a un pallino sopra la finestra di VP: si trascina, mostra l'andamento dell'analisi e con un clic riapre il pannello.
+ * Il pannello ridotto a un pallino dentro la finestra di VP: si trascina, mostra l'andamento dell'analisi e con un clic riapre il pannello. Non
+ * esce dalla finestra, dove coprirebbe le altre applicazioni, e la segue quando si sposta o cambia misura.
  * Riceve lo stato come osservatore, non come pannello: un'analisi che aspetta una scelta continua ad aspettare il pannello vero. Solo EDT.
  */
 final class MiniDot implements CosmicAnalysisListener {
@@ -48,8 +49,18 @@ final class MiniDot implements CosmicAnalysisListener {
     private static final Color DISC = new Color(28, 95, 168), RING = new Color(205, 213, 222);
     private static MiniDot current;
 
+    /** Quanto sta dal bordo destro e da quello basso della finestra, se nessuno l'ha spostato. */
+    static final Point CORNER = new Point(SIZE + 32, SIZE + 64);
+
+    private final Window frame;
     private final JWindow window;
     private final Face face = new Face();
+    /** Quanto dista il suo angolo in alto a sinistra dal bordo destro e da quello basso della finestra di VP. */
+    private Point fromCorner = CosmicSettings.dotPosition() == null ? CORNER : CosmicSettings.dotPosition();
+    private final ComponentAdapter follow = new ComponentAdapter() {
+        @Override public void componentMoved(ComponentEvent e) { window.setLocation(place(fromCorner, home())); }
+        @Override public void componentResized(ComponentEvent e) { window.setLocation(place(fromCorner, home())); }
+    };
     private final Timer spin = new Timer(80, e -> { face.angle = (face.angle + 12) % 360; face.repaint(); });
     private String step = "";
     private long remainingMs = -1;
@@ -67,12 +78,13 @@ final class MiniDot implements CosmicAnalysisListener {
         if (current == null) return;
         CosmicAiService.getInstance().watch(null);
         current.spin.stop();
+        if (current.frame != null) current.frame.removeComponentListener(current.follow);
         current.window.dispose();
         current = null;
     }
 
     private MiniDot(Component owner, Runnable reopen) {
-        Window frame = owner instanceof Window ? (Window) owner : owner == null ? null : SwingUtilities.getWindowAncestor(owner);
+        frame = owner instanceof Window ? (Window) owner : owner == null ? null : SwingUtilities.getWindowAncestor(owner);
         window = new JWindow(frame);
         window.setSize(SIZE, SIZE);
         window.setContentPane(face);
@@ -81,10 +93,8 @@ final class MiniDot implements CosmicAnalysisListener {
         } catch (UnsupportedOperationException e) {
             face.square = true;                       // il sistema non ha finestre sagomate: resta un quadrato
         }
-        List<Rectangle> screens = screens();
-        Rectangle home = frame != null && frame.isShowing() ? frame.getBounds() : screens.get(0);
-        Point corner = new Point(home.x + home.width - SIZE - 32, home.y + home.height - SIZE - 64);
-        window.setLocation(place(CosmicSettings.dotPosition(), corner, screens));
+        window.setLocation(place(fromCorner, home()));
+        if (frame != null) frame.addComponentListener(follow);
         Mouse mouse = new Mouse(reopen);
         face.addMouseListener(mouse);
         face.addMouseMotionListener(mouse);
@@ -92,18 +102,18 @@ final class MiniDot implements CosmicAnalysisListener {
         window.setVisible(true);
     }
 
-    /** Dove mettere il pallino: la posizione salvata se si vede ancora tutta, altrimenti l'angolo, riportato dentro uno schermo. */
-    static Point place(Point saved, Point corner, List<Rectangle> screens) {
-        if (saved != null) for (Rectangle s : screens) if (s.contains(new Rectangle(saved.x, saved.y, SIZE, SIZE))) return saved;
-        Rectangle in = screens.get(0);
-        for (Rectangle s : screens) if (s.contains(corner)) in = s;
-        return new Point(Math.max(in.x, Math.min(corner.x, in.x + in.width - SIZE)), Math.max(in.y, Math.min(corner.y, in.y + in.height - SIZE)));
+    /** Dove mettere il pallino: sempre tutto dentro {@code home}. */
+    static Point place(Point fromCorner, Rectangle home) {
+        int x = home.x + home.width - fromCorner.x, y = home.y + home.height - fromCorner.y;
+        return new Point(Math.max(home.x, Math.min(x, home.x + home.width - SIZE)), Math.max(home.y, Math.min(y, home.y + home.height - SIZE)));
     }
 
-    private static List<Rectangle> screens() {
-        List<Rectangle> out = new ArrayList<>();
-        for (GraphicsDevice d : GraphicsEnvironment.getLocalGraphicsEnvironment().getScreenDevices()) out.add(d.getDefaultConfiguration().getBounds());
-        return out;
+    /** La finestra di VP senza la cornice; se non si vede, lo schermo. */
+    private Rectangle home() {
+        if (frame == null || !frame.isShowing()) return GraphicsEnvironment.getLocalGraphicsEnvironment().getMaximumWindowBounds();
+        Rectangle b = frame.getBounds();
+        Insets i = frame.getInsets();
+        return new Rectangle(b.x + i.left, b.y + i.top, b.width - i.left - i.right, b.height - i.top - i.bottom);
     }
 
     // ------------------------------------------------------------------ andamento
@@ -198,7 +208,9 @@ final class MiniDot implements CosmicAnalysisListener {
             Point now = e.getLocationOnScreen();
             if (!dragged && pressed.distance(now) < DRAG_THRESHOLD) return;
             dragged = true;
-            window.setLocation(origin.x + now.x - pressed.x, origin.y + now.y - pressed.y);
+            Rectangle home = home();
+            Point to = new Point(origin.x + now.x - pressed.x, origin.y + now.y - pressed.y);
+            window.setLocation(place(new Point(home.x + home.width - to.x, home.y + home.height - to.y), home));
         }
 
         @Override
@@ -206,8 +218,9 @@ final class MiniDot implements CosmicAnalysisListener {
             if (pressed == null) return;
             pressed = null;
             if (dragged) {
-                window.setLocation(place(window.getLocation(), window.getLocation(), screens()));
-                CosmicSettings.saveDotPosition(window.getLocation());
+                Rectangle home = home();
+                fromCorner = new Point(home.x + home.width - window.getX(), home.y + home.height - window.getY());
+                CosmicSettings.saveDotPosition(fromCorner);
             } else if (SwingUtilities.isLeftMouseButton(e)) {
                 try {
                     reopen.run();

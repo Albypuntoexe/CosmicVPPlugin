@@ -141,7 +141,7 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
 
     // --- v4.0: impostazioni LLM
     private final SettingsPanel settingsPanel = new SettingsPanel(this::onRemoveDataClicked, this::reopen,
-            () -> ApplicationManager.instance().getViewManager().getRootFrame());
+            () -> ApplicationManager.instance().getViewManager().getRootFrame(), () -> pendingRequirementsFile);
 
     private final StructurePanel structure = new StructurePanel(new StructurePanel.Actions() {
         @Override
@@ -867,7 +867,7 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
         updateGuide();
         try {
             return MeasurementScopeDialog.choose(ApplicationManager.instance().getViewManager().getRootFrame(), useCases, proposed,
-                    chosen -> Pace.estimateMs(settings, CosmicAiService.getInstance().analyzedLength(), useCases.size(), chosen));
+                    chosen -> Pace.estimate(settings, CosmicAiService.getInstance().analyzedLength(), useCases.size(), chosen));
         } finally {
             choosingScope = false;
             updateGuide();

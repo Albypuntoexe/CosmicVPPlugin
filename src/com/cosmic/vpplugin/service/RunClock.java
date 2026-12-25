@@ -1,5 +1,7 @@
 package com.cosmic.vpplugin.service;
 
+import com.cosmic.vpplugin.i18n.Msg;
+
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.LongSupplier;
@@ -134,4 +136,12 @@ public final class RunClock {
 
     /** Una stima non ha i secondi: "meno di un minuto" lo dice chi scrive (0), poi minuti interi arrotondati. */
     public static long minutes(long ms) { return ms < 60_000 ? 0 : Math.round(ms / 60_000.0); }
+
+    /** Una durata stimata: "circa 40 minuti". */
+    public static String about(long ms) {
+        long minutes = minutes(ms);
+        if (minutes == 0) return Msg.get("time.about.less");
+        if (minutes == 1) return Msg.get("time.about.one");
+        return minutes < 60 ? Msg.get("time.about.minutes", minutes) : Msg.get("time.about.hours", minutes / 60, minutes % 60);
+    }
 }
