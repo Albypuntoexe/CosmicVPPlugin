@@ -43,7 +43,18 @@ final class CosmicProfile {
     }
 
     /** Lo stereotipo {@code name} del Profile COSMIC, con le definizioni di tag {@code tags} (interi); null se VP non lo consente. */
-    static synchronized IStereotype stereotype(String name, String[] tags) {
+    static IStereotype stereotype(String name, String[] tags) { return stereotype(name, IModelElementFactory.MODEL_TYPE_USE_CASE, tags); }
+
+    /** "entry" ed "exit" dei diagrammi di attivita' ([UML20] R42 e R45, p. 183): estendono la metaclasse dell'azione, senza tag. */
+    static IStereotype movement(String name) { return stereotype(name, IModelElementFactory.MODEL_TYPE_ACTIVITY_ACTION, new String[0]); }
+
+    /** Gli stereotipi dei diagrammi di contesto e delle classi: estendono Class; quelli degli oggetti elencano i loro gruppi di dati. */
+    static IStereotype classifier(String name) {
+        boolean object = MeasureDiagramGenerator.ENTITY.equals(name) || MeasureDiagramGenerator.OBJECT.equals(name);
+        return stereotype(name, IModelElementFactory.MODEL_TYPE_CLASS, object ? new String[]{MeasureDiagramPlanner.DATA_GROUP} : new String[0]);
+    }
+
+    private static synchronized IStereotype stereotype(String name, String metaclass, String[] tags) {
         IProject project;
         try {
             project = ApplicationManager.instance().getProjectManager().getProject();
@@ -68,7 +79,7 @@ final class CosmicProfile {
                 st = profile.createStereotype();
                 st.setName(name);
             }
-            st.setBaseType(IModelElementFactory.MODEL_TYPE_USE_CASE);
+            st.setBaseType(metaclass);
             if (tags.length > 0) {
                 ITaggedValueDefinitionContainer defs = st.getTaggedValueDefinitions();
                 if (defs == null) {
@@ -81,14 +92,14 @@ final class CosmicProfile {
                         d = defs.createTaggedValueDefinition();
                         d.setName(tag);
                     }
-                    d.setType(ITaggedValueDefinition.TYPE_INTEGER);
+                    d.setType(MeasureDiagramPlanner.DATA_GROUP.equals(tag) ? ITaggedValueDefinition.TYPE_MULTI_LINE_TEXT : ITaggedValueDefinition.TYPE_INTEGER);
                 }
             }
             cache.put(name, st);
             if (!reported) {
                 reported = true;
                 log.accept("Profile '" + VisualFeedbackApplier.PROFILE_NAME + "': stereotipi della misura definiti nel profilo (" + name
-                        + ", metaclasse UseCase" + (tags.length > 0 ? ", tag " + String.join("/", tags) : "") + ").");
+                        + ", metaclasse " + metaclass + (tags.length > 0 ? ", tag " + String.join("/", tags) : "") + ").");
             }
             return st;
         } catch (RuntimeException | LinkageError e) {

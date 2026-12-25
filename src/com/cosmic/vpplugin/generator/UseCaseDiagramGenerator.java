@@ -1835,7 +1835,7 @@ public final class UseCaseDiagramGenerator {
             IDiagramElement c = diagramManager.createConnector(diagram, a, noteView, target, points);
             if (c == null && points != null) c = diagramManager.createConnector(diagram, a, noteView, target, null);
             if (c != null) {
-                anchorConnectors.add(new Object[]{diagram.getName(), c, segment, target});      // v8.1/v8.2: ancora reale e connettore annotato
+                anchorConnectors.add(new Object[]{diagram.getName(), c, segment, target, diagram, noteView});      // v8.1/v8.2: ancora reale e connettore annotato
                 return;
             }
         } catch (RuntimeException ignored) { /* si elimina sotto */ }
@@ -2098,7 +2098,7 @@ public final class UseCaseDiagramGenerator {
     // ------------------------------------------------------------------
 
     /** Etichetta visibile e calcolata da VP sulla geometria corrente (chiamata UNA volta, dopo che le forme sono al loro posto). */
-    private static void refreshCaption(IDiagramElement element) {
+    static void refreshCaption(IDiagramElement element) {
         if (element == null) {
             return;
         }
@@ -2422,7 +2422,7 @@ public final class UseCaseDiagramGenerator {
      * Pin di tipo ratio sui due estremi del piano. Restituisce di quanti px VP se ne scosta; oltre {@link #PIN_TOLERANCE} i pin sono stati
      * tolti e i punti rimessi, -1 se manca una forma.
      */
-    private static int pinEnds(com.vp.plugin.diagram.IConnectorUIModel cm, Point[] want) {
+    static int pinEnds(com.vp.plugin.diagram.IConnectorUIModel cm, Point[] want) {
         java.awt.geom.Point2D rf = pinRatio(cm.getFromShape(), want[0]);
         java.awt.geom.Point2D rt = pinRatio(cm.getToShape(), want[want.length - 1]);
         if (rf == null || rt == null) return -1;
@@ -2586,10 +2586,42 @@ public final class UseCaseDiagramGenerator {
             Point b = pts[pts.length - 1];
             boolean equal = Math.abs(a.x - planned[0][0]) <= 2 && Math.abs(a.y - planned[0][1]) <= 2
                     && Math.abs(b.x - planned[1][0]) <= 2 && Math.abs(b.y - planned[1][1]) <= 2;
-            if (equal) same++;
+            if (equal || remakeAnchor(an, b, planned[1])) same++;
             else logSink.accept(describeAnchor((String) an[0], c, planned) + " Connettore annotato su VP: " + pointsOf(an.length > 3 ? an[3] : null) + ".");
         }
         if (!anchorConnectors.isEmpty()) logSink.accept("Ancore delle note: " + same + "/" + anchorConnectors.size() + " come pianificate.");
+    }
+
+    /**
+     * P-9.1.18 - Un'ancora che VP ha portato lontano dal punto previsto (Hotel stay: all'angolo della linea spezzata, dove arrivano anche le
+     * altre) si ricrea una volta, a disegno finito. A parita' di codice VP a volte la mette giusta e a volte no (Menu management: v10.1.5 e
+     * v10.1.8). Se neanche la seconda e' al suo posto si tiene la prima.
+     * @return true se la nuova e' dove dice il piano
+     */
+    private boolean remakeAnchor(Object[] an, Point end, double[] wanted) {
+        if (Math.hypot(end.x - wanted[0], end.y - wanted[1]) < 30) return false;            // vicino al punto giusto si legge lo stesso
+        IDiagramElement old = (IDiagramElement) an[1], target = (IDiagramElement) an[3], noteView = (IDiagramElement) an[5];
+        double[][] seg = (double[][]) an[2];
+        IAnchor a = IModelElementFactory.instance().createAnchor();
+        try {
+            a.setFrom(noteView.getModelElement());
+            a.setTo(target.getModelElement());
+            IDiagramElement c = diagramManager.createConnector((IDiagramUIModel) an[4], a, noteView, target, new Point[]{
+                    new Point((int) Math.round(seg[0][0]), (int) Math.round(seg[0][1])), new Point((int) Math.round(seg[1][0]), (int) Math.round(seg[1][1]))});
+            Point[] pts = c instanceof com.vp.plugin.diagram.IConnectorUIModel ? ((com.vp.plugin.diagram.IConnectorUIModel) c).getPoints() : null;
+            if (pts != null && pts.length >= 2 && Math.hypot(pts[pts.length - 1].x - wanted[0], pts[pts.length - 1].y - wanted[1]) < 30) {
+                IModelElement first = old.getModelElement();
+                old.deleteViewOnly();
+                if (first != null) quietly(first::delete);
+                an[1] = c;
+                logSink.accept("Ancora di una nota ricreata in [" + an[0] + "]: ora arriva a (" + pts[pts.length - 1].x + "," + pts[pts.length - 1].y + ").");
+                return true;
+            }
+        } catch (RuntimeException e) {
+            logSink.accept("Ancora di una nota non ricreata in [" + an[0] + "]: " + e + ".");
+        }
+        quietly(a::delete);
+        return false;
     }
 
     /** v8.2 - I punti reali di un connettore ("?" se non e' un connettore o e' stato eliminato). */
@@ -2641,7 +2673,7 @@ public final class UseCaseDiagramGenerator {
         }
     }
 
-    private static Object invokeValue(Object target, String methodName, Object... args) {
+    static Object invokeValue(Object target, String methodName, Object... args) {
         Object res = invokePublic(target, methodName, args);
         return (res instanceof InvocationResult) ? null : res;
     }

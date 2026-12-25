@@ -1,5 +1,6 @@
 package com.cosmic.vpplugin.ui;
 
+import com.cosmic.vpplugin.document.SentenceLocator;
 import com.cosmic.vpplugin.calculator.CosmicCalculator;
 import com.cosmic.vpplugin.calculator.CosmicCalculator.AreaReport;
 import com.cosmic.vpplugin.calculator.CosmicCalculator.CosmicReport;
@@ -92,6 +93,10 @@ final class StructurePanel {
         boolean add(FunctionalProcess fp, SubProcess row, boolean separate);
         boolean review(List<FunctionalProcess> processes, boolean on);
         void remeasure(UseCase uc);
+        /** Apre il diagramma di attivita' del processo; se non c'e' lo disegna. */
+        Shown showActivity(UseCase uc, FunctionalProcess fp);
+        /** false se nelle Impostazioni i diagrammi di attivita' sono spenti */
+        boolean activityDiagrams();
     }
 
     static final int ITEM = 0, TYPE = 1, GROUP = 2, OBJECT = 3, USER = 4, EVENT = 5, CFP = 6, STATE = 7;
@@ -114,6 +119,7 @@ final class StructurePanel {
     private final JPanel root = new JPanel(new BorderLayout(6, 6));
     private final JButton undo = button("struct.undo", () -> history(true)), redo = button("struct.redo", () -> history(false));
     private final JButton add = button("struct.add", this::addMovement), reviewed = button("struct.review.on", this::review);
+    private final JButton activity = button("struct.activity", this::showActivity);
     private final CardLayout cards = new CardLayout();
     private final JPanel body = new JPanel(cards);
 
@@ -145,6 +151,7 @@ final class StructurePanel {
         reviewed.setToolTipText(Msg.get("struct.review.tip"));
         top.add(add);
         top.add(reviewed);
+        top.add(activity);
         JButton copy = button("struct.copy", () -> copy(false));
         copy.setToolTipText(Msg.get("struct.copy.tip"));
         top.add(copy);
@@ -231,6 +238,8 @@ final class StructurePanel {
         add.setEnabled(editable && processOf(selected()) != null);
         List<FunctionalProcess> processes = selectedProcesses();
         reviewed.setEnabled(editable && !processes.isEmpty());
+        activity.setEnabled(canShowActivity(selected()));
+        activity.setToolTipText(Msg.get(actions.activityDiagrams() ? "struct.activity.tip" : "struct.activity.off"));
         reviewed.setText(Msg.get(allReviewed(processes) ? "struct.review.off" : "struct.review.on"));
     }
 
@@ -295,6 +304,7 @@ final class StructurePanel {
         open.add("FP|" + at.uc.id + "|" + fp.fpId);
         if (actions.add(fp, row, separate)) say("struct.added");
         for (int i = 0; i < shown.rows.size(); i++) if (shown.rows.get(i).sp == row) select(i);
+        table.requestFocusInWindow();
     }
 
     /** Annulla o ripete l'ultima correzione confermata; quella che si sta scrivendo ha il suo Ctrl+Z nella cella. */
@@ -490,8 +500,9 @@ final class StructurePanel {
             key("type-" + TYPES[i], KeyStroke.getKeyStroke(TYPES[i].charAt(0), 0), this::typeKeys, () -> setType(t));
         }
         key("clear", KeyStroke.getKeyStroke(KeyEvent.VK_DELETE, 0), () -> canCorrect(), this::clearCells);
-        key("undo-edit", KeyStroke.getKeyStroke(KeyEvent.VK_Z, InputEvent.CTRL_DOWN_MASK), () -> !table.isEditing(), () -> history(true));
-        key("redo-edit", KeyStroke.getKeyStroke(KeyEvent.VK_Y, InputEvent.CTRL_DOWN_MASK), () -> !table.isEditing(), () -> history(false));
+        // da tutta la scheda: dopo "Aggiungi movimento" il fuoco e' sul pulsante, non sulla tabella (P-10.1.100)
+        key(root, "undo-edit", KeyStroke.getKeyStroke(KeyEvent.VK_Z, InputEvent.CTRL_DOWN_MASK), () -> !table.isEditing(), () -> history(true));
+        key(root, "redo-edit", KeyStroke.getKeyStroke(KeyEvent.VK_Y, InputEvent.CTRL_DOWN_MASK), () -> !table.isEditing(), () -> history(false));
         arrowKey("selectPreviousColumn", false);
         arrowKey("selectNextColumn", true);
     }
@@ -509,13 +520,29 @@ final class StructurePanel {
         }
     }
 
+    private boolean canShowActivity(Row row) {
+        FunctionalProcess fp = processOf(row);
+        if (fp == null || !actions.activityDiagrams()) return false;
+        for (SubProcess sp : fp.subProcesses) if (sp.dataMovementType != null && !sp.dataMovementType.trim().isEmpty()) return true;
+        return false;
+    }
+
+    private void showActivity() {
+        Row row = selected();
+        if (!canShowActivity(row)) return;
+        commitEdit();
+        say("struct.activity." + actions.showActivity(row.uc, processOf(row)), row.uc.id);
+    }
+
     private void showInVp(Row row) { say("struct.shown." + actions.showInVp(row.uc.id), row.uc.id); }
 
     // ------------------------------------------------------------------ correzioni su una o piu' righe
 
-    private void key(String name, KeyStroke stroke, BooleanSupplier when, Runnable action) {
-        table.getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT).put(stroke, name);
-        table.getActionMap().put(name, new AbstractAction() {
+    private void key(String name, KeyStroke stroke, BooleanSupplier when, Runnable action) { key(table, name, stroke, when, action); }
+
+    private static void key(JComponent on, String name, KeyStroke stroke, BooleanSupplier when, Runnable action) {
+        on.getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT).put(stroke, name);
+        on.getActionMap().put(name, new AbstractAction() {
             private static final long serialVersionUID = 1L;
             // spenta, il tasto fa quello che farebbe da solo: per esempio comincia a scrivere nella cella
             @Override public boolean isEnabled() { return when.getAsBoolean(); }
@@ -586,6 +613,7 @@ final class StructurePanel {
         menu.addSeparator();
         menu.add(item(Msg.get("struct.menu.copy"), true, KeyStroke.getKeyStroke(KeyEvent.VK_C, InputEvent.CTRL_DOWN_MASK), () -> copy(true)));
         menu.add(item(Msg.get("struct.menu.show"), row.uc != null, null, () -> showInVp(row)));
+        menu.add(item(Msg.get("struct.activity"), canShowActivity(row), null, this::showActivity));
         return menu;
     }
 

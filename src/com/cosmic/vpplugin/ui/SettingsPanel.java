@@ -125,6 +125,10 @@ final class SettingsPanel {
         g.check("set.draw", CosmicSettings.DRAW_DIAGRAMS);
         g.check("set.cfpLabels", CosmicSettings.CFP_LABELS);
         g.check("set.conflictNotes", CosmicSettings.CONFLICT_NOTES);
+        g.check("set.context", CosmicSettings.CONTEXT_DIAGRAM);
+        g.check("set.classes", CosmicSettings.CLASS_DIAGRAM);
+        g.field("set.activity", CosmicSettings.ACTIVITY_DIAGRAMS, new Choice(new String[]{"all", "demand", "none"},
+                new String[]{"set.activity.all", "set.activity.demand", "set.activity.none"}), null);
         return g.panel;
     }
 

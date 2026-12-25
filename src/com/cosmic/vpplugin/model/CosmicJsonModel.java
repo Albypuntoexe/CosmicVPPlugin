@@ -2,7 +2,9 @@ package com.cosmic.vpplugin.model;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Modello di dominio del plugin: la radice e' il PROGETTO (questa classe), che contiene le
@@ -62,6 +64,10 @@ public final class CosmicJsonModel {
      */
     public String vpSystemId;
 
+    /** I diagrammi di tutta la misura in Visual Paradigm, contesto COSMIC e classi del dominio; null se non sono disegnati. */
+    public String contextDiagramId, classDiagramId;
+    /** Id della classe in Visual Paradigm -&gt; l'oggetto di interesse che rappresenta. */
+    public final Map<String, String> objectClasses = new LinkedHashMap<>();
 
     private final List<FunctionalArea> areas = new ArrayList<>();
 
@@ -627,6 +633,8 @@ public final class CosmicJsonModel {
         public String triggeringEvent;
         /** Quando, e da chi se si e' presentato, chi misura ha rivisto il processo; null = mai. Una nuova misura lo toglie. */
         public String reviewed;
+        /** Il suo diagramma di attivita' in Visual Paradigm; null se non e' disegnato. */
+        public String activityDiagramId;
         public List<SubProcess> subProcesses = new ArrayList<>();
     }
 

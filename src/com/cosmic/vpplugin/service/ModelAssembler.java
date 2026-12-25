@@ -32,8 +32,8 @@ public final class ModelAssembler {
         uc.name = chunk.name;
         uc.subsystem = chunk.subsystem;
         uc.specification = chunk.reference == null ? "" : Msg.get("desc.reference") + " " + chunk.reference;
-        uc.mainScenario.addAll(chunk.mainSentences);
-        uc.exceptions.addAll(chunk.otherSentences);
+        uc.mainScenario.addAll(chunk.sentences(true));
+        uc.exceptions.addAll(chunk.sentences(false));
         uc.entryCondition = chunk.meta.entryCondition;
 
         for (String inc : chunk.includedIds) {

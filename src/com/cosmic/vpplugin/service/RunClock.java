@@ -14,11 +14,13 @@ public final class RunClock {
     /** Sotto questa soglia un'attesa e' normale e non si mostra. */
     static final long QUIET_WAIT_MS = 30_000;
     private static final double MIN_UNITS = 3;
+    /** Al posto del tempo che manca: il passo in corso e' una richiesta sola, e quanto dura non si puo' dire. */
+    public static final long ONE_REQUEST = -2;
 
     /** Una lettura dell'orologio. */
     public static final class Reading {
         public final long elapsedMs;
-        /** -1 = non si sa ancora. */
+        /** -1 = non si sa ancora; {@link RunClock#ONE_REQUEST}. */
         public final long remainingMs;
         /** true se la stima vale solo per il passo in corso (lettura del documento), non per tutta l'analisi. */
         public final boolean stepOnly;
@@ -39,6 +41,8 @@ public final class RunClock {
     private double units, done;
     private long lost;
     private boolean stepOnly;
+    /** Lettura dell'elenco: quanto dovrebbe durare (0 = non si sa) e da quando; -1 = non e' in corso. */
+    private long expected = -1, expectedFrom;
     private final Map<Thread, Long> requests = new ConcurrentHashMap<>();
 
     public RunClock() { this(System::currentTimeMillis); }
@@ -50,6 +54,7 @@ public final class RunClock {
         pausedAt = -1;
         paused = 0;
         requests.clear();
+        expected = -1;
         beginWork(0, true);
     }
 
@@ -59,11 +64,24 @@ public final class RunClock {
     public synchronized void resume() {
         if (pausedAt < 0) return;
         paused += now.getAsLong() - pausedAt;
+        expectedFrom += now.getAsLong() - pausedAt;
         pausedAt = -1;
+    }
+
+    /**
+     * Comincia la lettura dell'elenco degli use case: poche richieste lunghe, senza un conteggio da cui stimare. Vale fino al primo lavoro
+     * contato ({@link #beginWork}).
+     * @param ms quanto dovrebbe durare, dalle analisi passate; 0 o meno = non si sa
+     */
+    public synchronized void expect(long ms) {
+        beginWork(0, true);
+        expected = Math.max(0, ms);
+        expectedFrom = now.getAsLong();
     }
 
     /** Comincia un lavoro di {@code units} unita'; 0 = durata non prevedibile. */
     public synchronized void beginWork(double units, boolean stepOnly) {
+        if (units > 0) expected = -1;
         this.units = units;
         this.stepOnly = stepOnly;
         done = 0;
@@ -99,6 +117,10 @@ public final class RunClock {
             double left = units - done;
             // fra un passo e l'altro la stima scende con il tempo, ma non sotto il lavoro che manca dopo quello in corso
             remaining = Math.round(Math.max(perUnit * Math.max(0, left - 1), perUnit * left - (t - lastDone)));
+        }
+        if (units <= 0 && expected >= 0) {
+            long left = expected - (t - expectedFrom);
+            remaining = left > 0 ? left : ONE_REQUEST;               // finito il tempo previsto si dice perche' non si sa
         }
         return new Reading(started < 0 ? 0 : t - started - paused, remaining, stepOnly, waiting >= QUIET_WAIT_MS ? waiting : 0);
     }

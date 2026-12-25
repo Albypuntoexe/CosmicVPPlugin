@@ -51,6 +51,10 @@ public final class CosmicSettings {
     public static final String MEASURER = "report.measurer";
     public static final String ORGANIZATION = "report.organization";
     public static final String DRAW_DIAGRAMS = "diagrams.generate";
+    /** Quando nascono i diagrammi di attivita': "all", "demand" o "none" ({@code ActivityDiagrams}). */
+    public static final String ACTIVITY_DIAGRAMS = "diagrams.activity";
+    /** I diagrammi di tutta la misura, a misura finita. */
+    public static final String CONTEXT_DIAGRAM = "diagrams.context", CLASS_DIAGRAM = "diagrams.classes";
     public static final String CFP_LABELS = "diagrams.cfpLabels";
     public static final String CONFLICT_NOTES = "diagrams.conflictNotes";
     public static final String EXPORT_DIR = "export.folder";
@@ -75,6 +79,9 @@ public final class CosmicSettings {
         d.put(MEASURER, "");
         d.put(ORGANIZATION, "");
         d.put(DRAW_DIAGRAMS, "true");
+        d.put(ACTIVITY_DIAGRAMS, "all");
+        d.put(CONTEXT_DIAGRAM, "true");
+        d.put(CLASS_DIAGRAM, "true");
         d.put(CFP_LABELS, "true");
         d.put(CONFLICT_NOTES, "true");
         d.put(EXPORT_DIR, "");
@@ -230,6 +237,8 @@ public final class CosmicSettings {
                 return range("set.proxyPort", t, 1, 65535);
             case MEASURE_MODE:
                 return choice(key, t, "accurate", "fast");
+            case ACTIVITY_DIAGRAMS:
+                return choice(key, t, "all", "demand", "none");
             case PROXY_MODE:
                 return choice(key, t, "system", "none", "manual");
             case LANGUAGE:

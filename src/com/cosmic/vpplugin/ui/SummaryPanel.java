@@ -10,6 +10,7 @@ import com.cosmic.vpplugin.model.CosmicJsonModel.SubProcess;
 import com.cosmic.vpplugin.model.CosmicJsonModel.UseCase;
 
 import javax.swing.BorderFactory;
+import javax.swing.JButton;
 import javax.swing.JComboBox;
 import javax.swing.JComponent;
 import javax.swing.JLabel;
@@ -50,6 +51,13 @@ final class SummaryPanel {
         String result();
     }
 
+    /** I diagrammi di tutta la misura. */
+    interface Diagrams {
+        /** @return com'e' andata, da dire a chi misura */
+        String context();
+        String classes();
+    }
+
     /** Quanti processi mostra "Processi piu' grandi". */
     static final int BIGGEST = 15;
 
@@ -66,7 +74,7 @@ final class SummaryPanel {
     private final JPanel comparison = new JPanel(new BorderLayout(8, 2));
     private boolean filling;
 
-    SummaryPanel(Go go, Compare compare) {
+    SummaryPanel(Go go, Compare compare, Diagrams diagrams) {
         this.go = go;
         this.compare = compare;
         JPanel tiles = new JPanel(new GridLayout(1, 6, 8, 0));
@@ -93,9 +101,24 @@ final class SummaryPanel {
         body.setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
         body.add(tiles, BorderLayout.NORTH);
         body.add(charts, BorderLayout.CENTER);
-        body.add(comparison, BorderLayout.SOUTH);
+        JPanel draw = new JPanel(new WrapLayout(6, 0));
+        JLabel drawn = new JLabel(" ");
+        draw.add(button("sum.context", () -> drawn.setText(diagrams.context())));
+        draw.add(button("sum.classes", () -> drawn.setText(diagrams.classes())));
+        draw.add(drawn);
+        JPanel south = new JPanel(new BorderLayout(10, 8));
+        south.add(comparison, BorderLayout.CENTER);
+        south.add(draw, BorderLayout.SOUTH);
+        body.add(south, BorderLayout.SOUTH);
         root.add(UiKit.emptyState(Msg.get("struct.empty"), Msg.get("sum.empty.text")), "empty");
         root.add(body, "body");
+    }
+
+    private static JButton button(String key, Runnable action) {
+        JButton b = new JButton(Msg.get(key));
+        b.setToolTipText(Msg.get(key + ".tip"));
+        b.addActionListener(e -> action.run());
+        return b;
     }
 
     JComponent component() { return root; }

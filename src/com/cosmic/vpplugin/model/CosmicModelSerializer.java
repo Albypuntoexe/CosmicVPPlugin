@@ -82,6 +82,13 @@ public final class CosmicModelSerializer {
         field(sb, 1, "projectName", m.projectName).append(",\n");
         field(sb, 1, "systemName", m.systemName).append(",\n");
         field(sb, 1, "vpSystemId", m.vpSystemId).append(",\n");
+        if (m.contextDiagramId != null) field(sb, 1, "contextDiagramId", m.contextDiagramId).append(",\n");
+        if (m.classDiagramId != null) field(sb, 1, "classDiagramId", m.classDiagramId).append(",\n");
+        if (!m.objectClasses.isEmpty()) {
+            List<String> flat = new ArrayList<>();
+            for (Map.Entry<String, String> e : m.objectClasses.entrySet()) Collections.addAll(flat, e.getKey(), e.getValue());
+            field(sb, 1, "objectClasses", String.join("\n", flat)).append(",\n");
+        }
 
         // --- Project -> FunctionalArea[] ---
         List<FunctionalArea> areas = m.functionalAreas();
@@ -304,6 +311,7 @@ public final class CosmicModelSerializer {
             field(sb, 7, "fpName", fp.fpName).append(",\n");
             field(sb, 7, "triggeringEvent", fp.triggeringEvent).append(",\n");
             if (fp.reviewed != null) field(sb, 7, "reviewed", fp.reviewed).append(",\n");
+            if (fp.activityDiagramId != null) field(sb, 7, "activityDiagramId", fp.activityDiagramId).append(",\n");
             indent(sb, 7).append("\"subProcesses\": [");
             for (int j = 0; j < fp.subProcesses.size(); j++) {
                 SubProcess sp = fp.subProcesses.get(j);
@@ -343,6 +351,10 @@ public final class CosmicModelSerializer {
         m.projectName = str(root.get("projectName"), "COSMIC AI");
         m.systemName = str(root.get("systemName"), null);          // v5: assente nei file precedenti
         m.vpSystemId = str(root.get("vpSystemId"), null);
+        m.contextDiagramId = str(root.get("contextDiagramId"), null);
+        m.classDiagramId = str(root.get("classDiagramId"), null);
+        String[] flat = str(root.get("objectClasses"), "").split("\n");
+        for (int i = 0; i + 1 < flat.length; i += 2) m.objectClasses.put(flat[i], flat[i + 1]);
 
         readAreas(root, m);
         return m;
@@ -428,6 +440,7 @@ public final class CosmicModelSerializer {
             fp.fpName = str(f.get("fpName"), "");
             fp.triggeringEvent = str(f.get("triggeringEvent"), "");
             fp.reviewed = str(f.get("reviewed"), null);
+            fp.activityDiagramId = str(f.get("activityDiagramId"), null);
             for (Object so : list(f.get("subProcesses"))) {
                 Map<String, Object> s = map(so);
                 if (s == null) continue;

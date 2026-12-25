@@ -14,6 +14,8 @@ import com.cosmic.vpplugin.document.LmStudioStructureClient;
 import com.cosmic.vpplugin.document.StructureRecord;
 import com.cosmic.vpplugin.document.StructureResult;
 import com.cosmic.vpplugin.document.TextAnchor;
+import com.cosmic.vpplugin.generator.MeasureDiagramGenerator;
+import com.cosmic.vpplugin.generator.MeasureDiagramPlanner;
 import com.cosmic.vpplugin.generator.UseCaseDescription;
 import com.cosmic.vpplugin.generator.UseCaseDiagramGenerator;
 import com.cosmic.vpplugin.generator.VisualFeedbackApplier;
@@ -42,6 +44,7 @@ import com.vp.plugin.ApplicationManager;
 import com.vp.plugin.diagram.IDiagramUIModel;
 import com.vp.plugin.model.IActor;
 import com.vp.plugin.model.IAssociation;
+import com.vp.plugin.model.IClass;
 import com.vp.plugin.model.IExtend;
 import com.vp.plugin.model.IInclude;
 import com.vp.plugin.model.IModelElement;
@@ -627,6 +630,10 @@ public final class CosmicAiService {
 
     /** v10.1.1 (P-10.1.3): tempo passato dall'utente sul dialogo dell'ambito nell'ultima analisi, riportato a parte nei tempi. */
     private volatile long scopeWaitMs;
+    private volatile int runChars;
+
+    /** La lunghezza del documento in analisi, in caratteri. */
+    public int analyzedLength() { return runChars; }
 
     /** Tempo passato, tempo che manca e attesa di una risposta: il pannello e il pallino lo ricevono ogni secondo. */
     private final RunClock clock = new RunClock();
@@ -660,8 +667,12 @@ public final class CosmicAiService {
         // --- v10.0 (fase 2 del refactoring): la struttura del documento la legge l'LLM (LlmStructureReader), il codice la verifica sul testo ---
         final Set<Integer> chosen = new HashSet<>();
         final int[] listedCount = {0};
+        final long[] listMs = {0};
+        final long readStart = System.currentTimeMillis();
         StructureResult read = readStructure(text, ui, listed -> {
+            listMs[0] = System.currentTimeMillis() - readStart;
             listedCount[0] = listed.size();
+            runChars = text.length();
             MeasurementScope scope = askMeasurementScope(ui, listed);
             if (scope == null) throw new AnalysisCancelled();
             chosen.addAll(scope.positions);
@@ -744,13 +755,14 @@ public final class CosmicAiService {
             @Override public void completeDrawing() throws Exception { onEdtAndWait(CosmicAiService.this::completeSessionDrawing); }
             @Override public void commit(UseCaseChunk chunk, UseCaseMeasurer.Outcome o, int processed, int tot) throws Exception {
                 onEdtAndWait(() -> commitUseCase(chunk, o, processed, tot, ui));
+                drawActivities(chunk.id);
             }
             @Override public void log(String message) { postLog(ui, message); }
         });
         if (timed && result.sessionStarted && !result.aborted && measureStart[0] > 0) {
             int measured = 0;
             for (double w : weights) if (w > 0) measured++;
-            Pace.remember(cfg(), Math.round((read.seconds - read.pass1Seconds) * 1000), total,
+            Pace.remember(cfg(), text.length(), listMs[0], Math.max(0, Math.round(read.seconds * 1000) - listMs[0]), total,
                     System.currentTimeMillis() - measureStart[0] - drawingMs[0], measured);
         }
         Thread.interrupted();             // l'annullamento puo' aver interrotto il thread: le notifiche seguenti non devono fallire
@@ -837,6 +849,7 @@ public final class CosmicAiService {
                 stage[2] = total;
             }
         });
+        clock.expect(Pace.listMs(cfg, text.length()));
         reader.setListingHook(hook);
         Timer[] ticker = new Timer[1];
         if (ui != null) {
@@ -1034,16 +1047,16 @@ public final class CosmicAiService {
         return t.isEmpty() ? original : t;
     }
 
-    public static final String PLUGIN_VERSION = "10.1.8";
+    public static final String PLUGIN_VERSION = "10.1.9";
     /** Le novita' di questa versione, per chi usa il plugin: compaiono in Impostazioni, "Informazioni". */
-    public static final String BUILD_FEATURES = "Diagrammi degli use case più leggibili: linee attaccate alle forme, etichette libere, le estensioni con la stessa condizione "
-            + "raccolte su una linea sola, ovali più bassi. Una nota segnala dove il documento si contraddice (si spegne dalle Impostazioni). "
-            + "Una lettura del documento interrotta si riprende da dove era arrivata, anche dopo aver riaperto il progetto. "
-            + "\"Mostra nel documento\" presenta il testo con titoli, elenchi e tabelle. L'Assistente risponde più liberamente.";
-    public static final String BUILD_FEATURES_EN = "More readable use case diagrams: lines attached to the shapes, clear labels, extensions with the same condition "
-            + "gathered on a single line, flatter ovals. A note points out where the document contradicts itself (it can be turned off in the Settings). "
-            + "An interrupted reading of the document resumes from where it stopped, even after reopening the project. "
-            + "\"Show in the document\" presents the text with headings, lists and tables. The Assistant answers more freely.";
+    public static final String BUILD_FEATURES = "Tre diagrammi nuovi, disegnati dalla misura. Il diagramma di attività di ogni processo funzionale mostra i movimenti "
+            + "passo per passo e segue le correzioni. Il diagramma di contesto COSMIC mostra il software, i suoi utenti e i CFP scambiati. Le classi del dominio "
+            + "mostrano gli oggetti di interesse: rinominare una classe corregge la misura. Si scelgono nelle Impostazioni. "
+            + "Ctrl+Z annulla anche un movimento appena aggiunto, e il testo dello use case c'è anche quando i passi non sono numerati.";
+    public static final String BUILD_FEATURES_EN = "Three new diagrams, drawn from the measurement. The activity diagram of each functional process shows the movements "
+            + "step by step and follows the corrections. The COSMIC context diagram shows the software, its users and the CFP exchanged. The domain classes "
+            + "show the objects of interest: renaming a class corrects the measurement. They are chosen in the Settings. "
+            + "Ctrl+Z also undoes a movement just added, and the text of the use case is there even when the steps are not numbered.";
 
     /** v6.2 - "Spazi" esotici che l'LLM copia dal .docx: NBSP, U+202F (stretto), spazi larghi, ideografico. */
     private static final java.util.regex.Pattern EXOTIC_SPACES = java.util.regex.Pattern.compile(
@@ -1124,12 +1137,16 @@ public final class CosmicAiService {
         manualUseCaseCounter = 0;
         modelRevision++;
 
+        beginActivities();
         suppressSync.incrementAndGet();
         try {
+            if (previous != null) overviews.takeOver(previous, model);
+            else overviews.forget();
             activeGenerator = new UseCaseDiagramGenerator();
             activeGenerator.setLogSink(TechLog::add);
             activeGenerator.setDrawDiagrams(cfg().is(CosmicSettings.DRAW_DIAGRAMS));
             if (!cfg().is(CosmicSettings.DRAW_DIAGRAMS)) ui.onLog(Msg.get("log.noDiagrams"));
+            if (previous != null) activities.removeAll(previous);
             activeGenerator.begin(projectName, previous);
         } finally {
             suppressSync.decrementAndGet();
@@ -1273,6 +1290,8 @@ public final class CosmicAiService {
             } finally {
                 suppressSync.decrementAndGet();
             }
+            activities.end();
+            drawOverviews();
             RunEnd end = measuredEnd(aborted ? abortReason : null);
             recordRun(model, aborted ? abortReason : null);
             logSummary(ui, model, end, aborted ? abortReason : null, result.failedIds, result.notReached);
@@ -1709,6 +1728,10 @@ public final class CosmicAiService {
         SwingUtilities.invokeLater(() -> {
             if (currentModel == null || propertyName == null || !propertyName.toLowerCase().contains("name")) return;
             String newName = safeTrim(element.getName());
+            if (element instanceof IClass) {
+                renameObject(element.getId(), newName);
+                return;
+            }
             if (newName.isEmpty()) return;
             if (element instanceof IUseCase) {
                 UseCase dto = findUseCaseByVpElementId((IUseCase) element);
@@ -1826,6 +1849,7 @@ public final class CosmicAiService {
         UseCase dto = findUseCaseByVpElementId(vpUseCase);
         if (dto == null) return false;
         currentModel.removeUseCase(dto);      // toglie dall'area e ripulisce include/extend di ogni altra area
+        activities.replace(dto.functionalProcesses, Collections.<FunctionalProcess>emptyList());
         return true;
     }
 
@@ -1895,6 +1919,7 @@ public final class CosmicAiService {
             suppressSync.incrementAndGet();
             try {
                 for (UseCase uc : affected) VisualFeedbackApplier.applyToUseCase(uc, findUseCaseReport(lastReport, uc.id));
+                redrawLater(affected);
             } catch (Exception ex) {
                 TechLog.add("Feedback visivo non applicato: " + ex);
             } finally {
@@ -1941,7 +1966,9 @@ public final class CosmicAiService {
         }
         Set<String> ids = new HashSet<>();
         if (id != null) for (UseCase uc : model.allUseCases()) if (id.equals(uc.diagramId)) ids.add(uc.id);
-        CosmicReport scoped = new CosmicCalculator().computeScoped(model, ids);
+        CosmicJsonModel inScope = id == null ? null : processDrawnIn(model, id);
+        boolean whole = id != null && (id.equals(model.contextDiagramId) || id.equals(model.classDiagramId));      // mostrano tutta la misura
+        CosmicReport scoped = whole ? total : inScope != null ? new CosmicCalculator().compute(inScope) : new CosmicCalculator().computeScoped(model, ids);
         lastActiveDiagramId = id;
         publishedDiagramName = name;
         publishedRevision = modelRevision;
@@ -1949,6 +1976,24 @@ public final class CosmicAiService {
         publishedUi = ui;
         scopeComputations++;
         ui.onScopeChanged(name, scoped, total);
+    }
+
+    /** Il solo processo di un diagramma di attivita', come se fosse tutto il modello; null se il diagramma non e' uno di quelli. */
+    private static CosmicJsonModel processDrawnIn(CosmicJsonModel model, String diagramId) {
+        for (UseCase uc : model.allUseCases()) {
+            for (FunctionalProcess fp : uc.functionalProcesses) {
+                if (!diagramId.equals(fp.activityDiagramId)) continue;
+                FunctionalArea area = model.areaOf(uc);
+                CosmicJsonModel one = new CosmicJsonModel();
+                UseCase only = new UseCase();
+                only.id = uc.id;
+                only.name = uc.name;
+                only.functionalProcesses.add(fp);
+                one.findOrCreateArea(area.id, area.name, area.subsystem).addUseCase(only);
+                return one;
+            }
+        }
+        return null;
     }
 
     /** Quante volte e' stato davvero ricalcolato lo scope (test e diagnostica). */
@@ -2231,6 +2276,8 @@ public final class CosmicAiService {
      */
     private void clearModelState() {
         edits.clear();
+        toRedraw.clear();
+        overviews.forget();
         currentModel = null;
         lastReport = null;
         lastChunks = Collections.emptyList();
@@ -2332,6 +2379,11 @@ public final class CosmicAiService {
         calculator.applyViolationFlags(model, lastReport);
         if (changed) markDirty();
         modelChangeListener.attachToExistingElements(project);            // v6.0: rename in tempo reale anche dopo la riapertura
+        overviews.opened(model);
+        for (String id : model.objectClasses.keySet()) {
+            Object c = VpModelLookup.elementById(project, id);
+            if (c instanceof IClass) modelChangeListener.follow((IClass) c);
+        }
 
         if (ui != null) {
             ui.onLog(Msg.get("log.restored", model.useCaseCount(), lastReport.totalCfp));
@@ -2747,6 +2799,218 @@ public final class CosmicAiService {
     }
 
     // ======================================================================
+    // Diagrammi di attivita' (U11)
+    // ======================================================================
+
+    private final VpCanvas drawing = new VpCanvas();
+    private final ActivityDiagrams activities = new ActivityDiagrams(drawing, this::textOf, this::log);
+
+    /** Quanto si aspetta dopo l'ultima correzione: un processo lungo occupa VP per qualche secondo, e non a ogni tasto. */
+    private static final int REDRAW_AFTER_MS = 1_500;
+    private final Set<UseCase> toRedraw = new LinkedHashSet<>();
+    private final javax.swing.Timer redrawTimer = new javax.swing.Timer(REDRAW_AFTER_MS, e -> redrawActivities());
+
+    private void redrawLater(Set<UseCase> changed) {
+        if (changed.isEmpty() && (currentModel == null || currentModel.contextDiagramId == null && currentModel.classDiagramId == null)) return;
+        toRedraw.addAll(changed);
+        redrawTimer.setRepeats(false);
+        redrawTimer.restart();
+    }
+
+    private void redrawActivities() {
+        List<UseCase> now = new ArrayList<>(toRedraw);
+        toRedraw.clear();
+        CosmicJsonModel model = currentModel;
+        if (model == null || !isModelOf(ApplicationManager.instance().getProjectManager().getProject())) return;
+        now.removeIf(uc -> model.findUseCase(uc.id) != uc);            // tolto o rimisurato nel frattempo
+        if (!now.isEmpty()) activities.changed(model, lastReport, now);
+        if (state.isRunning()) return;                                 // gli altri due a misura finita
+        String before = overviewIds();
+        overviews.update(model, lastReport, Collections.<MeasureDiagrams.Kind>emptySet());
+        if (!before.equals(overviewIds())) markDirty();
+    }
+
+    // ----------------------------------------------------------------------
+    // Contesto COSMIC e classi del dominio (U12, U13)
+    // ----------------------------------------------------------------------
+
+    private final MeasureDiagrams overviews = new MeasureDiagrams(new OverviewCanvas(), this::log);
+
+    /** A misura finita: nascono quelli scelti nelle Impostazioni, si aggiornano quelli che ci sono. */
+    private void drawOverviews() {
+        if (currentModel == null || lastReport == null) return;
+        Set<MeasureDiagrams.Kind> wanted = java.util.EnumSet.noneOf(MeasureDiagrams.Kind.class);
+        if (cfg().is(CosmicSettings.DRAW_DIAGRAMS)) {
+            if (cfg().is(CosmicSettings.CONTEXT_DIAGRAM)) wanted.add(MeasureDiagrams.Kind.CONTEXT);
+            if (cfg().is(CosmicSettings.CLASS_DIAGRAM)) wanted.add(MeasureDiagrams.Kind.CLASSES);
+        }
+        overviews.update(currentModel, lastReport, wanted);
+    }
+
+    /** Il contesto o le classi: si apre, e se non c'e' si disegna. Solo EDT. */
+    public Shown showOverview(MeasureDiagrams.Kind kind) {
+        IProject project = ApplicationManager.instance().getProjectManager().getProject();
+        if (project == null || currentModel == null || !isModelOf(project)) return Shown.MISSING;
+        String before = overviewIds();
+        Shown shown = overviews.show(currentModel, lastReport, kind);
+        if (!before.equals(overviewIds())) markDirty();
+        return shown;
+    }
+
+    /** Che cosa il progetto salva di questi due diagrammi. */
+    private String overviewIds() { return currentModel.contextDiagramId + "|" + currentModel.classDiagramId + "|" + currentModel.objectClasses; }
+
+    /** Chi misura ha rinominato in VP la classe di un oggetto: e' una correzione della misura, come quelle fatte nella Struttura COSMIC. */
+    private void renameObject(String classId, String name) {
+        if (!currentModel.objectClasses.containsKey(classId)) return;
+        overviews.touched();
+        MeasureDiagrams.Rename r = name.isEmpty() ? null : MeasureDiagrams.renamed(currentModel, classId, name);
+        if (r == null) {
+            redrawLater(Collections.<UseCase>emptySet());               // senza nome: torna quello della misura
+            return;
+        }
+        if (state.isRunning()) {
+            log(Msg.get("sync.objectBusy", r.object.name));
+            return;
+        }
+        String old = r.object.name;
+        Set<UseCase> changed = edits.apply(currentModel, r.object.rows, ManualEdits.Field.OBJECT_OF_INTEREST, r.to);
+        if (changed.isEmpty()) return;
+        if (r.joined == null) currentModel.objectClasses.put(classId, MeasureDiagramPlanner.objectKey(r.to));
+        recomputeAndPublish(total -> Msg.get(r.joined == null ? "sync.objectRenamed" : "sync.objectsJoined", old, r.to, r.object.rows.size(), total), changed);
+    }
+
+    private final class OverviewCanvas implements MeasureDiagrams.Canvas {
+        private MeasureDiagramGenerator generator() {
+            return new MeasureDiagramGenerator(ApplicationManager.instance().getDiagramManager(), TechLog::add);
+        }
+
+        private String draw(String title, java.util.function.Supplier<IDiagramUIModel> drawing) {
+            long start = System.currentTimeMillis();
+            suppressSync.incrementAndGet();
+            try {
+                IDiagramUIModel d = drawing.get();
+                TechLog.add("Diagramma '" + title + "': " + (System.currentTimeMillis() - start) + " ms" + (d == null ? ", non disegnato" : ""));
+                return d == null ? null : d.getId();
+            } finally {
+                suppressSync.decrementAndGet();
+            }
+        }
+
+        @Override public String context(MeasureDiagramPlanner.ContextPlan plan, String diagramId, boolean numbersOnly) {
+            MeasureDiagramGenerator.Texts t = new MeasureDiagramGenerator.Texts();
+            t.title = Msg.get("context.title", plan.system).trim();
+            t.note = plan.note(Msg::get);
+            t.boundary = Msg.get("context.boundary");
+            t.storage = Msg.get("context.storage");
+            t.data = Msg.get("context.data");
+            return draw(t.title, () -> generator().context(plan, t, drawing.diagram(diagramId), numbersOnly));
+        }
+
+        @Override public String classes(MeasureDiagramPlanner.ClassPlan plan, String diagramId, Map<String, String> known, Map<String, Set<Object>> was) {
+            MeasureDiagramGenerator.Texts t = new MeasureDiagramGenerator.Texts();
+            t.title = Msg.get("classes.title", plan.system).trim();
+            t.note = plan.note(Msg::get);
+            return draw(t.title, () -> generator().classes(plan, t, drawing.diagram(diagramId), known, was));
+        }
+
+        @Override public boolean exists(String diagramId) { return drawing.exists(diagramId); }
+        @Override public boolean open(String diagramId) { return drawing.open(diagramId); }
+    }
+
+    private void beginActivities() {
+        activities.begin(cfg().is(CosmicSettings.DRAW_DIAGRAMS) && ActivityDiagrams.ALL.equals(cfg().get(CosmicSettings.ACTIVITY_DIAGRAMS)));
+    }
+
+    /** I diagrammi di uno use case appena misurato: il disegno va avanti mentre il modello risponde per il prossimo. */
+    private void drawActivities(String ucId) {
+        final CosmicJsonModel model = runModel;
+        SwingUtilities.invokeLater(() -> {
+            UseCase uc = model == null || model != currentModel ? null : model.findUseCase(ucId);
+            if (uc == null || !sameRunProject(ApplicationManager.instance().getProjectManager().getProject())) return;
+            activities.measured(model, lastReport, uc);
+            markDirty();
+        });
+    }
+
+    /** Il diagramma di attivita' di un processo: si apre, e se non c'e' si disegna. Solo EDT. */
+    public Shown showActivity(UseCase uc, FunctionalProcess fp) {
+        IProject project = ApplicationManager.instance().getProjectManager().getProject();
+        CosmicJsonModel model = currentModel;
+        if (project == null || model == null || !isModelOf(project) || !(VpModelLookup.elementById(project, uc.vpElementId) instanceof IModelElement)) {
+            return Shown.MISSING;
+        }
+        redrawActivities();
+        String before = fp.activityDiagramId;
+        Shown shown = activities.show(model, lastReport, uc, fp);
+        if (!Objects.equals(before, fp.activityDiagramId)) markDirty();
+        return shown;
+    }
+
+    /** Il testo da cui viene la misura: quello del documento, o quello scritto in VP se lo use case e' stato rimisurato da li'. */
+    private UseCaseChunk textOf(String ucId) {
+        UseCaseChunk document = null;
+        for (UseCaseChunk c : lastChunks) if (c.id.equals(ucId)) document = c;
+        UseCase uc = currentModel == null ? null : currentModel.findUseCase(ucId);
+        if (uc == null || uc.specFingerprint == null || document != null && uc.specFingerprint.equals(documentFingerprint(document))) return document;
+        Object element = VpModelLookup.elementById(ApplicationManager.instance().getProjectManager().getProject(), uc.vpElementId);
+        if (!(element instanceof IUseCase)) return document;
+        String spec = UseCaseDescription.specificationOf(((IUseCase) element).getDescription(), ucId);
+        return spec.isEmpty() ? document : chunkFromSpec(new RemeasureItem(ucId, uc.name, spec, uc.specFingerprint, false), 0, uc);
+    }
+
+    private final class VpCanvas implements ActivityDiagrams.Canvas {
+        private IProject project() { return ApplicationManager.instance().getProjectManager().getProject(); }
+
+        private IDiagramUIModel diagram(String id) {
+            Object d = VpModelLookup.diagramOf(project(), id);
+            return d instanceof IDiagramUIModel ? (IDiagramUIModel) d : null;
+        }
+
+        private com.cosmic.vpplugin.generator.ActivityDiagramGenerator generator() {
+            return new com.cosmic.vpplugin.generator.ActivityDiagramGenerator(ApplicationManager.instance().getDiagramManager(), TechLog::add);
+        }
+
+        @Override public String draw(com.cosmic.vpplugin.generator.ActivityPlanner.Plan plan, UseCase uc, String diagramId) {
+            Object element = VpModelLookup.elementById(project(), uc.vpElementId);
+            if (!(element instanceof IModelElement)) return null;
+            long start = System.currentTimeMillis();
+            suppressSync.incrementAndGet();
+            try {
+                IDiagramUIModel d = generator().draw(plan, (IModelElement) element, diagram(diagramId));
+                TechLog.add("Diagramma di attivita' '" + plan.name + "': " + plan.nodes.size() + " nodi, " + plan.flows.size() + " archi, "
+                        + (System.currentTimeMillis() - start) + " ms" + (d == null ? ", non disegnato" : ""));
+                return d == null ? null : d.getId();
+            } finally {
+                suppressSync.decrementAndGet();
+            }
+        }
+
+        @Override public boolean exists(String diagramId) { return diagram(diagramId) != null; }
+
+        @Override public void remove(String diagramId) {
+            IDiagramUIModel d = diagram(diagramId);
+            if (d == null) return;
+            suppressSync.incrementAndGet();
+            try {
+                generator().remove(d);
+            } finally {
+                suppressSync.decrementAndGet();
+            }
+        }
+
+        @Override public boolean open(String diagramId) {
+            try {
+                ApplicationManager.instance().getDiagramManager().openDiagram(diagram(diagramId));
+                return true;
+            } catch (RuntimeException e) {
+                TechLog.error("Diagramma di attivita' non aperto", e);
+                return false;
+            }
+        }
+    }
+
+    // ======================================================================
     // Da rivedere
     // ======================================================================
 
@@ -2921,6 +3185,7 @@ public final class CosmicAiService {
                 UseCase before = modelById.get(it.ucId);
                 wasFragment[0] = before != null && before.fragment;
                 onEdtAndWait(() -> commitRemeasured(it, fMeasured, doneAfter, shownTotal, ui));
+                drawActivities(it.ucId);
 
                 // v8.0 (G-2): i movimenti di uno use case incluso sono inseriti nei chiamanti: se cambia, anche chi lo include va rimisurato
                 // (il suo corpo appena misurato e' in cache: non si ricalcola)
@@ -2995,8 +3260,8 @@ public final class CosmicAiService {
         UseCase uc = new UseCase();
         uc.id = c.id;
         uc.name = c.name;
-        uc.mainScenario.addAll(c.mainSentences);
-        uc.exceptions.addAll(c.otherSentences);
+        uc.mainScenario.addAll(c.sentences(true));
+        uc.exceptions.addAll(c.sentences(false));
         return UseCaseDescription.fingerprint(uc.name, UseCaseDescription.specificationOf(UseCaseDescription.build(uc), uc.id));
     }
 
@@ -3033,6 +3298,7 @@ public final class CosmicAiService {
         }
         if (!sameRunProject(project)) throw new AnalysisCancelled();
         runModel = model;
+        beginActivities();
         Map<String, UseCase> byVp = new LinkedHashMap<>();
         for (UseCase uc : model.allUseCases()) if (uc.vpElementId != null) byVp.put(uc.vpElementId, uc);
 
@@ -3090,6 +3356,7 @@ public final class CosmicAiService {
         UseCase uc = null;
         for (UseCase u : model.allUseCases()) if (item.ucId.equals(u.id)) uc = u;
         if (uc == null) return;                       // cancellato su VP durante la misura
+        List<FunctionalProcess> before = new ArrayList<>(uc.functionalProcesses);
         suppressSync.incrementAndGet();
         try {
             boolean nonMeasurable = measured.role != UseCaseMeasurer.Role.CONCRETE && !measured.failed();
@@ -3144,6 +3411,7 @@ public final class CosmicAiService {
                 }
                 FunctionalUserResolver.normalizeUseCase(model, uc);        // v7.2: stesso trattamento della prima misura
             }
+            activities.replace(before, uc.functionalProcesses);
 
             CosmicCalculator calculator = new CosmicCalculator();
             lastReport = calculator.compute(model);
@@ -3200,6 +3468,8 @@ public final class CosmicAiService {
                 }
             }
             for (String n : notes) ui.onLog(n);
+            activities.end();
+            drawOverviews();
             RunEnd end = measuredEnd(interrupted);
             recordRun(model, interrupted);
             logSummary(ui, model, end, interrupted, failedIds, Collections.<String>emptyList());

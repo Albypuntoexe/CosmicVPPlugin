@@ -297,6 +297,21 @@ public final class UseCaseChunk {
         }
     }
 
+    /**
+     * Il testo da mostrare e da scrivere in VP: ogni riga dello scenario, anche quelle senza numero ("- The user selects..."), che
+     * {@link #mainSentences} e {@link #otherSentences} non contengono (P-10.1.101).
+     * @param main true = scenario principale; false = le altre sezioni, con "[sezione]" davanti
+     */
+    public List<String> sentences(boolean main) {
+        List<String> out = new ArrayList<>();
+        for (StepRow r : stepRows()) {
+            if (r.main != main) continue;
+            String section = r.section.length() > 70 ? r.section.substring(0, 70) + "..." : r.section;
+            out.add(main || section.isEmpty() ? r.text : "[" + section + "] " + r.text);
+        }
+        return out;
+    }
+
     /** Le righe-step dello scenario con intestazioni di sezione (le intestazioni stesse non sono righe). */
     public List<StepRow> stepRows() {
         return parseRows(scenarioLines);

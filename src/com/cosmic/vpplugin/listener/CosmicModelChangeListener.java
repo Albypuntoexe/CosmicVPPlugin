@@ -1,5 +1,6 @@
 package com.cosmic.vpplugin.listener;
 
+import com.cosmic.vpplugin.generator.ActivityDiagramGenerator;
 import com.cosmic.vpplugin.service.TechLog;
 import com.vp.plugin.diagram.IDiagramUIModel;
 import com.vp.plugin.model.IAssociation;
@@ -212,6 +213,7 @@ public class CosmicModelChangeListener implements IProjectListener, IProjectDiag
 
     @Override
     public void modelAdded(IProject project, IModelElement model) {
+        if (ActivityDiagramGenerator.draws(model)) return;                      // decine per diagramma, e la misura non li legge
         log("Modello aggiunto al progetto: " + safeName(model) + " (tipo: " + safeType(model) + ")");
         onModelAdded.accept(model);
 
@@ -232,6 +234,7 @@ public class CosmicModelChangeListener implements IProjectListener, IProjectDiag
 
     @Override
     public void modelRemoved(IProject project, IModelElement model) {
+        if (ActivityDiagramGenerator.draws(model)) return;
         log("Modello rimosso dal progetto: " + safeName(model) + " (tipo: " + safeType(model) + ")");
         onModelRemoved.accept(model);
 
@@ -304,6 +307,9 @@ public class CosmicModelChangeListener implements IProjectListener, IProjectDiag
         }
         return attached;
     }
+
+    /** Segue il nome di un elemento che c'era gia' prima di aprire il progetto. */
+    public void follow(IModelElement element) { if (element != null) attachPropertyChangeListener(element); }
 
     /** v6.0 - Stacca i listener di proprieta' da tutti gli elementi (cambio/chiusura del progetto). */
     public void detachAllPropertyListeners() {

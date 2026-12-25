@@ -11,9 +11,11 @@ import com.cosmic.vpplugin.model.CosmicJsonModel.UseCase;
 import com.cosmic.vpplugin.report.ChangeSize;
 import com.cosmic.vpplugin.report.ReportWorkbook;
 import com.cosmic.vpplugin.report.RunRecord;
+import com.cosmic.vpplugin.service.ActivityDiagrams;
 import com.cosmic.vpplugin.service.AnalysisState;
 import com.cosmic.vpplugin.service.ChatStore;
 import com.cosmic.vpplugin.service.CosmicAiService;
+import com.cosmic.vpplugin.service.MeasureDiagrams;
 import com.cosmic.vpplugin.service.CosmicAnalysisListener;
 import com.cosmic.vpplugin.service.ManualEdits;
 import com.cosmic.vpplugin.service.MeasurementScope;
@@ -155,6 +157,8 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
         @Override public boolean add(FunctionalProcess fp, SubProcess row, boolean separate) { return CosmicAiService.getInstance().addMovement(fp, row, separate); }
         @Override public boolean review(List<FunctionalProcess> processes, boolean on) { return CosmicAiService.getInstance().setReviewed(processes, on); }
         @Override public void remeasure(UseCase uc) { onRemeasureOne(uc); }
+        @Override public CosmicAiService.Shown showActivity(UseCase uc, FunctionalProcess fp) { return CosmicAiService.getInstance().showActivity(uc, fp); }
+        @Override public boolean activityDiagrams() { return !ActivityDiagrams.NONE.equals(CosmicSettings.load().get(CosmicSettings.ACTIVITY_DIAGRAMS)); }
     }, remeasureButton2);
 
     private final SummaryPanel summary = new SummaryPanel(new SummaryPanel.Go() {
@@ -178,6 +182,9 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
             ChangeSize c = service.changes();
             return c == null ? "" : Msg.get("sum.compare.result", c.size(), c.added, c.changed, c.deleted, c.toCheck, c.before.totalCfp, c.now.totalCfp);
         }
+    }, new SummaryPanel.Diagrams() {
+        @Override public String context() { return Msg.get("sum.diagram." + CosmicAiService.getInstance().showOverview(MeasureDiagrams.Kind.CONTEXT)); }
+        @Override public String classes() { return Msg.get("sum.diagram." + CosmicAiService.getInstance().showOverview(MeasureDiagrams.Kind.CLASSES)); }
     });
 
     private final ReviewPanel review = new ReviewPanel(new ReviewPanel.Actions() {
@@ -860,7 +867,7 @@ public final class CosmicAnalyzerDialogHandler implements IDialogHandler, Cosmic
         updateGuide();
         try {
             return MeasurementScopeDialog.choose(ApplicationManager.instance().getViewManager().getRootFrame(), useCases, proposed,
-                    chosen -> Pace.estimateMs(settings, useCases.size(), chosen));
+                    chosen -> Pace.estimateMs(settings, CosmicAiService.getInstance().analyzedLength(), useCases.size(), chosen));
         } finally {
             choosingScope = false;
             updateGuide();

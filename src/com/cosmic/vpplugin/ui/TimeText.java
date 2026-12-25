@@ -11,7 +11,8 @@ final class TimeText {
     /** "Tempo trascorso 5 min 2 s. Mancano circa 12 minuti." e, se una risposta tarda, da quanto la si aspetta. */
     static String line(RunClock.Reading t) {
         StringBuilder sb = new StringBuilder(Msg.get("time.elapsed", RunClock.text(t.elapsedMs)));
-        sb.append(". ").append(t.remainingMs < 0 ? Msg.get("time.unknown") : left(t.remainingMs, t.stepOnly)).append('.');
+        sb.append(". ").append(t.remainingMs == RunClock.ONE_REQUEST ? Msg.get("time.oneRequest")
+                : t.remainingMs < 0 ? Msg.get("time.unknown") : left(t.remainingMs, t.stepOnly)).append('.');
         if (t.waitingMs > 0) sb.append(' ').append(Msg.get("time.waiting", RunClock.text(t.waitingMs)));
         return sb.toString();
     }
